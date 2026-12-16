@@ -148,6 +148,14 @@ async function main() {
         assert(formatForLog(value) === '[unprintable value]', `Got ${formatForLog(value)}`)
     })
 
+    // Scanners post here all day, and each one read as a server fault
+    await test('a call without an entry name is a 404, not a fault', async () => {
+        const { result, logs } = await captureLogs(() => post(`${origin}/bridge/`, '{}'))
+
+        assert(result.status === 404, `Expected 404, got ${result.status} ${result.text}`)
+        assert(!logs.some(line => line.startsWith('ERROR')), `Logged ${logs.join('\n').slice(0, 200)}`)
+    })
+
     console.log('\n--- Results ---\n')
 
     for (const [entry, expected] of [
@@ -172,6 +180,7 @@ async function main() {
 
         assert(accepted.status === 200, `Expected 200 for 200 KB, got ${accepted.status}`)
         assert(refused.status === 413, `Expected 413 for 300 KB, got ${refused.status}`)
+        assert(refused.text === '{"error":"Request body too large!"}', `Got ${refused.text.slice(0, 200)}`)
     })
 
     await test('the limit counts the unzipped size', async () => {

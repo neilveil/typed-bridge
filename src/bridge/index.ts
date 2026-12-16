@@ -206,8 +206,6 @@ const bridgeHandler =
             const path = req.path.split('/').pop() || ''
             args = req.body
 
-            if (!path) throw new Error('Bridge not found!')
-
             const serverFunction = getOwn(bridge, path)
             if (!serverFunction) {
                 const error = 'Bridge not found: ' + path
@@ -306,10 +304,8 @@ function toBytes(limit: string | number): number {
     return Math.floor(Number(match[1]) * BYTE_UNITS[(match[2] || 'b').toLowerCase()])
 }
 
-// Body-parser failures the caller can fix: malformed JSON (400) and an oversized body (413).
-// Everything else body-parser raises (unsupported charset or encoding, an aborted upload)
-// carries its own status, so it goes on to Express's error handler. Requests under the MCP
-// path are left to the MCP endpoint, which answers in JSON-RPC.
+// A body the parser refused is the caller's to fix, so it is answered like any other refusal.
+// Requests under the MCP path are left to the MCP endpoint, which answers in JSON-RPC.
 const handleBodyError =
     (mcpPath: string | null) =>
     (error: unknown, req: Request, res: Response, next: NextFunction): void => {
@@ -317,7 +313,7 @@ const handleBodyError =
 
         if (!status || (mcpPath && isUnderPath(req.path, mcpPath))) return next(error)
 
-        res.status(status).send(status === 413 ? 'Request body too large!' : 'Can not parse request!')
+        res.status(status).json({ error: status === 413 ? 'Request body too large!' : 'Can not parse request!' })
     }
 
 const isUnderPath = (requestPath: string, basePath: string): boolean =>

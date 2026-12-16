@@ -1590,8 +1590,9 @@ async function runErrorTests() {
         })
 
         // Express's default handler answered these with an HTML page holding a stack trace
-        await test('a body in a bad charset or encoding is a 415, and broken compression a 400', async () => {
+        await test('a body that cannot be read is answered in JSON, as a 400 or a 415', async () => {
             const badBodies: [string, Record<string, string>, string | Uint8Array, number][] = [
+                ['cut JSON', {}, '{"rows":', 400],
                 ['charset', { 'content-type': 'application/json; charset=bad' }, '{}', 415],
                 ['encoding', { 'content-encoding': 'zstd-x' }, '{}', 415],
                 ['gzip', { 'content-encoding': 'gzip' }, 'not gzip', 400],
@@ -1602,7 +1603,10 @@ async function runErrorTests() {
             for (const [name, badHeaders, body, status] of badBodies) {
                 const http = await postRaw(`${origin}/bridge/bulk.save`, body, badHeaders)
                 assert(http.status === status, `${name} on HTTP: expected ${status}, got ${http.status}`)
-                assert(!/<html|node_modules/i.test(http.text), `${name} on HTTP: got ${http.text.slice(0, 200)}`)
+                assert(
+                    http.text === '{"error":"Can not parse request!"}',
+                    `${name} on HTTP: got ${http.text.slice(0, 200)}`
+                )
 
                 const mcp = await postRaw(`${origin}/bridge/mcp`, body, badHeaders)
                 assert(mcp.status === status, `${name} on MCP: expected ${status}, got ${mcp.status}`)
