@@ -270,22 +270,85 @@ export function defineEntry(entry: any): any {
     return entry
 }
 
-const NO_ARGS_SCHEMA = { type: 'object' as const, properties: {}, additionalProperties: false as const }
+// The parts of a generated JSON Schema this file reads
+type JSONSchema = {
+    type?: string
+    properties?: Record<string, JSONSchema>
+    required?: string[]
+    allOf?: JSONSchema[]
+    anyOf?: JSONSchema[]
+    oneOf?: JSONSchema[]
+    $ref?: string
+    $defs?: Record<string, JSONSchema>
+    [keyword: string]: any
+}
+
+type ObjectSchema = JSONSchema & { type: 'object' }
+
+const NO_ARGS_SCHEMA: ObjectSchema = { type: 'object', properties: {}, additionalProperties: false }
 
 // A tool's args are what the model sends, so they're listed in input mode: a `.default()`
-// field is optional there, as Zod treats it when parsing. MCP requires an object root, so a
-// union of objects is listed as an object constrained by `anyOf` rather than dropped to a
-// no-args tool that can never pass validation.
-export function toToolInputSchema(args?: z.ZodType) {
+// field is optional there, as Zod treats it when parsing. MCP needs an object root, and
+// Anthropic and OpenAI refuse a whole request when one tool has `anyOf`, `oneOf` or `allOf` at
+// its root, so a union or an intersection is listed as one flat object with every variant's
+// fields. Zod still checks the real schema when the tool is called.
+export function toToolInputSchema(args?: z.ZodType): ObjectSchema {
     if (!args) return { ...NO_ARGS_SCHEMA }
 
-    const jsonSchema = schemaToJSONSchema(args, 'input')
-    if (jsonSchema?.type === 'object') return jsonSchema
+    const { $defs = {}, ...root }: JSONSchema = schemaToJSONSchema(args, 'input')
+    const objectSchema = mergeObjects(objectVariantsOf(root, $defs), 'anyOf')
+    if (!objectSchema) return { ...NO_ARGS_SCHEMA }
 
-    const branches = jsonSchema?.anyOf ?? jsonSchema?.oneOf
-    if (Array.isArray(branches)) return { type: 'object' as const, anyOf: branches }
+    // Recursive and shared schemas are listed once here, and referred to from the fields
+    return Object.keys($defs).length ? { ...objectSchema, $defs } : objectSchema
+}
 
-    return { ...NO_ARGS_SCHEMA }
+// The object shapes a value of `schema` can take. Anything else in a union (a null, a string) can't
+// be a tool's arguments, so it is left out.
+function objectVariantsOf(schema: JSONSchema | undefined, $defs: Record<string, JSONSchema>): ObjectSchema[] {
+    if (!schema) return []
+    if (schema.$ref) return objectVariantsOf($defs[schema.$ref.replace('#/$defs/', '')], $defs)
+    if (isObjectSchema(schema)) return [schema]
+
+    if (schema.allOf) {
+        const parts = schema.allOf.flatMap(part => mergeObjects(objectVariantsOf(part, $defs), 'anyOf') ?? [])
+        const merged = mergeObjects(parts, 'allOf')
+        return merged ? [merged] : []
+    }
+
+    return (schema.anyOf ?? schema.oneOf ?? []).flatMap(variant => objectVariantsOf(variant, $defs))
+}
+
+const isObjectSchema = (schema: JSONSchema): schema is ObjectSchema => schema.type === 'object'
+
+// One object with the fields of them all. The parts of an intersection ('allOf') each require
+// their own fields; a union ('anyOf') requires only what every variant does.
+function mergeObjects(schemas: ObjectSchema[], combine: 'allOf' | 'anyOf'): ObjectSchema | undefined {
+    if (schemas.length < 2) return schemas[0]
+
+    const keys = [...new Set(schemas.flatMap(schema => Object.keys(schema.properties ?? {})))]
+
+    const fieldOf = (key: string): JSONSchema => {
+        const fields = schemas.flatMap(({ properties = {} }) =>
+            Object.hasOwn(properties, key) ? [properties[key]] : []
+        )
+        // Listed once when the schemas describe it the same way
+        const distinct = [...new Map(fields.map(field => [JSON.stringify(field), field])).values()]
+        return distinct.length === 1 ? distinct[0] : { [combine]: distinct }
+    }
+
+    const isRequired = (key: string): boolean => {
+        const requiresKey = (schema: ObjectSchema) => schema.required?.includes(key) ?? false
+        return combine === 'allOf' ? schemas.some(requiresKey) : schemas.every(requiresKey)
+    }
+
+    const required = keys.filter(isRequired)
+
+    return {
+        type: 'object',
+        properties: Object.fromEntries(keys.map(key => [key, fieldOf(key)])),
+        ...(required.length ? { required } : {})
+    }
 }
 
 // `io` picks which side of a transform the schema describes: 'input' for what a caller sends
@@ -310,7 +373,7 @@ export function schemaToJSONSchema(schema: z.ZodType, io: 'input' | 'output' = '
 
 // What an MCP client may validate a result against. Only an object root qualifies: MCP's
 // `structuredContent` must be an object, so arrays and unions are returned as text alone.
-export function toToolOutputSchema(res: z.ZodType): { type: 'object'; [key: string]: unknown } | undefined {
+export function toToolOutputSchema(res: z.ZodType): ObjectSchema | undefined {
     const jsonSchema = schemaToJSONSchema(res, 'output')
 
     return jsonSchema?.type === 'object' ? jsonSchema : undefined

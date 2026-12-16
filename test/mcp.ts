@@ -58,10 +58,18 @@ type MCPResponse = {
     }
 }
 
+type ListedSchema = {
+    type: string
+    properties: Record<string, unknown>
+    required?: string[]
+    $defs?: Record<string, unknown>
+}
+
 type ListedTool = {
     name: string
     title?: string
     annotations?: { readOnlyHint?: boolean }
+    inputSchema: ListedSchema
     outputSchema?: { type?: string }
 }
 
@@ -1020,6 +1028,46 @@ const shapeEntries = {
 }
 const shapeBridge = defineBridge(shapeEntries)
 
+const treeNode = z.object({
+    value: z.string(),
+    get children() {
+        return z.array(treeNode)
+    }
+})
+
+// Every args root whose JSON Schema is not an object by itself
+const rootEntries = {
+    'tree.save': defineEntry({
+        args: z.discriminatedUnion('op', [
+            z.object({ op: z.literal('put'), node: treeNode }),
+            z.discriminatedUnion('op', [
+                z.object({ op: z.literal('move'), to: z.string() }),
+                z.object({ op: z.literal('clear') })
+            ])
+        ]),
+        res: z.string(),
+        handler: async args => args.op
+    }),
+    'note.add': defineEntry({
+        args: z.object({ text: z.string() }).nullable(),
+        res: z.string(),
+        handler: async args => args?.text ?? ''
+    }),
+    'page.list': defineEntry({
+        args: z
+            .object({ cursor: z.string() })
+            .and(z.union([z.object({ team: z.string() }), z.object({ user: z.string() })])),
+        res: z.string(),
+        handler: async args => args.cursor
+    }),
+    // Listed as a `$ref` to its own definition
+    'user.save': defineEntry({
+        args: z.object({ name: z.string() }).meta({ id: 'TestUser' }).optional(),
+        res: z.string(),
+        handler: async args => args?.name ?? ''
+    })
+}
+
 // Results that don't match their own `res`: one with an undeclared key, one with a wrong type
 const profileEntries = {
     'profile.get': defineEntry({
@@ -1085,10 +1133,84 @@ async function runSafetyAndSchemaTests() {
         assert(!required.includes('country'), 'A .default() field must not be listed as required')
     })
 
-    await test('a union args root is listed as an object with anyOf, not as a no-args tool', () => {
-        const schema = toToolInputSchema(shapeEntries['shape.area'].args) as { type: string; anyOf?: unknown[] }
-        assert(schema.type === 'object', `Expected type "object", got ${schema.type}`)
-        assert(schema.anyOf?.length === 2, `Expected 2 anyOf branches, got ${schema.anyOf?.length}`)
+    await test('a union args root is listed as one flat object, requiring only what every variant requires', () => {
+        const area = toToolInputSchema(shapeEntries['shape.area'].args)
+        assert(
+            isDeepStrictEqual(area, {
+                type: 'object',
+                properties: { radius: { type: 'number' }, side: { type: 'number' } }
+            }),
+            `Got ${JSON.stringify(area)}`
+        )
+
+        const save = toToolInputSchema(rootEntries['tree.save'].args) as ListedSchema
+        assert(isDeepStrictEqual(save.required, ['op']), `Expected only "op" required, got ${save.required}`)
+        assert(
+            isDeepStrictEqual(save.properties.op, {
+                anyOf: [
+                    { type: 'string', const: 'put' },
+                    { type: 'string', const: 'move' },
+                    { type: 'string', const: 'clear' }
+                ]
+            }),
+            `A key the variants disagree on: ${JSON.stringify(save.properties.op)}`
+        )
+        assert(isDeepStrictEqual(save.properties.to, { type: 'string' }), 'A nested union lost its fields')
+    })
+
+    await test('a nullable or intersected args root is listed with its fields, not as a no-args tool', () => {
+        const nullable = toToolInputSchema(rootEntries['note.add'].args) as ListedSchema
+        assert(isDeepStrictEqual(nullable.required, ['text']), `nullable: got ${JSON.stringify(nullable)}`)
+
+        const intersected = toToolInputSchema(rootEntries['page.list'].args) as ListedSchema
+        assert(
+            isDeepStrictEqual(Object.keys(intersected.properties), ['cursor', 'team', 'user']) &&
+                isDeepStrictEqual(intersected.required, ['cursor']),
+            `intersection: got ${JSON.stringify(intersected)}`
+        )
+    })
+
+    // The Anthropic and OpenAI APIs refuse a whole request when one tool has any of these at its root
+    await test('no listed tool has anyOf, oneOf or allOf at its root, and every $ref resolves', async () => {
+        const listings: Record<string, ListedSchema[]> = {
+            openai: (getTools(rootEntries, { format: 'openai' }) as any[]).map(tool => tool.function.parameters),
+            anthropic: (getTools(rootEntries, { format: 'anthropic' }) as any[]).map(tool => tool.input_schema),
+            'json-schema': (getTools(rootEntries, { format: 'json-schema' }) as any[]).map(tool => tool.parameters)
+        }
+        const { server, url } = await startMCPServer({ toolMode: 'attach_all' }, rootEntries)
+        try {
+            const response = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+            listings.mcp = (response.body?.result?.tools ?? []).map(tool => tool.inputSchema)
+        } finally {
+            server.close()
+        }
+
+        for (const [format, schemas] of Object.entries(listings)) {
+            assert(schemas.length === Object.keys(rootEntries).length, `${format}: listed ${schemas.length} tools`)
+
+            for (const schema of schemas) {
+                const text = JSON.stringify(schema)
+                assert(schema.type === 'object', `${format}: the root is not an object: ${text}`)
+                assert(
+                    !('anyOf' in schema) && !('oneOf' in schema) && !('allOf' in schema),
+                    `${format}: a combinator at the root: ${text}`
+                )
+                for (const [, name] of text.matchAll(/"\$ref":"#\/\$defs\/([^"]+)"/g))
+                    assert(!!schema.$defs?.[name], `${format}: $ref to a missing $defs/${name}: ${text}`)
+            }
+        }
+    })
+
+    await test('every variant of a union args entry is still callable, and still checked', async () => {
+        const rootBridge = defineBridge(rootEntries)
+        const save = (args: Record<string, unknown>) =>
+            handleToolCall(rootBridge, rootEntries, { name: 'tree_save', arguments: args })
+
+        const node = { value: 'root', children: [{ value: 'leaf', children: [] }] }
+        assert((await save({ op: 'put', node })) === 'put', 'put failed')
+        assert((await save({ op: 'move', to: 'trash' })) === 'move', 'move failed')
+        assert((await save({ op: 'clear' })) === 'clear', 'clear failed')
+        await expectReject(() => save({ op: 'put' }), 'node: ')
     })
 
     await test('a union args entry is callable with either branch', async () => {
