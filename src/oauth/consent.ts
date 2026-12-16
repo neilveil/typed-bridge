@@ -23,6 +23,9 @@ export type ConsentSettings = {
 // What `oauth.decide` leaves for the completion route
 type Completion = { subject: string; approve: boolean; nonceHash: string; expiresAt: number }
 
+// Both routes carry the request ID in their URL, and the completion URL the nonce too
+const NO_REFERRER = { 'Referrer-Policy': 'no-referrer' }
+
 const NOT_FOUND = 'This sign-in request was not found or has expired. Start again from your app.'
 
 /**
@@ -32,6 +35,8 @@ const NOT_FOUND = 'This sign-in request was not found or has expired. Start agai
 export function mountConsentRoutes(app: Application, provider: Provider, settings: ConsentSettings): void {
     // Where the engine sends the browser when it needs the user: on to the app's page
     app.get(interactionPath(':uid'), async (req: Request, res: Response) => {
+        res.set(NO_REFERRER)
+
         const interaction = await provider.Interaction.find(String(req.params.uid))
         if (!interaction) return void sendPage(res, 404, NOT_FOUND)
 
@@ -42,9 +47,13 @@ export function mountConsentRoutes(app: Application, provider: Provider, setting
 
     // Where the app's page sends the browser after `oauth.decide`. It needs the engine's cookie,
     // which only the browser that started this sign-in has, and the one-time nonce, which only
-    // the app's page got. Knowing a request ID is never enough.
+    // the user who answered got. So a leaked request ID can't finish a sign-in on its own, but it
+    // does let another signed-in user answer first: the real user then gets a 409, and opening
+    // that person's completion URL would connect the client to that person's account. The login
+    // page is on another origin, so nothing here can tell the two users apart. The ID has to
+    // stay secret instead, which is why neither route sends a referrer.
     app.get(`${interactionPath(':uid')}/complete`, async (req: Request, res: Response) => {
-        res.set('Content-Security-Policy', "frame-ancestors 'none'")
+        res.set({ 'Content-Security-Policy': "frame-ancestors 'none'", ...NO_REFERRER })
 
         try {
             const uid = String(req.params.uid)

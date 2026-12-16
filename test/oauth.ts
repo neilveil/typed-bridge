@@ -1102,6 +1102,36 @@ async function main() {
             return { status: response.status, frameAncestors: response.headers.get('content-security-policy') }
         }
 
+        await test('the request ID and nonce never leave in a Referer header', async () => {
+            const client = await register(app)
+            const browser = new Browser()
+            const visits: [string, string | null][] = []
+            const visit = async (name: string, url: URL) => {
+                const response = await browser.request(url)
+                await response.text()
+                visits.push([`${name} ${response.status}`, response.headers.get('referrer-policy')])
+                return response
+            }
+
+            const authorized = await browser.request(authorizeUrl(app, client))
+            const interaction = new URL(authorized.headers.get('location')!, app.issuer)
+            const toLogin = await visit('interaction', interaction)
+            const requestId = new URL(toLogin.headers.get('location')!).searchParams.get('request')!
+            const completion = new URL(await answerAs(app, requestId, 'alice'))
+            const withoutNonce = new URL(completion)
+            withoutNonce.searchParams.delete('nonce')
+
+            await visit('completion', withoutNonce)
+            await visit('completion', completion)
+            await visit('interaction', new URL(`${app.issuer}/interaction/unknown`))
+
+            assert(
+                visits.map(([name]) => name).join() === 'interaction 303,completion 400,completion 303,interaction 404',
+                `Visited ${visits.map(([name]) => name)}`
+            )
+            for (const [name, policy] of visits) assert(policy === 'no-referrer', `${name}: Referrer-Policy ${policy}`)
+        })
+
         await test('the completion URL fails without the engine cookie', async () => {
             const completion = await answered(new Browser())
             const result = await completionStatus(new Browser(), completion)

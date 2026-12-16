@@ -384,7 +384,9 @@ location.assign(redirectTo)
 
 **Show who is asking, and what was checked.** `clientName` is the client's own claim. `clientHost` is the host that publishes the client's details, and it's proven: `clientVerified` is `true` only then. A client that registered itself (DCR) has `clientHost: null` and `clientVerified: false`, so mark its name as unverified. Always show `redirectHost`, because that is where the sign-in really goes. It is `null` when the client is an app with its own URL scheme.
 
-Open `redirectTo` with a full-page navigation, never `fetch`. It lands on Typed Bridge, which checks a cookie it set in this browser when the sign-in started, so a leaked request ID can't finish someone else's sign-in. Each request can be answered once.
+Open `redirectTo` with a full-page navigation, never `fetch`. It lands on Typed Bridge, which checks a cookie it set in this browser when the sign-in started. Each request can be answered once.
+
+**Keep the request ID private.** The sign-in page must not leak `request`: don't log the page's URL, and don't load third-party scripts that can read it. Anyone signed in to your app who gets the ID can answer the request before the real user does.
 
 **5. Give it a store.** Registered clients, pending sign-ins, codes and tokens live in a store you provide, so every instance of your app sees the same state. A store is four functions:
 
