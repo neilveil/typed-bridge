@@ -2372,6 +2372,25 @@ async function runMountTests() {
             server.close()
         }
     })
+
+    await test('a path with a trailing slash serves its account labels', async () => {
+        const { server, url } = await startMCPServer({ path: '/mcp/', auth: stubAuth() }, identityEntries)
+        try {
+            for (const path of ['', '/', '/work']) {
+                const response = await postRaw(`${url}${path}`, JSON.stringify(INITIALIZE), { authorization: '' })
+                assert(response.status === 401, `/mcp${path}: expected 401, got ${response.status}`)
+            }
+
+            const response = await fetch(`${url}/work`, { method: 'POST' })
+            const challenge = response.headers.get('www-authenticate') ?? ''
+            assert(
+                challenge.includes(`resource_metadata="${metadataUrlOf('/mcp/work')}"`),
+                `The challenge names the wrong metadata: ${challenge}`
+            )
+        } finally {
+            server.close()
+        }
+    })
 }
 
 const metadataUrlOf = (resourcePath: string) => `${PUBLIC_URL}/.well-known/oauth-protected-resource${resourcePath}`

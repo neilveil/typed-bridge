@@ -153,7 +153,7 @@ export function mountMCPEndpoint(
     app.all(mountPath, ...guards, mcpAuthGate(options.auth, resource, false), serve)
 
     if (resource.accountLabels)
-        app.all(`${mountPath}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
+        app.all(`${mountPath.replace(/\/+$/, '')}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
 }
 
 // DNS-rebinding and cross-site protection, each off until the app names what it trusts
