@@ -2,17 +2,7 @@ import { errors, getQuickJS, QuickJSContext, QuickJSDeferredPromise, QuickJSWASM
 import { config } from '../config'
 import { BridgeError } from '../error'
 import { ToolCaller } from '../middleware'
-import {
-    Bridge,
-    BridgeEntries,
-    getEntry,
-    isEntryVisible,
-    resolveEntryKey,
-    toolNotFound,
-    toolUse,
-    toPublicToolError,
-    ToolSurface
-} from '.'
+import { Bridge, BridgeEntries, toolUse, toPublicToolError, ToolSurface, visibleEntry } from '.'
 
 export type RunScriptContext = {
     context?: unknown
@@ -201,9 +191,7 @@ async function runToolCall(
             `Script exceeded maxToolCalls (${maxToolCalls}). Batch or narrow the work, then return what you have.`
         )
 
-    const entryKey = resolveEntryKey(entries, name)
-    const entry = entryKey ? getEntry(entries, entryKey) : undefined
-    if (!entryKey || !entry || !isEntryVisible(entry, ctx.surface)) throw toolNotFound(name)
+    const { entryKey, entry } = visibleEntry(entries, name, ctx.surface)
 
     // tool_script is listed as read-only, and a client may auto-approve it on that promise, so
     // it can never reach an entry that writes
@@ -220,7 +208,11 @@ async function runToolCall(
         throw new BridgeError(`callTool("${name}") received invalid JSON arguments`)
     }
 
-    return toolUse(bridge, entryKey, args, ctx.context, ctx.caller, { enforceLimit: false })
+    return toolUse(bridge, entryKey, args, ctx.context, ctx.caller, {
+        entry,
+        surface: ctx.surface,
+        enforceLimit: false
+    })
 }
 
 // Rejects with the script's timeout once the deadline passes, so a run never outlives it

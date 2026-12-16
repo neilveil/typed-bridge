@@ -9,7 +9,7 @@
 
 import { z } from 'zod'
 import { config } from '../src/config'
-import { defineBridge, defineEntry, handleToolCall } from '../src/tools'
+import { BridgeEntries, defineBridge, defineEntry, handleToolCall } from '../src/tools'
 import { entries } from '../src/demo/bridge'
 // Side-effect import: registers the demo's auth middleware, which runs on tool calls too.
 import '../src/demo/middleware'
@@ -58,6 +58,24 @@ const runScriptTool = (code: string, options?: { surface?: 'llm' | 'mcp'; header
         { name: 'tool_script', arguments: { code } },
         { context, surface: options?.surface || 'llm', headers: options?.headers ?? headers }
     )
+
+// Run a script over entries of the test's own
+const runOver = (scriptEntries: BridgeEntries, code: string, surface: 'llm' | 'mcp' = 'llm'): Promise<unknown> =>
+    handleToolCall(
+        defineBridge(scriptEntries),
+        scriptEntries,
+        { name: 'tool_script', arguments: { code } },
+        { surface }
+    )
+
+// An entry a script may call, returning whatever the test needs
+const readEntry = (handler: (args: { count?: number }) => Promise<unknown>) =>
+    defineEntry({
+        annotations: { readOnlyHint: true },
+        args: z.object({ count: z.number().optional() }),
+        res: z.any(),
+        handler
+    })
 
 async function main() {
     console.log('\n--- tool_script sandbox ---\n')
@@ -320,6 +338,41 @@ async function main() {
         } finally {
             config.script.memoryBytes = original
         }
+    })
+
+    // --- res and visibility, as on a direct call ---
+
+    await test('a field res does not declare never reaches a script on MCP', async () => {
+        const account = defineEntry({
+            annotations: { readOnlyHint: true },
+            res: z.object({ id: z.number() }),
+            // What a careless handler returns: a whole database row
+            handler: async (): Promise<{ id: number }> => JSON.parse('{"id":1,"passwordHash":"secret"}')
+        })
+        const seen = await runOver({ account }, `return await callTool('account', {})`, 'mcp')
+        assert(JSON.stringify(seen) === '{"id":1}', `The script saw ${JSON.stringify(seen)}`)
+    })
+
+    await test('a result that fails res rejects the callTool on MCP', async () => {
+        const broken = defineEntry({
+            annotations: { readOnlyHint: true },
+            res: z.object({ id: z.number() }),
+            handler: async () => JSON.parse('{"id":"not-a-number"}')
+        })
+        await expectReject(
+            () => runOver({ broken }, `return await callTool('broken', {})`, 'mcp'),
+            'Result did not match the declared schema'
+        )
+    })
+
+    await test('a hidden entry never stands in front of a visible one with the same wire name', async () => {
+        const hidden = { ...readEntry(async () => 'hidden'), mcp: false, llm: false }
+        const visible = readEntry(async () => 'visible')
+        const answer = await runOver(
+            { 'stock.item_list': hidden, 'stock_item.list': visible },
+            `return await callTool('stock_item_list', {})`
+        )
+        assert(answer === 'visible', `Expected the visible entry, got ${JSON.stringify(answer)}`)
     })
 
     // --- gating ---

@@ -506,12 +506,6 @@ export function visibleEntry(
     throw toolNotFound(name)
 }
 
-// Both are `visibleEntry` in pieces, without the visibility check. Only script.ts still uses them.
-export const getEntry = (entries: BridgeEntries, name: string): BridgeEntry | undefined => getOwn(entries, name)
-
-export const resolveEntryKey = (entries: BridgeEntries, name: string): string | undefined =>
-    getEntry(entries, name) ? name : Object.keys(entries).find(key => toWireName(key) === name)
-
 // --- Direct tool generation (attach all tools to LLM) ---
 
 export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) {
