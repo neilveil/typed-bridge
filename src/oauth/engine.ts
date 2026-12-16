@@ -65,7 +65,9 @@ export function createEngine(settings: EngineSettings): Provider {
             // token bound to a key would be accepted from anyone holding it.
             dPoP: { enabled: false },
             revocation: { enabled: true },
-            registration: { enabled: settings.dcr },
+            // The access token would be a second row per client that never expires, and it is for
+            // editing the registration, which the engine doesn't offer here
+            registration: { enabled: settings.dcr, issueRegistrationAccessToken: false },
             clientIdMetadataDocument: {
                 enabled: settings.cimd,
                 ack: 'draft-03',

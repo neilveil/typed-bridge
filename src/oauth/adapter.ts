@@ -19,6 +19,10 @@ const REFRESH_REUSE_SECONDS = 30
 // mark first and make the token look unused
 const MARK_MARGIN_SECONDS = 60
 
+// Anyone can register a client, and its row is kept for good. The engine allows a client metadata
+// document the same size.
+const MAX_CLIENT_BYTES = 5120
+
 const epochNow = () => Math.floor(Date.now() / 1000)
 const hashOf = (id: string) => createHash('sha256').update(id).digest('base64url')
 
@@ -37,6 +41,9 @@ export function storeAdapter(store: OAuthStore): new (model: string) => Adapter 
         }
 
         async upsert(id: string, payload: AdapterPayload, expiresIn: number): Promise<void> {
+            if (this.model === 'Client' && Buffer.byteLength(JSON.stringify(payload)) > MAX_CLIENT_BYTES)
+                throw new errors.InvalidClientMetadata(`client metadata is larger than ${MAX_CLIENT_BYTES} bytes`)
+
             // `jti` repeats the ID, so a credential's stays out of the value too
             const { jti: _jti, ...withoutId } = payload
             const value = this.isCredential ? withoutId : payload

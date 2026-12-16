@@ -1137,6 +1137,41 @@ async function main() {
             assert(wrong.length === 0, wrong.join(' | '))
         })
 
+        // Registration is open and a client row never expires, so each one has to stay small
+        await test('a registration stores one row, and an oversized one stores nothing', async () => {
+            const rowsFor = async (metadata: Record<string, unknown>) => {
+                app.store.calls.length = 0
+                const response = await requestRegistration(app, metadata)
+                const rows = app.store.calls.filter(call => call.operation !== 'get').map(call => call.key)
+                return { status: response.status, body: await response.json(), rows }
+            }
+
+            const normal = await rowsFor({})
+            assert(normal.status === 201, `Registration: ${normal.status}`)
+            assert(
+                normal.rows.join() === `oauth:Client:${normal.body.client_id}`,
+                `One registration wrote ${normal.rows}`
+            )
+
+            const oversized = await rowsFor({ client_name: 'x'.repeat(50_000) })
+            assert(
+                oversized.status === 400 && oversized.body.error === 'invalid_client_metadata',
+                `A 50 KB name: ${oversized.status} ${JSON.stringify(oversized.body).slice(0, 200)}`
+            )
+            assert(oversized.rows.length === 0, `A refused registration wrote ${oversized.rows}`)
+        })
+
+        // The row holds more than the client sent. Were it measured again when it is read, a client
+        // just under the limit would register and then be unknown.
+        await test('a client just under the size limit can sign in', async () => {
+            let client: Registered | undefined
+            for (let length = 5120; !client; length -= 5) {
+                const response = await requestRegistration(app, { client_name: 'x'.repeat(length) })
+                if (response.status === 201) client = (await response.json()) as Registered
+            }
+            assert((await signIn(app, new Browser(), client, 'alice')).code, 'No code')
+        })
+
         // claude.ai asks for jwt-bearer too, and RFC 7591 section 2 lets a server grant less
         await test('a grant type this server lacks is dropped, not refused', async () => {
             const client = await register(app, {
