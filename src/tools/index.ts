@@ -1,9 +1,10 @@
 import { IncomingHttpHeaders } from 'node:http'
+import { Request } from 'express'
 import { z } from 'zod'
 import { config } from '../config'
 import { BridgeError, toPublicError } from '../error'
 import { getOwn } from '../helpers'
-import { runMiddlewaresForTool } from '../middleware'
+import { AuthIdentity, runMiddlewaresForTool, ToolCaller } from '../middleware'
 import { runScript } from './script'
 
 // MCP's behaviour hints for a tool. Clients use them to decide what to auto-approve and what to
@@ -104,9 +105,15 @@ export interface GetToolsOptions {
 export interface HandleToolCallOptions {
     context?: unknown
     surface?: ToolSurface
-    // Request headers forwarded to the middleware chain. MCP supplies the client's
-    // forwarded headers automatically; LLM/direct callers pass them in (e.g. `req.headers`).
+    // The Express request the call came in on. Middlewares then see that request, with `path`
+    // set to the entry name and `body` to the arguments. MCP passes its own; an LLM loop may
+    // pass its `req`, or just `headers`
+    req?: Request
+    // Headers for the middleware chain when there is no `req` (e.g. `req.headers`)
     headers?: IncomingHttpHeaders
+    // The verified caller, written into `context.auth` after the middleware chain. MCP sets it
+    // from its bearer check; an LLM loop leaves it unset
+    auth?: AuthIdentity
     // The mode the tool list was built with. Default 'attach_all', where the discovery tools
     // (tool_search, tool_describe, tool_use) are refused; a loop that lists them with
     // `getTools(…, { toolMode: 'on_demand' })` passes 'on_demand' here too.
@@ -669,7 +676,7 @@ export async function toolUse(
     name: string,
     args: unknown,
     context?: unknown,
-    headers?: IncomingHttpHeaders,
+    caller: ToolCaller = {},
     // `enforceLimit: false` skips the output cap for this call. Used by `tool_script`, where
     // per-call results stay inside the sandbox and only the script's final return is capped.
     // `entry` and `surface` are only read to word the cap error; they never gate execution.
@@ -679,8 +686,9 @@ export async function toolUse(
     if (!handler) throw toolNotFound(name)
 
     // Run the same pattern-matched middleware chain as HTTP. The caller-supplied context is
-    // the base; middleware-derived context is merged on top (more authoritative, header-derived).
-    const middlewareContext = await runMiddlewaresForTool(name, headers)
+    // the base; middleware-derived context is merged on top (more authoritative), and it ends
+    // with the verified `auth`, so the caller's context can't set that either.
+    const middlewareContext = await runMiddlewaresForTool(name, args, caller)
     const base = context && typeof context === 'object' ? context : {}
     const mergedContext = { ...base, ...middlewareContext }
 
@@ -697,7 +705,7 @@ export async function handleMetaToolCall(
     toolCall: ToolCall,
     context?: unknown,
     surface: ToolSurface = 'llm',
-    headers?: IncomingHttpHeaders
+    caller: ToolCaller = {}
 ): Promise<unknown> {
     switch (toolCall.name) {
         case 'tool_search':
@@ -713,7 +721,7 @@ export async function handleMetaToolCall(
             const entry = entryKey ? getEntry(entries, entryKey) : undefined
             if (!entryKey || !entry || !isEntryVisible(entry, surface)) throw toolNotFound(args.name)
 
-            return toolUse(bridge, entryKey, args.arguments || {}, context, headers, { entry, surface })
+            return toolUse(bridge, entryKey, args.arguments || {}, context, caller, { entry, surface })
         }
 
         case 'tool_script': {
@@ -721,7 +729,7 @@ export async function handleMetaToolCall(
             if (!config.script.enabled || !config.script.surfaces.includes(surface)) throw toolNotFound('tool_script')
 
             // The sandbox runs uncapped internally; only the final return value is limit-checked.
-            const value = await runScript(bridge, entries, toolCall.arguments?.code, { context, surface, headers })
+            const value = await runScript(bridge, entries, toolCall.arguments?.code, { context, surface, caller })
             enforceToolOutputLimit(value, { surface, fromScript: true })
 
             return value
@@ -789,7 +797,7 @@ async function dispatchToolCall(
     const surface = options?.surface || 'llm'
     const toolMode = options?.toolMode || 'attach_all'
     const context = options?.context
-    const headers = options?.headers
+    const caller: ToolCaller = { req: options?.req, headers: options?.headers, auth: options?.auth }
 
     if (isMetaToolName(toolCall.name)) {
         // Only what the mode lists is callable: in attach_all every entry is already a tool of
@@ -797,7 +805,7 @@ async function dispatchToolCall(
         if (!metaToolDefs(surface, toolMode).some(tool => tool.name === toolCall.name))
             throw toolNotFound(toolCall.name)
 
-        return handleMetaToolCall(bridge, entries, toolCall, context, surface, headers)
+        return handleMetaToolCall(bridge, entries, toolCall, context, surface, caller)
     }
 
     // Direct entry call, by its wire name or its entry key: respect per-surface visibility.
@@ -809,7 +817,7 @@ async function dispatchToolCall(
     // executed result — the only place output is unbounded. Discovery results (tool_search /
     // tool_describe) are deliberately left uncapped, and skip middleware, so a blanket search
     // can never deadlock the model's own recovery path.
-    return toolUse(bridge, entryKey, toolCall.arguments || {}, context, headers, { entry, surface })
+    return toolUse(bridge, entryKey, toolCall.arguments || {}, context, caller, { entry, surface })
 }
 
 // What a model sees when a call fails, on MCP and in an app's own LLM loop alike: the text of

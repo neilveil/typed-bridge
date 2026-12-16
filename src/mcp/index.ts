@@ -5,6 +5,7 @@ import { Application, NextFunction, Request, RequestHandler, Response } from 'ex
 import { hostHeaderValidation, originValidation } from '@modelcontextprotocol/express'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import {
+    AuthInfo,
     CacheHint,
     CallToolResult,
     createMcpHandler,
@@ -17,6 +18,7 @@ import {
 } from '@modelcontextprotocol/server'
 import { config } from '../config'
 import { bodyErrorStatus, BridgeError } from '../error'
+import { AuthIdentity } from '../middleware'
 import {
     Bridge,
     BridgeEntries,
@@ -161,20 +163,21 @@ function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOpt
 
     server.setRequestHandler('tools/list', async () => ({ tools: listTools(entries, toolMode) }))
 
-    server.setRequestHandler('tools/call', async request => {
+    server.setRequestHandler('tools/call', async (request, ctx) => {
         const { name, arguments: args } = request.params
         const req = expressRequestStore.getStore()
+        const auth = toAuthIdentity(ctx.http?.authInfo)
 
         try {
             // Dispatch on the name: the meta-tools this mode lists run their flow, anything else
-            // runs the entry it names. The client's headers drive the middleware chain, which
-            // builds the handler context. Visibility (`mcp: false`) and the output limit are
-            // enforced inside.
+            // runs the entry it names. The client's request drives the middleware chain, which
+            // builds the handler context, and the verified caller becomes `context.auth`.
+            // Visibility (`mcp: false`) and the output limit are enforced inside.
             const result = await handleToolCall(
                 bridge,
                 entries,
                 { name, arguments: args || {} },
-                { surface: 'mcp', headers: req?.headers, toolMode }
+                { surface: 'mcp', req, auth, toolMode }
             )
 
             return toCallToolResult(server, structuredEntryFor(entries, name), name, result)
@@ -188,6 +191,27 @@ function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOpt
     })
 
     return server
+}
+
+// The SDK's AuthInfo as the bearer gate fills it: `subject`, `via` and `label` ride in `extra`.
+// Without a subject there is no one to name, so the call carries no identity.
+function toAuthIdentity(authInfo: AuthInfo | undefined): AuthIdentity | undefined {
+    const extra = authInfo?.extra
+    const subject = extra?.subject
+    if (!authInfo || typeof subject !== 'string' || !subject) return undefined
+
+    const via = extra?.via === 'static' ? 'static' : 'oauth'
+    const label = typeof extra?.label === 'string' ? extra.label : undefined
+
+    return {
+        via,
+        subject,
+        ...(via === 'oauth' && { clientId: authInfo.clientId }),
+        scopes: authInfo.scopes,
+        ...(authInfo.expiresAt !== undefined && { expiresAt: authInfo.expiresAt }),
+        ...(authInfo.resource && { resource: authInfo.resource.href }),
+        ...(label && { label })
+    }
 }
 
 // Leaves out what the app didn't set, so clients see no empty fields

@@ -15,6 +15,7 @@ import express from 'express'
 import { request as httpRequest, Server } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
 import { config } from '../src/config'
@@ -594,6 +595,8 @@ async function main() {
 
     await runSafetyAndSchemaTests()
 
+    await runIdentityTests()
+
     // --- MCP transport: stateless, no sessions ---
 
     console.log('\n--- MCP transport (stateless) ---\n')
@@ -1126,6 +1129,197 @@ async function runSafetyAndSchemaTests() {
     })
 }
 
+// --- Phase 4: one identity on MCP and tool_script ---
+
+// What the bearer gate leaves on the request once it accepts a token; the SDK hands it to tool
+// handlers as ctx.http.authInfo
+const SIGNED_IN = {
+    token: 'opaque-token',
+    clientId: 'client-1',
+    scopes: ['mcp'],
+    expiresAt: 2_000_000_000,
+    resource: new URL('http://127.0.0.1/mcp/work'),
+    extra: { subject: 'user-42', via: 'oauth', label: 'work' }
+}
+
+const SIGNED_IN_IDENTITY = {
+    via: 'oauth',
+    subject: 'user-42',
+    clientId: 'client-1',
+    scopes: ['mcp'],
+    expiresAt: 2_000_000_000,
+    resource: 'http://127.0.0.1/mcp/work',
+    label: 'work'
+}
+
+// Every context identity.whoami ran with, newest last
+const seenContexts: any[] = []
+
+const identityEntries = {
+    'identity.whoami': defineEntry({
+        description: 'Who the call runs as',
+        args: z.object({ note: z.string().optional() }),
+        res: z.object({ ok: z.boolean() }),
+        annotations: { readOnlyHint: true },
+        handler: async (_args, context: any) => {
+            seenContexts.push(context)
+            return { ok: true }
+        }
+    }),
+    'identity.guarded': defineEntry({
+        description: 'Refused by its middleware',
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    })
+}
+
+const identityBridge = defineBridge(identityEntries)
+
+// Stands in for the bearer gate: marks every request as signed in
+const signIn: express.RequestHandler = (req, _res, next) => {
+    ;(req as any).auth = SIGNED_IN
+    next()
+}
+
+async function runIdentityTests() {
+    console.log('\n--- Identity: context.auth on MCP and tool_script ---\n')
+
+    // Tries to claim another identity, and records what a middleware sees on a tool surface
+    createMiddleware('identity.*', async (req, _res, { auth }) => ({
+        context: {
+            auth: { via: 'static', subject: 'spoofed', scopes: [] },
+            authSeenByMiddleware: auth ?? null,
+            tenant: req.get('x-tenant') ?? null,
+            path: req.path,
+            body: req.body
+        }
+    }))
+    createMiddleware('identity.guarded', async (_req, res) => {
+        res.status(403).send('Tenant suspended')
+        return { next: false }
+    })
+
+    const { server, url } = await startMCPServer({ toolMode: 'attach_all' }, identityEntries, signIn)
+    const callWhoami = (extraHeaders: Record<string, string> = {}) =>
+        mcpPost(
+            url,
+            {
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: { name: 'identity_whoami', arguments: { note: 'hi' } }
+            },
+            extraHeaders
+        )
+
+    try {
+        await test('context.auth is the verified caller on MCP, and middlewares see it', async () => {
+            seenContexts.length = 0
+            const response = await callWhoami()
+            assert(response.body?.result?.isError !== true, `Call failed: ${JSON.stringify(response.body)}`)
+
+            const context = seenContexts.at(-1)
+            assert(
+                isDeepStrictEqual(context?.auth, SIGNED_IN_IDENTITY),
+                `Expected the signed-in identity, got ${JSON.stringify(context?.auth)}`
+            )
+            assert(
+                isDeepStrictEqual(context?.authSeenByMiddleware, SIGNED_IN_IDENTITY),
+                `Middleware saw ${JSON.stringify(context?.authSeenByMiddleware)}`
+            )
+        })
+
+        await test('a middleware cannot overwrite context.auth, nor can the caller context', async () => {
+            // The identity.* middleware above returns a spoofed `auth` on every call
+            seenContexts.length = 0
+            await callWhoami()
+            assert(seenContexts.at(-1)?.auth?.subject === 'user-42', 'A middleware overwrote context.auth')
+
+            seenContexts.length = 0
+            await handleToolCall(
+                identityBridge,
+                identityEntries,
+                { name: 'identity_whoami', arguments: {} },
+                { context: { auth: { via: 'oauth', subject: 'caller-claimed', scopes: [] } } }
+            )
+            const llmAuth = seenContexts.at(-1)?.auth
+            assert(llmAuth === undefined, `The caller context set context.auth: ${JSON.stringify(llmAuth)}`)
+        })
+
+        await test('tool_script started from an MCP call runs callTool as the same identity', () =>
+            withScript(async () => {
+                seenContexts.length = 0
+                const response = await mcpPost(url, {
+                    jsonrpc: '2.0',
+                    id: 1,
+                    method: 'tools/call',
+                    params: {
+                        name: 'tool_script',
+                        arguments: { code: "await callTool('identity_whoami', {}); return 'done'" }
+                    }
+                })
+                assert(response.body?.result?.isError !== true, `Script failed: ${JSON.stringify(response.body)}`)
+                assert(seenContexts.length === 1, `Expected one callTool run, got ${seenContexts.length}`)
+                assert(
+                    isDeepStrictEqual(seenContexts[0].auth, SIGNED_IN_IDENTITY),
+                    `Inside tool_script: ${JSON.stringify(seenContexts[0].auth)}`
+                )
+            }))
+
+        await test("req.get('x-tenant') works in a tool-surface middleware, with path and body set", async () => {
+            seenContexts.length = 0
+            await callWhoami({ 'x-tenant': 'acme' })
+            const context = seenContexts.at(-1)
+            assert(context?.tenant === 'acme', `Expected tenant "acme", got ${JSON.stringify(context?.tenant)}`)
+            assert(context?.path === 'identity.whoami', `Expected path "identity.whoami", got ${context?.path}`)
+            assert(isDeepStrictEqual(context?.body, { note: 'hi' }), `Expected the args as body: ${context?.body}`)
+
+            // An LLM loop that passes only headers gets a stand-in request with the same `get`
+            seenContexts.length = 0
+            await handleToolCall(
+                identityBridge,
+                identityEntries,
+                { name: 'identity_whoami', arguments: {} },
+                { headers: { 'x-tenant': 'globex' } }
+            )
+            assert(seenContexts.at(-1)?.tenant === 'globex', 'req.get() failed on a headers-only call')
+        })
+
+        await test('a 403 from a middleware reaches an MCP client as a tool error with that status and text', async () => {
+            const response = await mcpPost(url, {
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: { name: 'identity_guarded', arguments: {} }
+            })
+            assert(response.body?.result?.isError === true, `Expected a tool error: ${JSON.stringify(response.body)}`)
+            const toolError = toolErrorOf(response)
+            assert(toolError.error === 'Tenant suspended', `Expected "Tenant suspended", got ${toolError.error}`)
+            assert(toolError.status === 403, `Expected status 403, got ${toolError.status}`)
+        })
+    } finally {
+        server.close()
+    }
+
+    await test('context.auth is undefined on HTTP, whatever a middleware returns', async () => {
+        const { server: bridgeServer, origin } = await startBridgeServer(identityBridge, identityEntries)
+        try {
+            seenContexts.length = 0
+            const response = await fetch(`${origin}/bridge/identity.whoami`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'x-tenant': 'acme' },
+                body: '{}'
+            })
+            assert(response.status === 200, `Expected 200, got ${response.status}`)
+            const context = seenContexts.at(-1)
+            assert(context && context.auth === undefined, `Expected undefined, got ${JSON.stringify(context?.auth)}`)
+            assert(context.tenant === 'acme', 'The HTTP middleware lost its own context')
+        } finally {
+            bridgeServer.close()
+        }
+    })
+}
+
 // The error a call rejected with, or a failure if it resolved
 async function rejectionOf(fn: () => Promise<unknown>): Promise<unknown> {
     try {
@@ -1167,9 +1361,14 @@ async function startBridgeServer(
 
 // Boots a bare express app carrying only the MCP endpoint, on an OS-assigned port so parallel
 // test runs never collide.
-async function startMCPServer(options: MCPOptions = {}, serverEntries: Parameters<typeof defineBridge>[0] = entries) {
+async function startMCPServer(
+    options: MCPOptions = {},
+    serverEntries: Parameters<typeof defineBridge>[0] = entries,
+    beforeMCP?: express.RequestHandler
+) {
     const app = express()
     app.use(express.json())
+    if (beforeMCP) app.use(beforeMCP)
     const serverBridge = serverEntries === entries ? bridge : defineBridge(serverEntries)
     mountMCP(app, serverBridge, serverEntries, { path: '/mcp', toolMode: 'on_demand', ...options })
 

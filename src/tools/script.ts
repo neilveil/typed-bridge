@@ -1,7 +1,7 @@
-import { IncomingHttpHeaders } from 'node:http'
 import { errors, getQuickJS, QuickJSContext, QuickJSDeferredPromise, QuickJSWASMModule } from 'quickjs-emscripten'
 import { config } from '../config'
 import { BridgeError } from '../error'
+import { ToolCaller } from '../middleware'
 import {
     Bridge,
     BridgeEntries,
@@ -17,7 +17,8 @@ import {
 export type RunScriptContext = {
     context?: unknown
     surface: ToolSurface
-    headers?: IncomingHttpHeaders
+    // The request and identity of the call that started the script; every callTool runs as it
+    caller?: ToolCaller
 }
 
 // Guest-side bootstrap installed before the user's code. It wraps the raw string bridge
@@ -219,7 +220,7 @@ async function runToolCall(
         throw new BridgeError(`callTool("${name}") received invalid JSON arguments`)
     }
 
-    return toolUse(bridge, entryKey, args, ctx.context, ctx.headers, { enforceLimit: false })
+    return toolUse(bridge, entryKey, args, ctx.context, ctx.caller, { enforceLimit: false })
 }
 
 // Rejects with the script's timeout once the deadline passes, so a run never outlives it
