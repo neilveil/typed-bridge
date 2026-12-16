@@ -9,6 +9,7 @@ import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from '
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { Server } from 'node:http'
+import { createServer as createTlsServer } from 'node:https'
 import { AddressInfo, createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { Client, StreamableHTTPClientTransport, UnauthorizedError } from '@modelcontextprotocol/client'
@@ -133,6 +134,63 @@ function stop(server: Server) {
     server.close()
 }
 
+// --- A loopback web server for the CIMD fetch safety test ---
+
+// A throwaway self-signed certificate, built by hand because Node can't issue one: X.509 v1, no
+// names, valid until 2049. Only a client that skips verification accepts it.
+function selfSignedCertificate(): { key: string; cert: string } {
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+
+    const der = (tag: number, ...parts: Buffer[]) => {
+        const body = Buffer.concat(parts)
+        const length = body.length < 128 ? [body.length] : [0x82, body.length >> 8, body.length & 0xff]
+        return Buffer.concat([Buffer.from([tag, ...length]), body])
+    }
+    const sequence = (...parts: Buffer[]) => der(0x30, ...parts)
+    const time = (value: string) => der(0x17, Buffer.from(value))
+
+    const ecdsaWithSha256 = sequence(der(0x06, Buffer.from('2a8648ce3d040302', 'hex')))
+    const noName = sequence()
+    const body = sequence(
+        der(0x02, Buffer.from([1])),
+        ecdsaWithSha256,
+        noName,
+        sequence(time('200101000000Z'), time('491231235959Z')),
+        noName,
+        publicKey.export({ format: 'der', type: 'spki' })
+    )
+    const signature = der(0x03, Buffer.from([0]), sign('sha256', body, privateKey))
+    const certificate = sequence(body, ecdsaWithSha256, signature).toString('base64')
+
+    return {
+        key: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+        cert: `-----BEGIN CERTIFICATE-----\n${certificate.match(/.{1,64}/g)!.join('\n')}\n-----END CERTIFICATE-----\n`
+    }
+}
+
+// An https server on one port of 127.0.0.1 and ::1. It serves every path as a valid client
+// metadata document for its own URL, and records each request it gets.
+async function startMetadataServer() {
+    const requests: string[] = []
+    const certificate = selfSignedCertificate()
+    const servers: Server[] = []
+    let port = 0
+
+    for (const address of ['127.0.0.1', '::1']) {
+        const server = createTlsServer(certificate, (req, res) => {
+            const clientId = `https://${req.headers.host}${req.url}`
+            requests.push(clientId)
+            res.setHeader('content-type', 'application/json')
+            res.end(JSON.stringify({ client_id: clientId, client_name: 'Internal', redirect_uris: [CALLBACK] }))
+        })
+        await once(server.listen(port, address), 'listening')
+        port = (server.address() as AddressInfo).port
+        servers.push(server)
+    }
+
+    return { port, requests, close: () => servers.forEach(stop) }
+}
+
 // --- A browser: keeps cookies by path, follows redirects and the engine's auto-submit forms ---
 
 type Cookie = { name: string; value: string; path: string }
@@ -200,7 +258,8 @@ class Browser {
         if (isRedirectUri(atLogin, redirectUri)) return atLogin.searchParams
 
         const next = await login(atLogin.searchParams.get('request') || '')
-        const done = await this.follow(new URL(next), url => isRedirectUri(url, redirectUri))
+        const done = await this.follow(new URL(next), url => isLoginPage(url) || isRedirectUri(url, redirectUri))
+        if (isLoginPage(done)) throw new Error('Sent back to the login page after the answer')
         return done.searchParams
     }
 
@@ -1245,25 +1304,47 @@ async function main() {
             }
         })
 
-        await test('CIMD fetch safety: client IDs on loopback and link-local addresses are refused', async () => {
-            const port = await freePort()
-            for (const clientId of [
-                `https://localhost:${port}/client.json`,
-                `https://127.0.0.1:${port}/client.json`,
-                `https://[::1]:${port}/client.json`,
-                'https://169.254.169.254/',
-                'https://169.254.169.254/latest/client.json'
-            ]) {
-                const url = authorizeUrl(app, { client_id: clientId } as Registered)
-                let stopped: BrowserStopped | undefined
-                try {
-                    await new Browser().follow(url, isLoginPage)
-                } catch (error: unknown) {
-                    if (error instanceof BrowserStopped) stopped = error
+        // Where the browser ends up when a client ID is opened at the authorization endpoint
+        const openClientId = (clientId: string) =>
+            new Browser()
+                .follow(authorizeUrl(app, { client_id: clientId } as Registered), isLoginPage)
+                .catch((error: unknown) => error)
+
+        const assertRefused = (clientId: string, ended: unknown) => {
+            assert(ended instanceof BrowserStopped, `${clientId}: not refused, ended at ${String(ended)}`)
+            const { status, body } = ended as BrowserStopped
+            assert(status === 400 && body.includes('invalid_client'), `${clientId}: ${status} ${body.slice(0, 200)}`)
+        }
+
+        await test('CIMD fetch safety: no request reaches a server on a loopback address', async () => {
+            const server = await startMetadataServer()
+            // The engine's guard closes the connection once TLS is up, before it sends the request. So
+            // the test has to accept the server's certificate: otherwise TLS would fail with or
+            // without the guard, and the test could never fail.
+            process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+
+            try {
+                const direct = `https://127.0.0.1:${server.port}/direct.json`
+                assert((await (await fetch(direct)).json()).client_id === direct, 'The server does not answer')
+                server.requests.length = 0
+
+                for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+                    const clientId = `https://${host}:${server.port}/client.json`
+                    const ended = await openClientId(clientId)
+                    assert(server.requests.length === 0, `The engine fetched ${server.requests}`)
+                    assertRefused(clientId, ended)
                 }
-                assert(stopped?.status === 400, `${clientId}: expected a 400 error page, got ${stopped?.status}`)
-                assert(stopped?.body.includes('invalid_client'), `${clientId}: not invalid_client`)
+            } finally {
+                delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
+                server.close()
             }
+        })
+
+        // Nothing answers https there, so unlike the test above this one can't tell the guard from
+        // a failed connection. It only pins the answer.
+        await test('CIMD fetch safety: client IDs on the cloud metadata address are refused', async () => {
+            for (const clientId of ['https://169.254.169.254/', 'https://169.254.169.254/latest/client.json'])
+                assertRefused(clientId, await openClientId(clientId))
         })
     } finally {
         app.close()
