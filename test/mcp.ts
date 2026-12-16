@@ -485,6 +485,28 @@ async function main() {
         }
     })
 
+    await test('cap error never points a write entry at tool_script, which only calls read-only entries', async () => {
+        const original = config.maxToolOutputChars
+        config.maxToolOutputChars = 20
+        config.script.enabled = true
+        try {
+            const error = await rejectionOf(() =>
+                handleToolCall(
+                    bridge,
+                    entries,
+                    { name: 'user.create', arguments: { name: 'Cap', email: 'cap@example.com' } },
+                    { context: ctx, headers }
+                )
+            )
+            const message = (error as Error).message
+            assert(!message.includes('tool_script'), `Pointed at tool_script: ${message}`)
+            assert(message.includes('Narrow the query'), `Expected "Narrow the query", got ${message}`)
+        } finally {
+            config.maxToolOutputChars = original
+            config.script.enabled = false
+        }
+    })
+
     await test('cap error still says "narrow the query" for an entry that declares args', async () => {
         const original = config.maxToolOutputChars
         config.maxToolOutputChars = 20

@@ -657,14 +657,19 @@ function describeRecourse(limitContext?: ToolOutputLimitContext): string {
     if (limitContext?.fromScript)
         return 'Reduce it further inside the script — aggregate, project fewer fields, or return a count.'
 
-    // tool_script is listed in both tool modes, so surface + config settle its availability.
+    // tool_script is listed in both tool modes, so surface + config settle its availability, and
+    // it can only call read-only entries
     const surface = limitContext?.surface || 'llm'
-    if (config.script.enabled && config.script.surfaces.includes(surface))
+    const readOnly = limitContext?.entry?.annotations?.readOnlyHint === true
+    if (readOnly && config.script.enabled && config.script.surfaces.includes(surface))
         return 'Retry with tool_script: fetch this inside the sandbox, where results are uncapped, and return only the reduced value.'
 
     if (limitContext?.entry?.args) return 'Narrow the query with filters or pagination.'
 
-    return 'This tool takes no arguments and cannot be narrowed. Ask the operator to raise tbConfig.maxToolOutputChars or enable tool_script.'
+    const operator = readOnly
+        ? 'raise tbConfig.maxToolOutputChars or enable tool_script'
+        : 'raise tbConfig.maxToolOutputChars'
+    return `This tool takes no arguments and cannot be narrowed. Ask the operator to ${operator}.`
 }
 
 // The single execution boundary: runs the middleware chain, then the handler, and enforces
