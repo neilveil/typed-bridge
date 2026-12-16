@@ -1,3 +1,4 @@
+import cors from 'cors'
 import { Application, Request, RequestHandler, Response } from 'express'
 import { AuthInfo, OAuthError, OAuthErrorCode, OAuthMetadata } from '@modelcontextprotocol/server'
 import { MCPAuth, MCPResource } from '../mcp/auth'
@@ -129,6 +130,11 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
                 )
             resource = mcpResource
 
+            // Public, and read from no cookie, so a client running in any web page may use them. The
+            // engine sends CORS headers for its token and revocation endpoints itself, and the
+            // authorization endpoint must have none (RFC 9700 section 2.1).
+            app.use(['/.well-known/oauth-authorization-server', '/oauth/reg'], cors())
+
             mountAuthorizationServerMetadata(app, metadata)
             app.use('/oauth', forwardedFrom(publicUrl))
             mountConsentRoutes(app, provider, consent)
@@ -144,13 +150,7 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
 function mountAuthorizationServerMetadata(app: Application, metadata: OAuthMetadata): void {
     const paths = ['/.well-known/oauth-authorization-server/oauth', '/.well-known/oauth-authorization-server']
 
-    app.options(paths, (_req: Request, res: Response) => {
-        res.set({ 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS' })
-        res.status(204).end()
-    })
-    app.get(paths, (_req: Request, res: Response) => {
-        res.set('Access-Control-Allow-Origin', '*').json(metadata)
-    })
+    app.get(paths, (_req: Request, res: Response) => void res.json(metadata))
 }
 
 // The engine takes its host and scheme from these two headers. Behind a proxy the request itself

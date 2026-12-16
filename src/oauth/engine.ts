@@ -201,7 +201,9 @@ export function authorizationServerMetadata(provider: Provider, settings: Engine
         ...(settings.dcr && { registration_endpoint: provider.urlFor('registration') }),
         revocation_endpoint: provider.urlFor('revocation'),
         jwks_uri: provider.urlFor('jwks'),
-        scopes_supported: [...settings.scopes, 'offline_access'],
+        // Not offline_access, though it is accepted: a refresh token comes without it, and a client
+        // that asks for every scope listed here and repeats them on a refresh would be refused
+        scopes_supported: settings.scopes,
         response_types_supported: ['code'],
         grant_types_supported: GRANT_TYPES,
         code_challenge_methods_supported: ['S256'],

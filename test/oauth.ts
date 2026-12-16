@@ -530,6 +530,7 @@ type AuthorizeOptions = {
     redirectUri?: string
     challenge?: string | null
     method?: string
+    prompt?: string
 }
 
 function authorizeUrl(app: TestApp, client: Registered, options: AuthorizeOptions = {}): URL {
@@ -544,6 +545,7 @@ function authorizeUrl(app: TestApp, client: Registered, options: AuthorizeOption
         url.searchParams.set('code_challenge_method', options.method ?? 'S256')
     }
     if (options.resource !== null) url.searchParams.set('resource', options.resource ?? app.mcpUrl)
+    if (options.prompt) url.searchParams.set('prompt', options.prompt)
     return url
 }
 
@@ -832,12 +834,59 @@ async function main() {
                 assert(metadata.client_id_metadata_document_supported === true, `${path}: CIMD flag`)
                 assert(metadata.authorization_response_iss_parameter_supported === true, `${path}: iss flag`)
                 assert(
-                    JSON.stringify(metadata.scopes_supported) === '["mcp","offline_access"]',
+                    JSON.stringify(metadata.scopes_supported) === '["mcp"]',
                     `${path}: scopes_supported ${JSON.stringify(metadata.scopes_supported)}`
                 )
                 assert(metadata.registration_endpoint === `${app.issuer}/reg`, `${path}: registration_endpoint`)
                 assert(metadata.revocation_endpoint?.startsWith(app.issuer), `${path}: revocation_endpoint`)
             }
+        })
+
+        await test('a client in a web page can read the metadata and register, but not call the authorization endpoint', async () => {
+            const origin = 'http://localhost:6274'
+            const preflight = (url: string, method: string) =>
+                fetch(url, {
+                    method: 'OPTIONS',
+                    headers: {
+                        origin,
+                        'access-control-request-method': method,
+                        'access-control-request-headers': 'content-type,mcp-protocol-version'
+                    }
+                })
+
+            for (const [url, method] of [
+                [`${app.publicUrl}/.well-known/oauth-authorization-server/oauth`, 'GET'],
+                [`${app.publicUrl}/.well-known/oauth-authorization-server`, 'GET'],
+                [app.metadata.registration_endpoint, 'POST']
+            ]) {
+                const { status, headers } = await preflight(url, method)
+                const allowed = {
+                    origin: headers.get('access-control-allow-origin'),
+                    methods: headers.get('access-control-allow-methods') ?? '',
+                    headers: headers.get('access-control-allow-headers') ?? ''
+                }
+                assert(
+                    status === 204 &&
+                        ['*', origin].includes(allowed.origin ?? '') &&
+                        allowed.methods.split(',').includes(method) &&
+                        allowed.headers.includes('mcp-protocol-version'),
+                    `Preflight for ${method} ${url}: ${status} ${JSON.stringify(allowed)}`
+                )
+            }
+
+            const metadata = await fetch(`${app.publicUrl}/.well-known/oauth-authorization-server/oauth`)
+            assert(metadata.headers.get('access-control-allow-origin') === '*', 'The metadata is not readable')
+            const registered = await requestRegistration(app, {})
+            assert(registered.status === 201, `Registration: ${registered.status}`)
+            assert(registered.headers.get('access-control-allow-origin') === '*', 'The registration is not readable')
+
+            // RFC 9700 section 2.1: the browser only ever navigates there
+            const client = (await registered.json()) as Registered
+            for (const response of [
+                await preflight(app.metadata.authorization_endpoint, 'GET'),
+                await fetch(authorizeUrl(app, client), { redirect: 'manual', headers: { origin } })
+            ])
+                assert(!response.headers.has('access-control-allow-origin'), 'CORS on the authorization endpoint')
         })
 
         await test('full flow with the MCP client: 401 → metadata → DCR → sign-in → tools/call → refresh → revoke → 401', async () => {
@@ -1115,6 +1164,19 @@ async function main() {
             const refreshed = await refresh(app, client, tokens.body.refresh_token)
             assert(refreshed.body.scope === 'mcp', `Refresh: ${refreshed.status} ${JSON.stringify(refreshed.body)}`)
             assert((await whoami(app.mcpUrl, refreshed.body.access_token)).status === 200, 'The token was refused')
+        })
+
+        await test('offline_access is accepted, though no longer listed', async () => {
+            const client = await register(app, { scope: 'mcp offline_access' })
+            for (const prompt of [undefined, 'consent']) {
+                const signedIn = await signIn(app, new Browser(), client, 'alice', {
+                    scope: 'mcp offline_access',
+                    prompt
+                })
+                const tokens = await exchangeCode(app, client, signedIn)
+                assert(tokens.body.refresh_token, `prompt ${prompt}: ${JSON.stringify(tokens.body)}`)
+                assert((await whoami(app.mcpUrl, tokens.body.access_token)).status === 200, `prompt ${prompt}: refused`)
+            }
         })
 
         await test('with several scopes configured: none asked for grants them all, one asked for grants one', async () => {
