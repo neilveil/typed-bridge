@@ -1670,6 +1670,51 @@ async function main() {
             assert(second.status === 409, `Expected 409, got ${second.status}`)
         })
 
+        await test('an answer the store failed to save can be given again', async () => {
+            const client = await register(app)
+            const browser = new Browser()
+            const atLogin = await browser.follow(authorizeUrl(app, client), isLoginPage)
+            const args = { requestId: atLogin.searchParams.get('request'), approve: true }
+
+            app.store.failWhen = call => call.operation !== 'get' && call.key.startsWith('oauth:completion:')
+            const failedAnswer = await quietly(() => bridgeCall(app, 'oauth.decide', args, 'alice'))
+            app.store.failWhen = undefined
+            assert(failedAnswer.status === 500, `Expected a 500 first, got ${failedAnswer.status}`)
+
+            const again = await bridgeCall(app, 'oauth.decide', args, 'alice')
+            assert(again.status === 200, `The second click: ${again.status} ${JSON.stringify(again.body)}`)
+            const done = await browser.follow(new URL(again.body.redirectTo), url => isRedirectUri(url, CALLBACK))
+            assert(done.searchParams.get('code'), `No code: ${done.search}`)
+        })
+
+        await test('an answer cannot be replaced after its completion URL expired', async () => {
+            const client = await register(app)
+            const atLogin = await new Browser().follow(authorizeUrl(app, client), isLoginPage)
+            const requestId = atLogin.searchParams.get('request')
+            await bridgeCall(app, 'oauth.decide', { requestId, approve: true }, 'alice')
+
+            const replaced = await later(6 * 60, () =>
+                bridgeCall(app, 'oauth.decide', { requestId, approve: true }, 'mallory')
+            )
+            assert(replaced.status === 409, `Expected 409, got ${replaced.status}`)
+        })
+
+        await test("a store that is down gives a plain page on the sign-in redirect, never the driver's error", async () => {
+            const client = await register(app)
+            const authorized = await fetch(authorizeUrl(app, client), { redirect: 'manual' })
+            const interaction = new URL(authorized.headers.get('location')!, app.issuer)
+
+            const logged: string[] = []
+            app.store.failWhen = () => true
+            const response = await quietly(() => fetch(interaction, { redirect: 'manual' }), logged)
+            app.store.failWhen = undefined
+
+            const page = await response.text()
+            assert(response.status === 500, `Expected 500, got ${response.status}`)
+            assert(page === 'Sign-in failed. Start again from your app.', `The page says: ${page.slice(0, 200)}`)
+            assert(logged.join().includes(STORE_ERROR) && logged.join().includes('OAUTH |'), `Log: ${logged}`)
+        })
+
         await test('a self-registered client cannot claim a host: no clientHost, not verified', async () => {
             const redirectUri = 'https://evil.example.test/callback'
             const client = await register(app, {

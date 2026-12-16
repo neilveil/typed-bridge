@@ -37,12 +37,16 @@ export function mountConsentRoutes(app: Application, provider: Provider, setting
     app.get(interactionPath(':uid'), async (req: Request, res: Response) => {
         res.set(NO_REFERRER)
 
-        const interaction = await provider.Interaction.find(String(req.params.uid))
-        if (!interaction) return void sendPage(res, 404, NOT_FOUND)
+        try {
+            const interaction = await provider.Interaction.find(String(req.params.uid))
+            if (!interaction) return void sendPage(res, 404, NOT_FOUND)
 
-        const loginUrl = new URL(settings.loginUrl)
-        loginUrl.searchParams.set('request', interaction.uid)
-        res.redirect(303, loginUrl.href)
+            const loginUrl = new URL(settings.loginUrl)
+            loginUrl.searchParams.set('request', interaction.uid)
+            res.redirect(303, loginUrl.href)
+        } catch (error: unknown) {
+            sendFailure(res, 'sign-in redirect', error)
+        }
     })
 
     // Where the app's page sends the browser after `oauth.decide`. It needs the engine's cookie,
@@ -71,7 +75,6 @@ export function mountConsentRoutes(app: Application, provider: Provider, setting
 
             const first = await settings.store.setIfAbsent(storeKeys.completed(uid), true, COMPLETION_TTL_SECONDS)
             if (!first) return void sendPage(res, 400, 'This sign-in link was already used.')
-            await settings.store.delete(storeKeys.completion(uid))
 
             if (!completion.approve)
                 return await provider.interactionFinished(
@@ -92,8 +95,7 @@ export function mountConsentRoutes(app: Application, provider: Provider, setting
             // No engine cookie, or the engine no longer knows the sign-in
             if ((error as { name?: string })?.name === 'SessionNotFound') return void sendPage(res, 400, NOT_FOUND)
 
-            if (config.logs.error) console.error('OAUTH | completion failed ::', error)
-            sendPage(res, 500, 'Sign-in failed. Start again from your app.')
+            sendFailure(res, 'completion', error)
         }
     })
 }
@@ -139,9 +141,6 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
             const interaction = await findInteraction(provider, requestId)
             const remaining = Math.max(interaction.exp - Math.floor(Date.now() / 1000), 1)
 
-            const first = await settings.store.setIfAbsent(storeKeys.decided(interaction.uid), true, remaining)
-            if (!first) throw new BridgeError('This sign-in request was already answered', 409)
-
             const nonce = randomBytes(32).toString('base64url')
             const completion: Completion = {
                 subject,
@@ -149,7 +148,11 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
                 nonceHash: hashNonce(nonce),
                 expiresAt: Date.now() + COMPLETION_TTL_SECONDS * 1000
             }
-            await settings.store.set(storeKeys.completion(interaction.uid), completion, COMPLETION_TTL_SECONDS)
+
+            // One write, so a store that fails here leaves the request unanswered and the user can
+            // click again. Kept as long as the request, so nobody can answer it a second time.
+            const first = await settings.store.setIfAbsent(storeKeys.completion(interaction.uid), completion, remaining)
+            if (!first) throw new BridgeError('This sign-in request was already answered', 409)
 
             const completeUrl = new URL(`${interactionPath(interaction.uid)}/complete`, settings.publicUrl)
             completeUrl.searchParams.set('nonce', nonce)
@@ -218,6 +221,12 @@ function sameNonce(nonce: string, expectedHash: string): boolean {
     const given = Buffer.from(hashNonce(nonce))
     const expected = Buffer.from(expectedHash)
     return given.length === expected.length && timingSafeEqual(given, expected)
+}
+
+// An error of ours. The page never shows it: a driver's message can name hosts and credentials.
+function sendFailure(res: Response, step: string, error: unknown): void {
+    if (config.logs.error) console.error(`OAUTH | ${step} failed ::`, error)
+    sendPage(res, 500, 'Sign-in failed. Start again from your app.')
 }
 
 // A plain page for the browser, which may be framed by nobody

@@ -19,7 +19,6 @@ export const storeKeys = {
     model: (model: string, id: string) => `${PREFIX}${model}:${id}`,
     consumed: (model: string, id: string) => `${PREFIX}consumed:${model}:${id}`,
     sessionUid: (uid: string) => `${PREFIX}sessionUid:${uid}`,
-    decided: (requestId: string) => `${PREFIX}decided:${requestId}`,
     completion: (requestId: string) => `${PREFIX}completion:${requestId}`,
     completed: (requestId: string) => `${PREFIX}completed:${requestId}`
 }
