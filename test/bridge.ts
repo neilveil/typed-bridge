@@ -40,6 +40,11 @@ type TypedBridge = {
         email: string;
         createdAt: Date;
     }[]>;
+    'user.refuse': (args: {
+        as: "notFound" | "forbidden" | "badRequest" | "unhandled";
+    }) => Promise<{
+        never: boolean;
+    }>;
     'product.fetch': (args: {
         id: number;
     }) => Promise<{
