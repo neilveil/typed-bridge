@@ -14,10 +14,13 @@ import { AddressInfo, createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { format } from 'node:util'
 import { Client, StreamableHTTPClientTransport, UnauthorizedError } from '@modelcontextprotocol/client'
+import express from 'express'
 import ts from 'typescript'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
 import { config } from '../src/config'
+import { BridgeError } from '../src/error'
+import { mountMCP } from '../src/mcp'
 import { createMiddleware } from '../src/middleware'
 import { MCPOAuthOptions, mcpOAuth, memoryStore, OAuthStore } from '../src/oauth'
 import { storeAdapter } from '../src/oauth/adapter'
@@ -890,6 +893,37 @@ async function main() {
         assert(metadata.issuer === 'https://api.example.test/oauth', `issuer ${metadata.issuer}`)
         assert(!('registration_endpoint' in metadata), 'A registration endpoint with DCR off')
         assert(metadata.client_id_metadata_document_supported === false, 'CIMD advertised while off')
+    })
+
+    // '/:label' there would claim every other route the app has
+    await test("an MCP endpoint at '/' has no account labels, and leaves the app's routes alone", async () => {
+        const port = await freePort()
+        const publicUrl = `http://127.0.0.1:${port}`
+        const oauth = mcpOAuth({
+            publicUrl,
+            secret: SECRET,
+            loginUrl: LOGIN_URL,
+            subject: context => context.userId,
+            store: memoryStore()
+        })
+        const rootApp = express()
+        mountMCP(rootApp, defineBridge(appEntries), appEntries, { path: '/', auth: oauth })
+        rootApp.get('/health', (_req, res) => void res.send('ok'))
+        const server = rootApp.listen(port, '127.0.0.1')
+        await once(server, 'listening')
+
+        try {
+            const statusOf = async (path: string) => (await fetch(`${publicUrl}${path}`)).status
+            assert((await statusOf('/')) === 401, `The endpoint: ${await statusOf('/')}`)
+            assert((await statusOf('/health')) === 200, `/health: ${await statusOf('/health')}`)
+
+            const metadataPath = '/.well-known/oauth-protected-resource'
+            assert((await statusOf(metadataPath)) === 200, `Its metadata: ${await statusOf(metadataPath)}`)
+            const labelled = await statusOf(`${metadataPath}/work`)
+            assert(labelled === 404, `A label's metadata: ${labelled}`)
+        } finally {
+            stop(server)
+        }
     })
 
     const app = await startApp()

@@ -24,7 +24,8 @@ export type MCPAuth = {
     authorizationServer: OAuthMetadata
     // Scopes every token must carry. A token without one gets 403 insufficient_scope.
     scopes: string[]
-    // Serve '<mcp path>/:label' too, each label its own resource with its own sign-in
+    // Serve '<mcp path>/:label' too, each label its own resource with its own sign-in. Needs a
+    // path other than '/'.
     accountLabels: boolean
     // Looks up an access token. Throw an OAuthError (InvalidToken) for one that is unknown or
     // revoked. Must fill `resource` with the URL the token was issued for, `expiresAt`, and
@@ -76,8 +77,9 @@ export function resolveMCPResource(auth: MCPAuth, mountPath: string): MCPResourc
     if (origin.pathname !== '/' || origin.search || origin.hash)
         throw new Error(`mcp.auth: publicUrl must be an origin like 'https://api.example.com', got '${auth.publicUrl}'`)
 
-    const path = mountPath.length > 1 ? mountPath.replace(/\/+$/, '') : mountPath
-    return { url: `${origin.origin}${path}`, accountLabels: auth.accountLabels }
+    // At '/' a label would claim every one-segment path the app has ('/health'), so there are none
+    const path = mountPath.replace(/\/+$/, '') || '/'
+    return { url: `${origin.origin}${path}`, accountLabels: auth.accountLabels && path !== '/' }
 }
 
 /**

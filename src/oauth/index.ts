@@ -36,7 +36,8 @@ export type MCPOAuthOptions = {
     dcr?: boolean
     // Client ID Metadata Documents. Default true.
     cimd?: boolean
-    // Serve '<mcp path>/:label', each label its own resource and sign-in. Default true.
+    // Serve '<mcp path>/:label', each label its own resource and sign-in. Default true, and always
+    // off when the path is '/'.
     accountLabels?: boolean
     // Checked before the bearer check on every MCP request. A hit lets the request in as
     // `via: 'static'`, so existing API keys keep working.
