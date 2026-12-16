@@ -921,7 +921,10 @@ async function parseResult(name: string, res: z.ZodType, result: unknown): Promi
     const parsed = await res.safeParseAsync(result)
     if (parsed.success) return parsed.data
 
-    if (config.logs.error) console.error(`MCP | ${name} :: result did not match res ::`, parsed.error)
+    // Worded by the error policy, which lists the first few issues: Zod keeps one for every bad item
+    if (config.logs.error)
+        console.error(`MCP | ${name} :: result did not match res :: ${toPublicError(parsed.error).message}`)
+
     throw new BridgeError('Result did not match the declared schema', 500, { cause: parsed.error })
 }
 

@@ -1925,6 +1925,11 @@ const accountEntries = {
         res: accountSchema.refine(refuseToRun),
         handler: async () => accountRow
     }),
+    'account.rows': {
+        ...readOnly,
+        res: z.object({ rows: z.array(accountSchema) }),
+        handler: async () => ({ rows: Array(5000).fill({ id: 'one' }) })
+    },
     'account.export': defineEntry({ ...readOnly, args: z.object({}), res: z.any(), handler: async () => largeRow }),
     // Writes that succeed and then return something that can't be sent
     'save.large': defineEntry({ args: z.object({}), res: z.any(), handler: () => write(largeRow) }),
@@ -1977,6 +1982,15 @@ async function runReturnedResultTests() {
                     `Got ${JSON.stringify(json).slice(0, 200)}`
                 )
                 assert(logs.length === 1 && logs[0].includes(DRIVER_ERROR.message), `Logged ${JSON.stringify(logs)}`)
+            }
+        })
+
+        // Zod keeps every bad item, and logging them all wrote 19 MB for 50,000 rows
+        await test('a large result that does not match res logs little', async () => {
+            for (const { json, logs } of await callBothWays('account_rows')) {
+                assert(json.error === 'Result did not match the declared schema', `Got "${json.error}"`)
+                assert(logs.length === 1 && logs[0].includes('rows/0/id: '), `Logged ${logs.join().slice(0, 200)}`)
+                assert(logs[0].length < 5000, `Logged ${logs[0].length} characters`)
             }
         })
 
