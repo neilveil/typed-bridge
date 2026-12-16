@@ -792,6 +792,23 @@ async function main() {
             assert(wrong.length === 0, wrong.join(' | '))
         })
 
+        // The engine only offers 'public', but works out a pairwise client's sector before it checks
+        // any types, so a malformed field used to crash it there
+        await test('malformed metadata from a pairwise client gets a 400 too', async () => {
+            const wrong: string[] = []
+            for (const redirect_uris of [['not a url'], [7], [CALLBACK]]) {
+                const response = await fetch(app.metadata.registration_endpoint, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ redirect_uris, subject_type: 'pairwise' })
+                })
+                const body = await response.json()
+                if (response.status !== 400 || body.error !== 'invalid_client_metadata')
+                    wrong.push(`${JSON.stringify(redirect_uris)}: ${response.status} ${JSON.stringify(body)}`)
+            }
+            assert(wrong.length === 0, wrong.join(' | '))
+        })
+
         await test('no dev login: a POST to /oauth/interaction/x with a login field signs nobody in', async () => {
             const browser = new Browser()
             const response = await browser.request(new URL(`${app.issuer}/interaction/x`), {
@@ -1366,8 +1383,20 @@ async function main() {
         client_id: `https://client.example.test/malformed/${index}.json`,
         [field]: value
     }))
+    // Lists the auth methods, which makes the engine read `grant_types` early for a pairwise client
+    const pairwiseDocuments = [{ grant_types: 7 }, { grant_types: null }, { redirect_uris: ['not a url'] }].map(
+        (malformed, index) => ({
+            client_id: `https://client.example.test/pairwise/${index}.json`,
+            redirect_uris: ['http://127.0.0.1/callback'],
+            token_endpoint_auth_methods_supported: ['none'],
+            subject_type: 'pairwise',
+            ...malformed
+        })
+    )
     serveClientMetadataInProcess(
-        new Map([cimdDocument, ...malformedDocuments].map(document => [document.client_id, document]))
+        new Map(
+            [cimdDocument, ...malformedDocuments, ...pairwiseDocuments].map(document => [document.client_id, document])
+        )
     )
     const cimdApp = await startApp()
     serveClientMetadataInProcess(undefined)
@@ -1400,6 +1429,19 @@ async function main() {
                     wrong.push(`${field}=${JSON.stringify(value)}: ${response.status}`)
             }
             assert(wrong.length === 0, wrong.join(' | '))
+        })
+
+        await test('CIMD: a malformed document from a pairwise client gets a 400 page too', async () => {
+            const statuses: number[] = []
+            for (const { client_id } of pairwiseDocuments) {
+                const response = await fetch(authorizeUrl(cimdApp, { client_id } as Registered), { redirect: 'manual' })
+                await response.text()
+                statuses.push(response.status)
+            }
+            assert(
+                statuses.every(status => status === 400),
+                `Got ${statuses}`
+            )
         })
     } finally {
         cimdApp.close()

@@ -20,7 +20,8 @@ declare module 'oidc-provider' {
         revokeByGrantId(grantId: string): Promise<void>
     }
 
-    // As the client sent it: `extraClientMetadata.validator` runs before the engine validates types
+    // What the client sent, over the engine's defaults. `extraClientMetadata.validator` gets it
+    // before the engine validates any types.
     export type ClientMetadata = Record<string, unknown>
 
     export interface Client {
@@ -100,5 +101,6 @@ declare module 'oidc-provider' {
     export const errors: {
         InvalidGrant: OAuthErrorClass
         InvalidTarget: OAuthErrorClass
+        InvalidClientMetadata: OAuthErrorClass
     }
 }

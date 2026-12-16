@@ -180,6 +180,10 @@ const CLIENT_POLICY_PROPERTY = 'typed_bridge_client_policy'
 function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata: ClientMetadata): void {
     if (key !== CLIENT_POLICY_PROPERTY) return
 
+    // The engine refuses these too, as only 'public' is on offer, but it reads their redirect_uris
+    // and grant_types before it checks the types, and crashes on a malformed one
+    if (metadata.subject_type === 'pairwise') throw new errors.InvalidClientMetadata("subject_type must be 'public'")
+
     // Anyone can register, so a client's own logout redirects would turn the engine's logout into
     // an open redirect. Signing in a second account doesn't use them.
     delete metadata.post_logout_redirect_uris
