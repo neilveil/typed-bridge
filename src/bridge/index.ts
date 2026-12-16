@@ -6,7 +6,7 @@ import { Server } from 'http'
 import _path from 'path'
 import { tbConfig } from '..'
 import { bodyErrorStatus, toPublicError } from '../error'
-import { formatForLog, getOwn, printStartLogs, printStopLogs } from '../helpers'
+import { formatForLog, getOwn, printStartLogs, printStopLogs, trimTrailingSlashes } from '../helpers'
 import { runMiddlewares } from '../middleware'
 import { MCPOptions, mountMCPAuth, mountMCPEndpoint } from '../mcp'
 import { Bridge, BridgeEntries, ToolMode } from '../tools'
@@ -272,10 +272,11 @@ function resolveMCPMount(bridgePath: string, options?: CreateBridgeOptions): MCP
             options: { toolMode: legacyToolMode }
         }
 
-    if (typeof mcp === 'string') return { path: mcp, entries: options.entries, options: { toolMode: legacyToolMode } }
+    if (typeof mcp === 'string')
+        return { path: trimTrailingSlashes(mcp), entries: options.entries, options: { toolMode: legacyToolMode } }
 
     return {
-        path: _path.posix.join(bridgePath, mcp.path ?? '/mcp'),
+        path: trimTrailingSlashes(_path.posix.join(bridgePath, mcp.path ?? '/mcp')),
         entries: options.entries,
         options: { ...mcp, toolMode: mcp.toolMode ?? legacyToolMode }
     }

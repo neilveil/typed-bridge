@@ -69,7 +69,8 @@ export function labelOfResource(resource: MCPResource, value: string): string | 
 
 // publicUrl + the absolute mount path. publicUrl must be a bare origin, so the URL a token is
 // bound to is the one rule the plan names, with nothing in it that varies per deploy.
-export function resolveMCPResource(auth: MCPAuth, mountPath: string): MCPResource {
+// `hasOwnPath` is false when the endpoint is served at '/', or at the bridge's own path.
+export function resolveMCPResource(auth: MCPAuth, mountPath: string, hasOwnPath: boolean): MCPResource {
     let origin: URL
     try {
         origin = new URL(auth.publicUrl)
@@ -80,9 +81,9 @@ export function resolveMCPResource(auth: MCPAuth, mountPath: string): MCPResourc
     if (origin.pathname !== '/' || origin.search || origin.hash)
         throw new Error(`mcp.auth: publicUrl must be an origin like 'https://api.example.com', got '${auth.publicUrl}'`)
 
-    // At '/' a label would claim every one-segment path the app has ('/health'), so there are none
-    const path = mountPath.replace(/\/+$/, '') || '/'
-    return { url: `${origin.origin}${path}`, accountLabels: auth.accountLabels && path !== '/' }
+    // A label is one more segment. Without a path of the endpoint's own, that would claim the routes
+    // next to it, '/health' or every entry of the bridge, so there are none.
+    return { url: `${origin.origin}${mountPath}`, accountLabels: auth.accountLabels && hasOwnPath }
 }
 
 /**
@@ -90,9 +91,12 @@ export function resolveMCPResource(auth: MCPAuth, mountPath: string): MCPResourc
  * metadata, and the authorization server's own routes. `createBridge` mounts them above its
  * CORS and body parsers.
  */
-export function mountMCPAuthRoutes(app: Application, auth: MCPAuth, mountPath: string, resourceName?: string): void {
-    const resource = resolveMCPResource(auth, mountPath)
-
+export function mountMCPAuthRoutes(
+    app: Application,
+    auth: MCPAuth,
+    resource: MCPResource,
+    resourceName?: string
+): void {
     const documentFor = (url: string): OAuthProtectedResourceMetadata =>
         buildOAuthProtectedResourceMetadata({
             oauthMetadata: auth.authorizationServer,

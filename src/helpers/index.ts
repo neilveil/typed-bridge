@@ -72,6 +72,10 @@ const toLogText = (value: unknown): string => {
 export const getOwn = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
     Object.hasOwn(record, key) ? record[key] : undefined
 
+// Express serves '/mcp' and '/mcp/' alike, so a configured path is kept in one form to compare it with
+// a request's and to build others from it
+export const trimTrailingSlashes = (path: string): string => path.replace(/\/+$/, '') || '/'
+
 export const getPatternSpecificity = (pattern: string): number => {
     return pattern.split('.').reduce((score, part) => score + (part === '*' ? 1 : 2), 0)
 }

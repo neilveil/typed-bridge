@@ -2391,6 +2391,43 @@ async function runMountTests() {
             server.close()
         }
     })
+
+    // Served at the bridge's own path, '<path>/:label' would be every entry's URL
+    await test("at createBridge's own path the endpoint has no account labels, and the entries still work", async () => {
+        const { server, origin } = await startBridgeServer(identityBridge, identityEntries, {
+            path: '/',
+            auth: stubAuth()
+        })
+        try {
+            const endpoint = await postRaw(`${origin}/bridge`, JSON.stringify(INITIALIZE))
+            assert(endpoint.status === 401, `The endpoint: expected 401, got ${endpoint.status}`)
+
+            const entry = await postRaw(`${origin}/bridge/identity.whoami`, '{}')
+            assert(entry.status === 200, `An entry: expected 200, got ${entry.status} ${entry.text}`)
+
+            const metadata = await fetch(`${origin}/.well-known/oauth-protected-resource/bridge`)
+            const { resource } = (await metadata.json()) as { resource?: string }
+            assert(resource === `${PUBLIC_URL}/bridge`, `Its metadata names ${resource}`)
+
+            const labelled = await fetch(`${origin}/.well-known/oauth-protected-resource/bridge/work`)
+            assert(labelled.status === 404, `A label's metadata: expected 404, got ${labelled.status}`)
+        } finally {
+            server.close()
+        }
+    })
+
+    await test('with a trailing slash in its path, the endpoint still answers a bad body in JSON-RPC', async () => {
+        const { server, origin } = await startBridgeServer(identityBridge, identityEntries, { path: '/mcp/' })
+        try {
+            for (const path of ['/bridge/mcp', '/bridge/mcp/']) {
+                const { status, text } = await postRaw(`${origin}${path}`, '{"jsonrpc":')
+                assert(status === 400, `${path}: expected 400, got ${status}`)
+                assert(/"code":-32700/.test(text), `${path}: got ${text.slice(0, 200)}`)
+            }
+        } finally {
+            server.close()
+        }
+    })
 }
 
 const metadataUrlOf = (resourcePath: string) => `${PUBLIC_URL}/.well-known/oauth-protected-resource${resourcePath}`
@@ -2658,7 +2695,7 @@ function toolErrorOf(response: MCPResponse): { error?: string; status?: number }
 async function startBridgeServer(
     testBridge: ReturnType<typeof defineBridge>,
     testEntries: Parameters<typeof defineBridge>[0],
-    mcp?: boolean
+    mcp?: boolean | MCPOptions
 ): Promise<{ server: Server; origin: string }> {
     config.logs.request = false
     config.logs.response = false

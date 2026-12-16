@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { posix } from 'node:path'
 import { Application, NextFunction, Request, RequestHandler, Response } from 'express'
 import { hostHeaderValidation, originValidation } from '@modelcontextprotocol/express'
 import { toNodeHandler } from '@modelcontextprotocol/node'
@@ -16,8 +17,9 @@ import {
 } from '@modelcontextprotocol/server'
 import { config } from '../config'
 import { bodyErrorStatus, BridgeError } from '../error'
+import { trimTrailingSlashes } from '../helpers'
 import { AuthIdentity } from '../middleware'
-import { MCPAuth, mcpAuthGate, mountMCPAuthRoutes, resolveMCPResource } from './auth'
+import { MCPAuth, mcpAuthGate, MCPResource, mountMCPAuthRoutes, resolveMCPResource } from './auth'
 import {
     Bridge,
     BridgeEntries,
@@ -64,6 +66,8 @@ export type MCPOptions = {
     auth?: MCPAuth
 }
 
+const DEFAULT_PATH = '/mcp'
+
 // JSON-RPC error codes for failures answered before any Server sees the request. -32000 is
 // the spec's "implementation-defined server error" slot, which the SDK also uses for a 413.
 const PARSE_ERROR = -32700
@@ -96,7 +100,7 @@ export function mountMCP(app: Application, bridge: Bridge, entries: BridgeEntrie
     if (typeof options !== 'object' || options === null)
         throw new Error('mountMCP: pass { path, toolMode } instead of a path string')
 
-    const mountPath = options.path ?? '/mcp'
+    const mountPath = trimTrailingSlashes(options.path ?? DEFAULT_PATH)
 
     if (options.auth) mountMCPAuth(app, mountPath, options)
     mountMCPEndpoint(app, bridge, entries, mountPath, options, DEFAULT_MCP_BODY_LIMIT_BYTES)
@@ -105,8 +109,12 @@ export function mountMCP(app: Application, bridge: Bridge, entries: BridgeEntrie
 // The routes `mcp.auth` brings besides the endpoint: protected-resource metadata and the
 // authorization server's own. `createBridge` calls this ahead of its CORS and body parsers.
 export function mountMCPAuth(app: Application, mountPath: string, options: MCPOptions): void {
-    if (options.auth) mountMCPAuthRoutes(app, options.auth, mountPath, options.title ?? options.name)
+    const { auth, title, name } = options
+    if (auth) mountMCPAuthRoutes(app, auth, resourceOf(auth, mountPath, options), title ?? name)
 }
+
+const resourceOf = (auth: MCPAuth, mountPath: string, options: MCPOptions): MCPResource =>
+    resolveMCPResource(auth, mountPath, posix.join('/', options.path ?? DEFAULT_PATH) !== '/')
 
 // The shared mount behind `mountMCP` and `createBridge`. `mountPath` is absolute, and
 // `maxBodyBytes` follows the app's body limit so both bounds agree.
@@ -149,11 +157,11 @@ export function mountMCPEndpoint(
 
     // Every request, `initialize` included, needs a token for the exact URL it is sent to. An
     // account label is another URL for the same tools, so it is its own resource.
-    const resource = resolveMCPResource(options.auth, mountPath)
+    const resource = resourceOf(options.auth, mountPath, options)
     app.all(mountPath, ...guards, mcpAuthGate(options.auth, resource, false), serve)
 
     if (resource.accountLabels)
-        app.all(`${mountPath.replace(/\/+$/, '')}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
+        app.all(`${mountPath}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
 }
 
 // DNS-rebinding and cross-site protection, each off until the app names what it trusts
