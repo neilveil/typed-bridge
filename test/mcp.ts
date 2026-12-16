@@ -630,6 +630,8 @@ async function main() {
 
     await runErrorTests()
 
+    await runDenialTests()
+
     await runIdentityTests()
 
     await runResourceServerTests()
@@ -1327,6 +1329,112 @@ async function runErrorTests() {
         } finally {
             appServer.close()
         }
+    })
+}
+
+// --- A middleware that answers the request itself, the usual Express way to refuse ---
+
+// Each way to answer, without `return { next: false }`, and what an HTTP client reads
+const DENIALS: Record<string, { answer: (res: express.Response) => unknown; status: number; text: string }> = {
+    'deny.send': { answer: res => res.status(401).send('No key'), status: 401, text: 'No key' },
+    'deny.json': { answer: res => res.status(402).json({ plan: 'free' }), status: 402, text: '{"plan":"free"}' },
+    'deny.sendStatus': { answer: res => res.sendStatus(401), status: 401, text: 'Unauthorized' },
+    'deny.sendNothing': { answer: res => res.status(404).send(), status: 404, text: 'Not Found' },
+    'deny.end': { answer: res => res.status(403).end(), status: 403, text: 'Access denied' },
+    'deny.endText': { answer: res => res.status(409).end('Busy'), status: 409, text: 'Busy' }
+}
+
+async function runDenialTests() {
+    console.log('\n--- Middleware denials ---\n')
+
+    // Everything that ran after the middleware refused, which should be nothing
+    const ranAnyway: string[] = []
+
+    const denialEntries = Object.fromEntries(
+        Object.keys(DENIALS).map(name => [
+            name,
+            defineEntry({
+                res: z.object({ secret: z.string() }),
+                handler: async () => {
+                    ranAnyway.push(`${name} handler`)
+                    return { secret: 'top' }
+                }
+            })
+        ])
+    )
+    createMiddleware('deny.*', async (req, res) => {
+        DENIALS[req.path.split('/').pop() ?? ''].answer(res)
+    })
+    for (const name of Object.keys(DENIALS))
+        createMiddleware(name, async () => void ranAnyway.push(`${name} second middleware`))
+
+    const denialBridge = defineBridge(denialEntries)
+    const { server, origin } = await startBridgeServer(denialBridge, denialEntries, true)
+
+    try {
+        for (const [name, { status, text }] of Object.entries(DENIALS))
+            await test(`${name}: a middleware that only answers blocks the call on HTTP, MCP and LLM`, async () => {
+                ranAnyway.length = 0
+
+                const http = await postRaw(`${origin}/bridge/${name}`, '{}')
+                assert(http.status === status, `HTTP: expected ${status}, got ${http.status}`)
+                assert(!http.text.includes('secret'), `HTTP: the result leaked: ${http.text}`)
+
+                const mcp = toolErrorOf(await callTool(`${origin}/bridge/mcp`, name.replace('.', '_')))
+                assert(mcp.status === status && mcp.error === text, `MCP: got ${JSON.stringify(mcp)}`)
+
+                const llm = await rejectionOf(() =>
+                    handleToolCall(denialBridge, denialEntries, { name, arguments: {} })
+                )
+                assert(llm instanceof BridgeError, 'LLM: expected a BridgeError')
+                assert((llm as BridgeError).status === status, `LLM: got ${(llm as BridgeError).status}`)
+
+                // On HTTP the answer goes out before the rest of the chain would run
+                await new Promise(resolve => setTimeout(resolve, 20))
+                assert(!ranAnyway.length, `Ran after the denial: ${ranAnyway.join(', ')}`)
+            })
+    } finally {
+        server.close()
+    }
+
+    // An auth middleware often wraps everything in try/catch, which also catches the denial on a
+    // tool surface. As on HTTP, the first answer stands and the handler never runs.
+    await test("a denial the middleware's own try/catch swallows still blocks, with its status", async () => {
+        let handlerRuns = 0
+        const entry = defineEntry({
+            res: z.object({ ok: z.boolean() }),
+            handler: async () => {
+                handlerRuns++
+                return { ok: true }
+            }
+        })
+        const caughtEntries = { 'caught.silent': entry, 'caught.answered': entry }
+
+        createMiddleware('caught.silent', async (_req, res) => {
+            try {
+                res.status(401).send('Token expired')
+            } catch {
+                // An app logs here and carries on
+            }
+        })
+        createMiddleware('caught.answered', async (_req, res) => {
+            try {
+                res.status(401).send('Token expired')
+            } catch {
+                res.status(500).send('Auth failed')
+            }
+        })
+
+        for (const name of Object.keys(caughtEntries)) {
+            const error = (await rejectionOf(() =>
+                handleToolCall(defineBridge(caughtEntries), caughtEntries, { name, arguments: {} })
+            )) as BridgeError
+            assert(
+                error.status === 401 && error.message === 'Token expired',
+                `${name}: ${error.status} ${error.message}`
+            )
+        }
+        assert(handlerRuns === 0, `The handler ran ${handlerRuns} times`)
     })
 }
 

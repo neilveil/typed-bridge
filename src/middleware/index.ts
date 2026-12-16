@@ -1,4 +1,4 @@
-import { IncomingHttpHeaders } from 'node:http'
+import { IncomingHttpHeaders, STATUS_CODES } from 'node:http'
 import { Request, Response } from 'express'
 import { BridgeError } from '../error'
 import { getPatternSpecificity, matchesPattern } from '../helpers'
@@ -51,8 +51,10 @@ export const createMiddleware = (pattern: string, handler: Middleware['handler']
 // Run every middleware whose pattern matches `name`, ordered broad → specific. Each
 // middleware's returned context is shallow-merged on top of the previous (so a more
 // specific middleware wins on a shared key). Returns the merged context, or signals a
-// block when a middleware returns `{ next: false }`. Surface-agnostic: the HTTP path
-// passes the real Express req/res; tool surfaces pass a derived req + throwing res.
+// block when a middleware returns `{ next: false }` or answers the request itself: a guard
+// that only calls `res.sendStatus(401)` has refused, so nothing after it may run.
+// Surface-agnostic: the HTTP path passes the real Express req/res; tool surfaces pass a
+// derived req + throwing res.
 // `auth` is written last, so neither a caller nor a middleware can set `context.auth`.
 export const runMiddlewares = async (
     name: string,
@@ -69,7 +71,7 @@ export const runMiddlewares = async (
     for (const middleware of matching) {
         const result = await middleware.handler(req, res, { auth })
 
-        if (result?.next === false) return { blocked: true, context: { ...context, auth } }
+        if (result?.next === false || res.headersSent) return { blocked: true, context: { ...context, auth } }
 
         if (result?.context) context = { ...context, ...result.context }
     }
@@ -101,29 +103,37 @@ const headerOnlyRequest = (headers: IncomingHttpHeaders): Request => {
 }
 
 // A stand-in for the Express response on tool surfaces (MCP / LLM), which have no real
-// HTTP response. A middleware that blocks with `res.status(code).send(msg)` (or `.json`)
-// throws a BridgeError carrying that message and status — so the surface can report *why*
-// access was denied back to the model, instead of a meaningless silent stop. A denial with no
-// status set reads as 403, since the middleware refused the call. Calls with nothing to report
-// (`end`, `sendStatus`, cookies, headers) are no-ops.
-const createToolRes = (): Response => {
+// HTTP response. Answering the request refuses the call, as it does on HTTP: `send`, `json`,
+// `end` and `sendStatus` throw a BridgeError carrying the answer and its status, so the surface
+// can report *why* access was denied back to the model, instead of a meaningless silent stop. A
+// denial with no status set reads as 403, since the middleware refused the call. Calls that
+// answer nothing (cookies, headers) are no-ops.
+//
+// `getDenial` returns the first answer, which stands as it would on HTTP, even when the
+// middleware's own try/catch swallowed the throw.
+const createToolRes = (): { res: Response; getDenial: () => BridgeError | undefined } => {
     let status = 403
+    let denial: BridgeError | undefined
 
-    const fail = (body: unknown) => {
-        throw new BridgeError(typeof body === 'string' ? body : JSON.stringify(body), status)
+    const deny = (text: string | undefined) => {
+        denial ??= new BridgeError(text || (STATUS_CODES[status] ?? 'Access denied'), status)
+        throw denial
     }
+    const send = (body?: unknown) => deny(typeof body === 'string' ? body : JSON.stringify(body))
 
     const res: any = {
         locals: {},
-        headersSent: false,
+        get headersSent() {
+            return denial !== undefined
+        },
         status: (code: number) => {
             status = code
             return res
         },
-        send: fail,
-        json: fail,
-        end: () => res,
-        sendStatus: () => res,
+        send,
+        json: send,
+        end: (body?: unknown) => deny(typeof body === 'string' && body ? body : 'Access denied'),
+        sendStatus: (code: number) => res.status(code).send(),
         cookie: () => res,
         clearCookie: () => res,
         setHeader: () => res,
@@ -131,19 +141,19 @@ const createToolRes = (): Response => {
         header: () => res
     }
 
-    return res as Response
+    return { res: res as Response, getDenial: () => denial }
 }
 
 // Run the middleware chain for a tool call (MCP / LLM / `tool_script`), on the request built
-// above. Blocking via `res.status().send()` throws (caught by the caller and returned as a tool
-// error); a bare `{ next: false }` with no response throws a 403 so access is still denied.
+// above. A middleware that answers throws its denial (caught by the caller and returned as a
+// tool error); a bare `{ next: false }` with no answer throws a 403 so access is still denied.
 export const runMiddlewaresForTool = async (name: string, args: unknown, caller: ToolCaller = {}): Promise<any> => {
     const req = createToolReq(name, args, caller)
-    const res = createToolRes()
+    const { res, getDenial } = createToolRes()
 
     const { blocked, context } = await runMiddlewares(name, req, res, caller.auth)
 
-    if (blocked) throw new BridgeError('Access denied', 403)
+    if (blocked) throw getDenial() ?? new BridgeError('Access denied', 403)
 
     return context
 }
