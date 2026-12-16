@@ -1611,11 +1611,11 @@ async function main() {
             ...malformed
         })
     )
-    serveClientMetadataInProcess(
-        new Map(
-            [cimdDocument, ...malformedDocuments, ...pairwiseDocuments].map(document => [document.client_id, document])
-        )
+    // Tests add to this and change it while the app runs
+    const served = new Map<string, unknown>(
+        [cimdDocument, ...malformedDocuments, ...pairwiseDocuments].map(document => [document.client_id, document])
     )
+    serveClientMetadataInProcess(served)
     const cimdApp = await startApp()
     serveClientMetadataInProcess(undefined)
 
@@ -1660,6 +1660,29 @@ async function main() {
                 statuses.every(status => status === 400),
                 `Got ${statuses}`
             )
+        })
+
+        // The engine would download it with no size limit, once per registration or CIMD request
+        await test('a sector_identifier_uri is never downloaded, from a registration or a CIMD document', async () => {
+            const sectorUri = 'https://client.example.test/sector.json'
+            let downloads = 0
+            served.set(sectorUri, () => {
+                downloads++
+                return Response.json([CALLBACK])
+            })
+            const document = {
+                ...cimdDocument,
+                client_id: 'https://client.example.test/sector-client.json',
+                sector_identifier_uri: sectorUri
+            }
+            served.set(document.client_id, document)
+
+            await register(cimdApp, { sector_identifier_uri: sectorUri })
+            assert(downloads === 0, 'Downloaded for a registration')
+
+            const opened = authorizeUrl(cimdApp, document as unknown as Registered)
+            await new Browser().follow(opened, isLoginPage)
+            assert(downloads === 0, 'Downloaded for a CIMD document')
         })
     } finally {
         cimdApp.close()

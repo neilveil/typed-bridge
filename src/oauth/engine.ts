@@ -53,6 +53,9 @@ export function createEngine(settings: EngineSettings): Provider {
         clientAuthMethods: CLIENT_AUTH_METHODS,
         // Every client, public or not. S256 is the only method the engine supports.
         pkce: { required: () => true },
+        // Never download a client's `sector_identifier_uri`: the engine puts no size limit on it, and
+        // anyone can name one. It only matters for pairwise subjects, which are refused.
+        sectorIdentifierUriValidate: () => false,
 
         features: {
             // On by default, and its built-in form signs anyone in as any account
