@@ -817,6 +817,35 @@ async function main() {
             }
         })
 
+        await test('one sign-in covers one resource: a second one → invalid_target, and no token for either', async () => {
+            const client = await register(app)
+            const workUrl = `${app.mcpUrl}/work`
+            const { verifier, challenge } = pkce()
+            const url = authorizeUrl(app, client, { challenge })
+            url.searchParams.append('resource', workUrl)
+            assert(url.searchParams.getAll('resource').length === 2, 'The request names one resource')
+
+            // Approves if the page is ever reached, so a failure shows what the tokens would open
+            const params = await new Browser().authorize(url, CALLBACK, requestId => answerAs(app, requestId, 'alice'))
+            const opened: string[] = []
+            for (const resource of params.get('code') ? [app.mcpUrl, workUrl] : []) {
+                const signedIn = { code: params.get('code')!, verifier, redirectUri: CALLBACK, resource, params }
+                const tokens = await exchangeCode(app, client, signedIn)
+                if (tokens.status === 200) opened.push(resource)
+            }
+            assert(opened.length === 0, `Got a token for ${opened}`)
+            assert(params.get('error') === 'invalid_target', `Got ${params}`)
+
+            // The same through a pushed authorization request
+            const pushed = await fetch(`${app.issuer}/request`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                body: url.searchParams.toString()
+            })
+            const body = await pushed.json()
+            assert(body.error === 'invalid_target', `Pushed request: ${pushed.status} ${JSON.stringify(body)}`)
+        })
+
         await test('a code is refused the second time', async () => {
             const client = await register(app)
             const signedIn = await signIn(app, new Browser(), client, 'alice')

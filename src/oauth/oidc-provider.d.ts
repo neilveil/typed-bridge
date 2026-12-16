@@ -72,8 +72,13 @@ declare module 'oidc-provider' {
         error_description?: string
     }
 
-    // The context the engine passes its configuration callbacks; typed-bridge reads none of it
-    export type KoaContextWithOIDC = { oidc: { result?: { consent?: { grantId?: string } } } }
+    // The parts typed-bridge reads of the context the engine passes its configuration callbacks
+    export type KoaContextWithOIDC = {
+        oidc: {
+            params?: { resource?: string | string[] }
+            result?: { consent?: { grantId?: string } }
+        }
+    }
 
     export default class Provider {
         constructor(issuer: string, configuration: Record<string, unknown>)

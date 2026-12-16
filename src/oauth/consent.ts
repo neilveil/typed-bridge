@@ -97,8 +97,8 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
             const params = interaction.params
             const clientId = String(params.client_id ?? '')
             const client = await provider.Client.find(clientId)
-            const resources = requestedResources(interaction, settings)
             const resource = settings.resource()
+            const requested = requestedResource(interaction, settings)
 
             // A CIMD client's ID is the https URL the engine fetched its metadata from, so that
             // host is proven. A DCR client's ID is random, and all it says about itself,
@@ -112,7 +112,7 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
                 clientVerified: clientHost !== null,
                 redirectHost: hostOf(params.redirect_uri),
                 scopes: requestedScopes(interaction),
-                accountLabel: (resource && labelOfResource(resource, resources[0])) ?? null,
+                accountLabel: (resource && requested && labelOfResource(resource, requested)) ?? null,
                 selectAccount: true,
                 localhostRedirect: Boolean(client?.redirectUris.length && client.redirectUris.every(isLoopbackHttp))
             }
@@ -155,8 +155,8 @@ async function findInteraction(provider: Provider, requestId: string): Promise<I
     return interaction
 }
 
-// The grant the user approved: the resource scopes they were asked for, on each resource asked
-// for, plus the engine's own scopes such as offline_access
+// The grant the user approved: the resource scopes they were asked for, on the one resource
+// asked for, plus the engine's own scopes such as offline_access
 async function saveGrant(
     provider: Provider,
     interaction: Interaction,
@@ -170,9 +170,8 @@ async function saveGrant(
     if (engineScopes.length) grant.addOIDCScope(engineScopes.join(' '))
 
     const resourceScopes = scopes.filter(scope => settings.scopes.includes(scope))
-    if (resourceScopes.length)
-        for (const resource of requestedResources(interaction, settings))
-            grant.addResourceScope(resource, resourceScopes.join(' '))
+    const resource = requestedResource(interaction, settings)
+    if (resource && resourceScopes.length) grant.addResourceScope(resource, resourceScopes.join(' '))
 
     return grant.save()
 }
@@ -182,14 +181,11 @@ const requestedScopes = (interaction: Interaction): string[] =>
         .split(' ')
         .filter(Boolean)
 
-// The resources the client asked for, or the plain MCP URL the engine defaults to
-function requestedResources(interaction: Interaction, settings: ConsentSettings): string[] {
-    const requested = interaction.params.resource
-    if (Array.isArray(requested)) return requested.map(String)
-    if (typeof requested === 'string') return [requested]
-
-    const resource = settings.resource()
-    return resource ? [resource.url] : []
+// The resource the client asked for, or the plain MCP URL the engine defaults to. The engine
+// refuses a request that names more than one before it gets here.
+function requestedResource(interaction: Interaction, settings: ConsentSettings): string | undefined {
+    const requested = [interaction.params.resource].flat()[0]
+    return typeof requested === 'string' ? requested : settings.resource()?.url
 }
 
 function hostOf(value: unknown): string | null {

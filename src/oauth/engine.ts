@@ -72,7 +72,13 @@ export function createEngine(settings: EngineSettings): Provider {
                 defaultResource: async (_ctx: unknown, _client: unknown, oneOf?: string[]) =>
                     oneOf ?? settings.resource()?.url,
                 // The plain MCP URL, or '<url>/<label>'; the token's `aud` is that exact string
-                getResourceServerInfo: async (_ctx: unknown, resourceIndicator: string) => {
+                getResourceServerInfo: async (ctx: KoaContextWithOIDC, resourceIndicator: string) => {
+                    // The user approves one account label per sign-in, so a request naming a second
+                    // resource would be granted access they were never shown
+                    const requested = ctx.oidc.params?.resource
+                    if (Array.isArray(requested) && requested.length > 1)
+                        throw new errors.InvalidTarget('a sign-in covers one resource')
+
                     const resource = settings.resource()
                     if (!resource || labelOfResource(resource, resourceIndicator) === undefined)
                         throw new errors.InvalidTarget()
