@@ -1003,6 +1003,19 @@ async function main() {
             assert(isLoginPage(again), `Signed in again without the app's page: ${again.href}`)
         })
 
+        await test('logout cannot redirect to a URL a client registered for itself', async () => {
+            const landing = 'https://evil.example.test/landing'
+            const client = await register(app, { post_logout_redirect_uris: [landing] })
+            const logout = new URL(`${app.issuer}/session/end`)
+            logout.searchParams.set('client_id', client.client_id)
+            logout.searchParams.set('post_logout_redirect_uri', landing)
+
+            const reachedEvil = (url: URL) => url.hostname === 'evil.example.test'
+            const result = await new Browser().follow(logout, reachedEvil).catch((error: unknown) => error)
+            assert(result instanceof BrowserStopped, `Logout went to ${String(result)}`)
+            assert((result as BrowserStopped).status === 400, `Expected 400, got ${(result as BrowserStopped).status}`)
+        })
+
         await test('a sign-in request can be answered only once', async () => {
             const client = await register(app)
             const atLogin = await new Browser().follow(authorizeUrl(app, client), isLoginPage)

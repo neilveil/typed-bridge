@@ -164,6 +164,10 @@ const CLIENT_POLICY_PROPERTY = 'typed_bridge_client_policy'
 function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata: ClientMetadata): void {
     if (key !== CLIENT_POLICY_PROPERTY) return
 
+    // Anyone can register, so a client's own logout redirects would turn the engine's logout into
+    // an open redirect. Signing in a second account doesn't use them.
+    delete metadata.post_logout_redirect_uris
+
     // DCR and CIMD clients default to 'web', where the redirect URI must match exactly. A
     // client that only redirects to loopback is a local app on a port it picks per run, and
     // the engine ignores the port only for 'native' clients.
