@@ -1,4 +1,15 @@
-import { errors, getQuickJS, QuickJSContext, QuickJSDeferredPromise, QuickJSWASMModule } from 'quickjs-emscripten'
+import { readFile } from 'node:fs/promises'
+import { createContext, Script } from 'node:vm'
+import {
+    errors,
+    newQuickJSWASMModule,
+    newVariant,
+    QuickJSContext,
+    QuickJSEmscriptenModule,
+    QuickJSSyncVariant,
+    QuickJSWASMModule,
+    RELEASE_SYNC
+} from 'quickjs-emscripten'
 import { config } from '../config'
 import { BridgeError } from '../error'
 import { ToolCaller } from '../middleware'
@@ -14,17 +25,30 @@ export type RunScriptContext = {
 // Guest-side bootstrap installed before the user's code. It wraps the raw string bridge
 // (`__callToolRaw`) so the sandbox sees a clean `callTool(name, args)` that takes/returns
 // real JS values — all host<->guest marshaling happens as JSON behind the scenes.
-const GUEST_PREAMBLE =
-    'globalThis.callTool = async (name, args) => JSON.parse(await __callToolRaw(name, JSON.stringify(args === undefined ? {} : args)));'
+const GUEST_PREAMBLE = `globalThis.callTool = async (name, args) => {
+    const argsJson = JSON.stringify(args === undefined ? {} : args)
+    return JSON.parse(await new Promise((resolve, reject) => __callToolRaw(name, argsJson, resolve, reject)))
+}`
 
-// The WASM module is expensive to instantiate but safe to reuse across runs, so cache it and
-// only pay the load cost on the first script. Each run still gets its own disposable context.
-let modulePromise: Promise<QuickJSWASMModule> | null = null
+// What the sandbox takes before any script runs, in the pages WebAssembly counts memory in, and the
+// most the QuickJS build can address
+const PAGE_BYTES = 64 * 1024
+const BASE_PAGES = 256
+const MAX_PAGES = 32768
 
-const loadQuickJS = (): Promise<QuickJSWASMModule> => {
-    if (!modulePromise) modulePromise = getQuickJS()
-    return modulePromise
-}
+// Node's own stack overflows soon after this, and that ends the run instead of reaching the script
+// as an error it can catch
+const GUEST_STACK_BYTES = 256 * 1024
+
+// QuickJS stops its own loops at the deadline. The watchdog comes this much later, for what's left.
+const WATCHDOG_GRACE_MS = 100
+
+// The default body limit of a direct call. Zod makes an object for every bad item, so a one-line
+// script could otherwise build arguments that take more memory than the process has.
+const MAX_ARGS_CHARS = 256 * 1024
+
+// A thrown error goes back to the model without passing `maxToolOutputChars`
+const MAX_ERROR_CHARS = 2000
 
 /**
  * Run a model-authored JS snippet in a QuickJS (WASM) sandbox. The snippet may `await
@@ -46,127 +70,248 @@ export async function runScript(
 
     const { timeoutMs, memoryBytes } = config.script
 
-    const quickJS = await loadQuickJS()
-    const vm = quickJS.newContext()
+    const vm = (await loadQuickJS(memoryBytes)).newContext()
+    vm.runtime.setMemoryLimit(memoryBytes)
+    vm.runtime.setMaxStackSize(GUEST_STACK_BYTES)
 
-    // Every callTool creates a deferred promise. Ones the script fires but never awaits can
-    // still be unsettled when we tear the context down; QuickJS aborts (a hard WASM assert) if
-    // the runtime is freed while their handles are alive, so we track and dispose them first.
-    const pendingDeferreds = new Set<QuickJSDeferredPromise>()
+    const deadline = Date.now() + timeoutMs
+    vm.runtime.setInterruptHandler(() => Date.now() > deadline)
+
+    // Ends a run whose script can't end it: one parked on a slow callTool at the deadline, or one
+    // whose sandbox broke while a tool result was handed over
+    const cutOff = Promise.withResolvers<never>()
+    const timer = setTimeout(() => cutOff.reject(timeoutError(timeoutMs)), timeoutMs)
+
+    const run: ScriptRun = {
+        vm,
+        waiting: new Map(),
+        enterGuest: work => {
+            const timeLeft = deadline - Date.now()
+            if (timeLeft < 0) throw timeoutError(timeoutMs)
+
+            return runWatched(timeLeft + WATCHDOG_GRACE_MS, work)
+        },
+        fail: error => {
+            run.waiting.clear()
+            cutOff.reject(error)
+        }
+    }
 
     try {
-        // Resource guards: cap the sandbox's memory and stop runaway loops at the deadline.
-        vm.runtime.setMemoryLimit(memoryBytes)
-        vm.runtime.setMaxStackSize(1024 * 1024)
+        installCallTool(run, bridge, entries, ctx)
 
-        const deadline = Date.now() + timeoutMs
-        vm.runtime.setInterruptHandler(() => Date.now() > deadline)
+        const scriptPromise = run.enterGuest(() => {
+            // Wrap in an async IIFE so both top-level `await` and a bare `return` work. The trailing
+            // newline before `})()` ensures a final line comment in the user code can't swallow it.
+            const promiseHandle = vm.unwrapResult(vm.evalCode(`${GUEST_PREAMBLE}\n(async () => { ${code}\n})()`))
 
-        // The only capability handed to the sandbox.
-        installCallTool(vm, bridge, entries, ctx, pendingDeferreds)
+            // Convert the guest promise to a native one, then pump the job queue so it can settle:
+            // a script that never waits for a callTool has nothing else to drive the queue
+            const nativePromise = vm.resolvePromise(promiseHandle)
+            vm.unwrapResult(vm.runtime.executePendingJobs())
 
-        // Wrap in an async IIFE so both top-level `await` and a bare `return` work. The trailing
-        // newline before `})()` ensures a final line comment in the user code can't swallow it.
-        const evalResult = vm.evalCode(`${GUEST_PREAMBLE}\n(async () => { ${code}\n})()`)
-        const promiseHandle = vm.unwrapResult(evalResult)
+            return nativePromise
+        })
 
-        // Convert the guest promise to a native one; a rejection (thrown script or failed
-        // callTool) surfaces here via unwrapResult and propagates to the model.
-        const resolvedPromise = vm.resolvePromise(promiseHandle)
+        const result = await Promise.race([scriptPromise, cutOff.promise])
+        const value: unknown = run.enterGuest(() => vm.dump(vm.unwrapResult(result)))
 
-        // Pump the job queue so the guest promise can settle. Cases that settle synchronously
-        // (a plain return, a thrown error, or an interrupt) have no callTool to drive the queue,
-        // so without this pump the native promise would hang. Async callTool settlements pump
-        // the queue themselves via `deferred.settled.then(executePendingJobs)`.
-        vm.runtime.executePendingJobs()
-        promiseHandle.dispose()
-
-        // The interrupt handler only fires while guest code runs, so a script parked on a slow
-        // callTool would outlive its deadline. Race the run against the same deadline.
-        const resolved = await withDeadline(resolvedPromise, deadline, timeoutMs)
-        const valueHandle = vm.unwrapResult(resolved)
-        const value = vm.dump(valueHandle)
-        valueHandle.dispose()
+        // Reading the value may have been interrupted, and then it isn't what the script returned
+        if (Date.now() > deadline) throw timeoutError(timeoutMs)
 
         return value
     } catch (error: unknown) {
-        throw toGuestError(error, timeoutMs)
+        // Whatever an interrupted script ends in, time is what it ran out of
+        throw Date.now() > deadline ? timeoutError(timeoutMs) : toScriptError(error)
     } finally {
-        // Dispose any callTool deferreds the script left unsettled (fire-and-forget calls) so
-        // the context can be freed without tripping QuickJS's "runtime freed with live handles"
-        // assertion. dispose() is idempotent, so already-settled deferreds are unaffected.
-        for (const deferred of pendingDeferreds) if (deferred.alive) deferred.dispose()
-
-        // Disposing the context frees the entire WASM arena for this run — even any handles we
-        // leaked — so nothing accumulates across invocations.
-        vm.dispose()
+        // Nothing is disposed: the sandbox is this run's own, so it goes as a whole once nothing
+        // refers to it
+        clearTimeout(timer)
+        run.waiting.clear()
     }
 }
 
-// Install `__callToolRaw(name, argsJson)` on the sandbox global. It returns a guest promise
-// that settles with the JSON-serialized tool result (or rejects with the error message).
-function installCallTool(
-    vm: QuickJSContext,
-    bridge: Bridge,
-    entries: BridgeEntries,
-    ctx: RunScriptContext,
-    pendingDeferreds: Set<QuickJSDeferredPromise>
-): void {
-    // Per-run call budget. `installCallTool` runs once per sandbox context, so this counter is
-    // naturally scoped to a single script.
-    const budget = { toolCalls: 0 }
+const timeoutError = (timeoutMs: number): BridgeError => new BridgeError(`Script timed out after ${timeoutMs} ms`)
 
-    const callToolRaw = vm.newFunction('__callToolRaw', (nameHandle, argsHandle) => {
-        const name = vm.getString(nameHandle)
-        const argsJson = argsHandle ? vm.getString(argsHandle) : '{}'
+// What the parts of one run share
+type ScriptRun = {
+    vm: QuickJSContext
+    // Takes the answer of each callTool the script has made and not heard back from
+    waiting: Map<number, (answer: ToolAnswer) => void>
+    // The only way to touch `vm` once the script's code is in it. Almost anything can run guest code
+    // (a getter, a `toJSON`, a replaced builtin), so everything needs the watchdog.
+    enterGuest: <T>(work: () => T) => T
+    fail: (error: unknown) => void
+}
 
-        const deferred = vm.newPromise()
-        pendingDeferreds.add(deferred)
+// The result as JSON, or the message of the error
+type ToolAnswer = { ok: boolean; text: string }
 
-        // Settle the guest promise, but only while the context is still alive. If the script
-        // fired this call without awaiting it and already returned, `runScript`'s finally has
-        // disposed the context — touching it now would throw and crash the process with an
-        // unhandled rejection. In that case there's nothing left to settle, so we no-op.
-        const settle = (settleGuestPromise: () => void) => {
-            pendingDeferreds.delete(deferred)
-            if (!vm.alive) return
-            try {
-                settleGuestPromise()
-                // A settled deferred needs the guest job queue pumped so awaiting code resumes.
-                if (vm.alive) vm.runtime.executePendingJobs()
-            } catch {
-                // Context torn down between the alive check and here — safe to ignore.
+/**
+ * A QuickJS of its own for each run, which costs about 2 ms and makes the limits hold:
+ *
+ * - QuickJS counts little of what a script allocates, so the real cap on memory is the size its
+ *   WebAssembly memory can grow to.
+ * - A script that breaks the sandbox, or was cut off in the middle of it, breaks only its own.
+ */
+async function loadQuickJS(memoryBytes: number): Promise<QuickJSWASMModule> {
+    const wasmModule = (compiledQuickJS ??= await compileQuickJS())
+    const maximum = Math.min(MAX_PAGES, BASE_PAGES + Math.ceil(memoryBytes / PAGE_BYTES))
+
+    const variant: QuickJSSyncVariant = {
+        ...newVariant(RELEASE_SYNC, {
+            emscriptenModule: {
+                wasmMemory: new WebAssembly.Memory({ initial: BASE_PAGES, maximum }),
+                instantiateWasm: (imports, onSuccess) => {
+                    const instance = new WebAssembly.Instance(wasmModule, imports)
+                    onSuccess(instance)
+                    return instance.exports
+                }
+            }
+        }),
+        importFFI: async () => {
+            const FFI = await RELEASE_SYNC.importFFI()
+
+            return class extends FFI {
+                constructor(module: QuickJSEmscriptenModule) {
+                    checkAllocations(module)
+                    super(module)
+                }
             }
         }
+    }
 
-        // Run the real tool on the host. Per-call output is intentionally NOT limit-checked
-        // (enforceLimit: false) — only the script's final return value is capped.
-        runToolCall(bridge, entries, name, argsJson, ctx, budget).then(
-            result =>
-                settle(() => {
-                    const resultHandle = vm.newString(JSON.stringify(result) ?? 'null')
-                    deferred.resolve(resultHandle)
-                    resultHandle.dispose()
-                }),
-            (error: unknown) =>
-                settle(() => {
+    return newQuickJSWASMModule(variant)
+}
+
+// Compiled on the first script and shared by all: compiling it again would cost each run far more
+// than the rest of it does
+let compiledQuickJS: object | undefined
+
+async function compileQuickJS(): Promise<object> {
+    // Only the library knows where its .wasm file is, and it says so while it loads one
+    let wasmPath = ''
+    const locateFile = (fileName: string, folder: string) => (wasmPath = folder + fileName)
+    await newQuickJSWASMModule(newVariant(RELEASE_SYNC, { locateFile }))
+
+    return WebAssembly.compile(await readFile(wasmPath))
+}
+
+// The types the project compiles with don't include WebAssembly
+declare const WebAssembly: {
+    Memory: new (descriptor: { initial: number; maximum: number }) => object
+    Instance: new (module: object, imports: object) => { exports: object }
+    compile: (bytes: Uint8Array) => Promise<object>
+}
+
+// quickjs-emscripten copies a string into the sandbox without checking that there was room for it.
+// With none, it overwrites the sandbox from address 0, and the script spins until its timeout.
+function checkAllocations(module: QuickJSEmscriptenModule): void {
+    const allocate = module._malloc
+
+    module._malloc = size => {
+        const address = allocate(size)
+        if (!address) throw new BridgeError('InternalError: out of memory')
+
+        return address
+    }
+}
+
+/**
+ * Call `work`, and cut it off after `timeoutMs`.
+ *
+ * QuickJS checks the clock between its own instructions, and a script can keep it busy inside one
+ * for hours: `[].includes.call({ length: 2 ** 53 }, 1)`. Node can stop whatever a vm.Script has
+ * called, WebAssembly included, so `work` is called from one.
+ */
+function runWatched<T>(timeoutMs: number, work: () => T): T {
+    watchdog.work = work
+    try {
+        return watchdogScript.runInContext(watchdog, { timeout: Math.ceil(timeoutMs), displayErrors: false })
+    } finally {
+        watchdog.work = null
+    }
+}
+
+// Its own context, because the one Node calls "this context" isn't the app's under Jest. One is
+// enough: `work` is synchronous, and never starts a second run.
+const watchdog = createContext({ work: null })
+const watchdogScript = new Script('work()')
+
+// Install `__callToolRaw(name, argsJson, resolve, reject)` on the sandbox global. It settles the
+// guest promise those two belong to with the JSON of the tool result, or with an error. The guest
+// makes that promise itself: `vm.newPromise` fails whenever it has to grow the sandbox's memory.
+function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries, ctx: RunScriptContext): void {
+    const { vm, waiting } = run
+    let callCount = 0
+
+    const callToolRaw = vm.newFunction('__callToolRaw', (nameHandle, argsHandle, resolveHandle, rejectHandle) => {
+        const name = vm.getString(nameHandle)
+        const argsJson = vm.getString(argsHandle)
+
+        // The guest's own references end when this function returns
+        const resolve = resolveHandle.dup()
+        const reject = rejectHandle.dup()
+        const callNumber = ++callCount
+
+        waiting.set(callNumber, answer => {
+            waiting.delete(callNumber)
+            try {
+                run.enterGuest(() => {
                     // Reject with a guest Error, not a bare string, so the idiomatic
                     // `catch (error) { error.message }` works inside the sandbox. Recovering
                     // from a failed call is the whole point of rejecting one (the call budget
                     // relies on it), and a string rejection makes `.message` undefined.
-                    // Filtered like any tool error: the script sees what a direct call would.
-                    const message = toPublicToolError(name, error).message
-                    const errorHandle = vm.newError(message)
-                    deferred.reject(errorHandle)
-                    errorHandle.dispose()
-                })
-        )
+                    const settle = answer.ok ? resolve : reject
+                    const value = answer.ok ? vm.newString(answer.text) : vm.newError(answer.text)
+                    value.consume(handle => vm.unwrapResult(vm.callFunction(settle, vm.undefined, handle)))
 
-        return deferred.handle
+                    // Each of them still holds the whole result
+                    resolve.dispose()
+                    reject.dispose()
+
+                    // A settled promise needs the guest job queue pumped so awaiting code resumes
+                    vm.unwrapResult(vm.runtime.executePendingJobs())
+                })
+            } catch (error: unknown) {
+                run.fail(error)
+            }
+        })
+
+        void answerToolCall(waiting, bridge, entries, { name, argsJson, callNumber }, ctx)
     })
 
     vm.setProp(vm.global, '__callToolRaw', callToolRaw)
     callToolRaw.dispose()
+}
+
+type ScriptToolCall = { name: string; argsJson: string; callNumber: number }
+
+// Runs one callTool and hands its answer to the script, if it is still there. A handler can go on
+// for minutes after its script was cut off, so this holds only `waiting`, which is empty by then,
+// and not the sandbox with all its memory.
+async function answerToolCall(
+    waiting: ScriptRun['waiting'],
+    bridge: Bridge,
+    entries: BridgeEntries,
+    call: ScriptToolCall,
+    ctx: RunScriptContext
+): Promise<void> {
+    // The guest code that made the call has to return first. Until then its watchdog is running,
+    // and would cut off the app's handler too.
+    await null
+
+    let answer: ToolAnswer
+    try {
+        // The output is intentionally not limited here: only the script's return value is capped.
+        // It becomes JSON inside the `try`, so a result JSON can't hold rejects the call.
+        answer = { ok: true, text: JSON.stringify(await runToolCall(bridge, entries, call, ctx)) ?? 'null' }
+    } catch (error: unknown) {
+        // Filtered like any tool error: the script sees what a direct call would
+        answer = { ok: false, text: toPublicToolError(call.name, error).message }
+    }
+
+    waiting.get(call.callNumber)?.(answer)
 }
 
 // Check the call budget and visibility, parse args, then execute through the same boundary as
@@ -175,18 +320,15 @@ function installCallTool(
 async function runToolCall(
     bridge: Bridge,
     entries: BridgeEntries,
-    name: string,
-    argsJson: string,
-    ctx: RunScriptContext,
-    budget: { toolCalls: number }
+    { name, argsJson, callNumber }: ScriptToolCall,
+    ctx: RunScriptContext
 ): Promise<unknown> {
     // The sandbox's own limits bound time and memory; this bounds what a script does to the
     // backend, since every call runs the full middleware chain. Rejecting the call rather than
     // interrupting the run lets the script catch it and return what it has already gathered.
     const { maxToolCalls } = config.script
-    budget.toolCalls++
 
-    if (maxToolCalls > 0 && budget.toolCalls > maxToolCalls)
+    if (maxToolCalls > 0 && callNumber > maxToolCalls)
         throw new BridgeError(
             `Script exceeded maxToolCalls (${maxToolCalls}). Batch or narrow the work, then return what you have.`
         )
@@ -199,6 +341,12 @@ async function runToolCall(
         throw new BridgeError(
             `callTool can only call read-only tools; "${name}" is not marked annotations.readOnlyHint.`,
             403
+        )
+
+    if (argsJson.length > MAX_ARGS_CHARS)
+        throw new BridgeError(
+            `callTool("${name}") arguments are too large (${argsJson.length} characters, limit ${MAX_ARGS_CHARS})`,
+            413
         )
 
     let args: unknown
@@ -215,39 +363,26 @@ async function runToolCall(
     })
 }
 
-// Rejects with the script's timeout once the deadline passes, so a run never outlives it
-async function withDeadline<T>(promise: Promise<T>, deadline: number, timeoutMs: number): Promise<T> {
-    let timer: NodeJS.Timeout | undefined
+// An error raised inside the sandbox: a syntax error, a throw in the script, or a callTool
+// rejection the script didn't catch. Everything the guest can see is already public (the model's
+// own code, and tool results and errors that passed the policy), so its text goes back to the model
+// as a refusal it can act on.
+function toScriptError(error: unknown): unknown {
+    // Node's stack can end before QuickJS's own limit, for example in JSON.parse of a million
+    // nested arrays. It is the script's recursion all the same.
+    if (error instanceof RangeError && error.message === 'Maximum call stack size exceeded')
+        return new BridgeError('InternalError: stack overflow')
 
-    const timeout = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-            () => reject(new BridgeError(`Script timed out after ${timeoutMs} ms`)),
-            Math.max(0, deadline - Date.now())
-        )
-    })
-
-    try {
-        return await Promise.race([promise, timeout])
-    } finally {
-        clearTimeout(timer)
-    }
-}
-
-// An error raised inside the sandbox: a syntax error, a throw in the script, a callTool
-// rejection the script didn't catch, or the interrupt at the deadline. Everything the guest can
-// see is already public (the model's own code, and tool results and errors that passed the
-// policy), so its text goes back to the model as a refusal it can act on.
-function toGuestError(error: unknown, timeoutMs: number): unknown {
     if (!(error instanceof errors.QuickJSUnwrapError)) return error
 
     const guestError: unknown = error.cause
+    // With no memory left for an error object, QuickJS throws null
+    if (guestError === null) return new BridgeError('Script threw null, or ran out of memory')
+
     const name = isNamedError(guestError) ? guestError.name : ''
     const message = isNamedError(guestError) ? guestError.message : error.message
 
-    if (name === 'InternalError' && message === 'interrupted')
-        return new BridgeError(`Script timed out after ${timeoutMs} ms`)
-
-    return new BridgeError(name && name !== 'Error' ? `${name}: ${message}` : message)
+    return new BridgeError((name && name !== 'Error' ? `${name}: ${message}` : message).slice(0, MAX_ERROR_CHARS))
 }
 
 const isNamedError = (value: unknown): value is { name: string; message: string } =>

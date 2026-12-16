@@ -7,8 +7,11 @@
  * Run: `npm run test:script`
  */
 
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { z } from 'zod'
 import { config } from '../src/config'
+import { createMiddleware } from '../src/middleware'
 import { BridgeEntries, defineBridge, defineEntry, handleToolCall } from '../src/tools'
 import { entries } from '../src/demo/bridge'
 // Side-effect import: registers the demo's auth middleware, which runs on tool calls too.
@@ -68,6 +71,25 @@ const runOver = (scriptEntries: BridgeEntries, code: string, surface: 'llm' | 'm
         { surface }
     )
 
+const withLimits = async <T>(limits: Partial<typeof config.script>, run: () => Promise<T>): Promise<T> => {
+    const original = { ...config.script }
+    Object.assign(config.script, limits)
+    try {
+        return await run()
+    } finally {
+        Object.assign(config.script, original)
+    }
+}
+
+// What the caller of a script that has to fail is told, and how long it waited for that
+const failureOf = async (run: () => Promise<unknown>): Promise<{ message: string; elapsedMs: number }> => {
+    const startedAt = Date.now()
+    const result = await run().catch((error: unknown) => error)
+    assert(result instanceof Error, `Expected a failure, got ${JSON.stringify(result)}`)
+
+    return { message: result instanceof Error ? result.message : '', elapsedMs: Date.now() - startedAt }
+}
+
 // An entry a script may call, returning whatever the test needs
 const readEntry = (handler: (args: { count?: number }) => Promise<unknown>) =>
     defineEntry({
@@ -77,8 +99,36 @@ const readEntry = (handler: (args: { count?: number }) => Promise<unknown>) =>
         handler
     })
 
+const SECOND_MS = 1000
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+const stuckCalls: ((value: unknown) => void)[] = []
+
+const limitEntries = {
+    ok: readEntry(async () => 'ok'),
+    rows: readEntry(async ({ count = 0 }) =>
+        Array.from({ length: count }, (_, id) => ({
+            id,
+            name: `Customer ${id}`,
+            email: `c${id}@example.com`,
+            total: id * 1.5,
+            status: 'active'
+        }))
+    ),
+    text: readEntry(async ({ count = 0 }) => 'x'.repeat(count)),
+    bigint: readEntry(async () => ({ total: 10n })),
+    // A driver waiting for an answer holds on to its promise, so this does too
+    stuck: readEntry(() => new Promise(resolve => stuckCalls.push(resolve)))
+}
+
 async function main() {
     console.log('\n--- tool_script sandbox ---\n')
+
+    // First, because a sandbox that earlier scripts have grown already has the room
+    await test('a large tool result works on the first run', async () => {
+        const count = await runOver(limitEntries, `return (await callTool('rows', { count: 40000 })).length`)
+        assert(count === 40000, `Expected 40000 rows, got ${JSON.stringify(count)}`)
+    })
 
     // --- core: callTool returns real objects, script returns a projection ---
 
@@ -340,6 +390,174 @@ async function main() {
         }
     })
 
+    // One builtin call can run for hours without QuickJS ever looking at the clock. This one takes
+    // seconds, so without a timeout around it the test fails instead of hanging.
+    const SLOW_BUILTIN = `[].includes.call({ length: 2 ** 28 }, 1)`
+    const SLOW_SCRIPTS: Record<string, string> = {
+        'in the script': `return ${SLOW_BUILTIN}`,
+        'after a callTool': `await callTool('ok', {}); return ${SLOW_BUILTIN}`,
+        'in a getter of the thrown error': `throw { get message() { return ${SLOW_BUILTIN} } }`,
+        'in toJSON of the returned value': `return { toJSON: () => ${SLOW_BUILTIN} }`,
+        'in Promise.resolve': `Promise.resolve = () => ${SLOW_BUILTIN}; return 1`,
+        'in a setter callTool errors go through': `
+            Object.defineProperty(Error.prototype, 'message', { set() { ${SLOW_BUILTIN} } })
+            return await callTool('missing', {})
+        `
+    }
+    for (const [place, code] of Object.entries(SLOW_SCRIPTS))
+        await test(`a builtin that never checks the clock is cut off: ${place}`, async () => {
+            const { message, elapsedMs } = await failureOf(() =>
+                withLimits({ timeoutMs: 200 }, () => runOver(limitEntries, code))
+            )
+            assert(message === 'Script timed out after 200 ms', `Unexpected message "${message}"`)
+            assert(elapsedMs < SECOND_MS, `The script held the server for ${elapsedMs} ms`)
+        })
+
+    await test('a return value cut short by the timeout is a timeout, not "[object Object]"', async () => {
+        const { message } = await failureOf(() =>
+            withLimits({ timeoutMs: 200 }, () =>
+                runOver(limitEntries, `return { rows: 1, toJSON() { while (true) {} } }`)
+            )
+        )
+        assert(message === 'Script timed out after 200 ms', `Unexpected message "${message}"`)
+    })
+
+    await test("the timeout never cuts off the app's own code, also when it blocks", async () => {
+        const finished: string[] = []
+        const block = (place: string) => {
+            const startedAt = Date.now()
+            while (Date.now() - startedAt < 500);
+            finished.push(place)
+        }
+        createMiddleware('blocking.*', async () => block('middleware'))
+        const entry = {
+            ...readEntry(async () => block('handler')),
+            // The first code of the app a callTool reaches, before anything is awaited
+            get annotations() {
+                if (!finished.length) block('entry')
+                return { readOnlyHint: true }
+            }
+        }
+        await expectReject(
+            () =>
+                withLimits({ timeoutMs: 200 }, () =>
+                    runOver({ 'blocking.read': entry }, `return await callTool('blocking_read', {})`)
+                ),
+            'timed out'
+        )
+        assert(finished.join() === 'entry,middleware,handler', `Only these ran to their end: "${finished.join()}"`)
+    })
+
+    await test('memory a script takes in typed arrays and strings counts towards memoryBytes', async () => {
+        for (const block of ['new Uint8Array(2 ** 20).fill(1)', `'x'.repeat(2 ** 20) + blocks.length`])
+            await expectReject(
+                () =>
+                    runOver(
+                        limitEntries,
+                        `const blocks = []; while (blocks.length < 1500) blocks.push(${block}); return blocks.length`
+                    ),
+                'out of memory'
+            )
+    })
+
+    await test('a tool result the sandbox has no room for is "out of memory", at once', async () => {
+        const { message, elapsedMs } = await failureOf(() =>
+            runOver(
+                limitEntries,
+                `const held = 'x'.repeat(40e6); return (await callTool('text', { count: 50e6 })).length + held.length`
+            )
+        )
+        assert(message.includes('out of memory'), `Unexpected message "${message}"`)
+        assert(elapsedMs < 4 * SECOND_MS, `It took ${elapsedMs} ms, so only the timeout ended it`)
+    })
+
+    await test('runaway recursion is a "stack overflow" the script can catch', async () => {
+        const caught = await runOver(
+            limitEntries,
+            `const down = depth => down(depth + 1); try { return down(0) } catch (error) { return error.message }`
+        )
+        assert(caught === 'stack overflow', `Expected "stack overflow", got ${JSON.stringify(caught)}`)
+    })
+
+    await test('scripts with runaway recursion leave the sandbox working for everyone else', async () => {
+        for (let run = 0; run < 20; run++)
+            await expectReject(() => runScriptTool(`const down = depth => down(depth + 1); return down(0)`), '')
+
+        const sum = await runScriptTool(`return 1 + 1`)
+        assert(sum === 2, `Expected 2, got ${JSON.stringify(sum)}`)
+    })
+
+    await test("recursion too deep for Node itself is the script's error, not a server error", async () => {
+        await expectReject(
+            () => runOver(limitEntries, `return JSON.parse('['.repeat(1e6) + ']'.repeat(1e6)).length`),
+            'stack overflow'
+        )
+    })
+
+    // A handler can go on long after its script was cut off, and must not hold that script's memory
+    await test('a script that timed out gives its memory back while its callTool still runs', async () => {
+        const before = process.memoryUsage().rss
+        const code = `globalThis.held = 'x'.repeat(40e6); await callTool('stuck', {})`
+        await withLimits({ timeoutMs: 1000 }, () =>
+            Promise.all(Array.from({ length: 12 }, () => expectReject(() => runOver(limitEntries, code), 'timed out')))
+        )
+        collectGarbage()
+        // Freed memory goes back to the system a moment later
+        await wait(200)
+        const grownMB = (process.memoryUsage().rss - before) / 2 ** 20
+        assert(grownMB < 200, `12 ended scripts still hold ${Math.round(grownMB)} MB`)
+    })
+
+    // 30,000 calls fill the sandbox in small steps, so some of them are what makes its memory grow
+    await test('a callTool made while the memory of the sandbox grows is not lost', async () => {
+        const failed = await withLimits({ maxToolCalls: 0 }, () =>
+            runOver(
+                limitEntries,
+                `
+                const failed = []
+                for (let call = 0; call < 30000; call++)
+                    callTool('stuck', {}).catch(error => failed.push(error.message))
+                for (let turn = 0; turn < 100; turn++) await null
+                return failed
+            `
+            )
+        )
+        assert(JSON.stringify(failed) === '[]', `Calls failed with ${JSON.stringify(failed)}`)
+    })
+
+    await test('a result JSON cannot hold rejects its callTool, and the script can go on', async () => {
+        const { message, elapsedMs } = (await runOver(
+            limitEntries,
+            `
+            const startedAt = Date.now()
+            try { await callTool('bigint', {}) } catch (error) {
+                return { message: error.message, elapsedMs: Date.now() - startedAt }
+            }
+        `
+        )) as { message: string; elapsedMs: number }
+        assert(message === 'Internal server error', `Unexpected message "${message}"`)
+        assert(elapsedMs < SECOND_MS, `The call took ${elapsedMs} ms to reject`)
+    })
+
+    // Zod makes an object for every bad item, so arguments of a few MB, which a one-line script can
+    // build, used to take more memory than the process has
+    await test('callTool refuses arguments a direct call could not send', async () => {
+        const countEntry = readEntry(async () => 'ran')
+        const message = await runOver(
+            { count: countEntry },
+            `try { return await callTool('count', { list: 'x'.repeat(300000) }) } catch (error) { return error.message }`
+        )
+        assert(
+            message === 'callTool("count") arguments are too large (300011 characters, limit 262144)',
+            `Unexpected message ${JSON.stringify(message)}`
+        )
+    })
+
+    await test('a thrown error is cut, so it is no way around the output limit', async () => {
+        const { message } = await failureOf(() => runScriptTool(`throw new Error('x'.repeat(1e6))`))
+        assert(message.length <= 2000, `The error has ${message.length} characters`)
+    })
+
     // --- res and visibility, as on a direct call ---
 
     await test('a field res does not declare never reaches a script on MCP', async () => {
@@ -440,6 +658,12 @@ async function main() {
 
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
     process.exit(failed > 0 ? 1 : 0)
+}
+
+// Garbage goes when V8 likes, so the test asks for it. The flag makes `gc` exist in contexts made later.
+function collectGarbage(): void {
+    setFlagsFromString('--expose-gc')
+    runInNewContext('gc')()
 }
 
 main()

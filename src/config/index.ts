@@ -22,10 +22,12 @@ interface config {
         // Off by default. When on, the sandbox can call only entries marked
         // `annotations.readOnlyHint`, and every callTool still runs visibility + middleware.
         enabled: boolean
-        // Hard wall-clock cap for a single script run (ms); runaway loops are interrupted.
+        // Hard wall-clock cap for a single script run (ms), the time its callTools take included.
+        // Scripts run on the server's own thread, so one that only computes can hold up every
+        // other request for this long.
         timeoutMs: number
-        // Max memory the sandbox may allocate (bytes). Must exceed the largest intermediate
-        // data a script holds, since that data lives in the WASM heap during the run.
+        // Max memory a script may take (bytes), on top of the 16 MB every sandbox starts with. It
+        // holds about a third of this in fetched data, measured as JSON: 20 MB with the default.
         memoryBytes: number
         // Max `callTool` invocations in a single run. Time and memory bound the sandbox itself;
         // this bounds what it does to the backend, since every call runs the full middleware
