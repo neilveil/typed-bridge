@@ -48,7 +48,16 @@ export function createEngine(settings: EngineSettings): Provider {
         // Only ID tokens are signed, and MCP clients don't ask for them. Never the engine's
         // public development keys.
         jwks: settings.jwks ?? generateSigningKeys(),
-        cookies: { keys: [settings.secret] },
+        // The engine's own names and path ('_session' on '/') could overwrite a cookie of the app's
+        cookies: {
+            keys: [settings.secret],
+            names: {
+                session: '_tb_oauth_session',
+                interaction: '_tb_oauth_interaction',
+                resume: '_tb_oauth_resume'
+            },
+            long: { httpOnly: true, sameSite: 'lax', path: '/oauth' }
+        },
         scopes: ENGINE_SCOPES,
         responseTypes: ['code'],
         clientAuthMethods: CLIENT_AUTH_METHODS,
@@ -64,6 +73,10 @@ export function createEngine(settings: EngineSettings): Provider {
             // On by default too. The MCP endpoint takes plain Bearer tokens and checks no proof, so a
             // token bound to a key would be accepted from anyone holding it.
             dPoP: { enabled: false },
+            // On by default as well, and no MCP client uses them
+            userinfo: { enabled: false },
+            rpInitiatedLogout: { enabled: false },
+            pushedAuthorizationRequests: { enabled: false },
             revocation: { enabled: true },
             // The access token would be a second row per client that never expires, and it is for
             // editing the registration, which the engine doesn't offer here
@@ -232,9 +245,10 @@ function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata
     // and grant_types before it checks the types, and crashes on a malformed one
     if (metadata.subject_type === 'pairwise') throw new errors.InvalidClientMetadata("subject_type must be 'public'")
 
-    // Anyone can register, so a client's own logout redirects would turn the engine's logout into
-    // an open redirect. Signing in a second account doesn't use them.
-    delete metadata.post_logout_redirect_uris
+    // Only a CIMD client's ID is a URL. The MCP spec requires a name in its document, and without
+    // one the sign-in page could not say who is asking.
+    if (String(metadata.client_id).startsWith('https:') && !metadata.client_name)
+        throw new errors.InvalidClientMetadata('client_name is missing from the client metadata document')
 
     const redirects = (Array.isArray(metadata.redirect_uris) ? metadata.redirect_uris : []).map(uri =>
         typeof uri === 'string' ? URL.parse(uri) : null

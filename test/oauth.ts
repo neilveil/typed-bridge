@@ -273,6 +273,8 @@ async function startMetadataServer() {
 type Cookie = { name: string; value: string; path: string }
 
 class Browser {
+    // Every cookie it was ever given
+    readonly received: Cookie[] = []
     private cookies = new Map<string, Cookie>()
 
     async request(url: URL, init: RequestInit = {}): Promise<Response> {
@@ -353,6 +355,7 @@ class Browser {
                 attributes.some(a => /^max-age=(0|-)/i.test(a)) ||
                 attributes.some(a => /^expires=/i.test(a) && Date.parse(a.slice(8)) < Date.now())
 
+            this.received.push({ name, value, path })
             if (expired) this.cookies.delete(`${name}|${path}`)
             else this.cookies.set(`${name}|${path}`, { name, value, path })
         }
@@ -1029,7 +1032,7 @@ async function main() {
             })
             const cookies = response.headers.getSetCookie().join(' ')
             assert(response.status === 404, `Expected 404, got ${response.status}`)
-            assert(!cookies.includes('_session='), `A session was started: ${cookies}`)
+            assert(!cookies.includes('_session'), `A session was started: ${cookies}`)
 
             // A real sign-in's interaction URL goes to the app's page, never to a built-in form
             const client = await register(app)
@@ -1346,15 +1349,6 @@ async function main() {
             }
             assert(opened.length === 0, `Got a token for ${opened}`)
             assert(params.get('error') === 'invalid_target', `Got ${params}`)
-
-            // The same through a pushed authorization request
-            const pushed = await fetch(`${app.issuer}/request`, {
-                method: 'POST',
-                headers: { 'content-type': 'application/x-www-form-urlencoded' },
-                body: url.searchParams.toString()
-            })
-            const body = await pushed.json()
-            assert(body.error === 'invalid_target', `Pushed request: ${pushed.status} ${JSON.stringify(body)}`)
         })
 
         await test('a code is refused the second time', async () => {
@@ -1650,6 +1644,44 @@ async function main() {
             )
         })
 
+        await test("the sign-in's cookies can't collide with the app's own", async () => {
+            const browser = new Browser()
+            const client = await register(app)
+            // The second account adds the engine's own logout step
+            await signIn(app, browser, client, 'alice')
+            await signIn(app, browser, client, 'bob')
+
+            const names = new Set(browser.received.map(cookie => cookie.name.replace(/\.sig$/, '')))
+            assert(names.size === 3, `Expected the session, interaction and resume cookies, got ${[...names]}`)
+            const foreign = browser.received.filter(
+                cookie => !cookie.name.startsWith('_tb_oauth_') || !pathMatches(cookie.path, '/oauth')
+            )
+            assert(foreign.length === 0, `Set ${foreign.map(cookie => `${cookie.name} on ${cookie.path}`)}`)
+        })
+
+        await test('endpoints nothing offers are off: userinfo, logout and pushed requests', async () => {
+            const client = await register(app, { post_logout_redirect_uris: ['https://evil.example.test/landing'] })
+            const logout = new URL(`${app.issuer}/session/end`)
+            logout.searchParams.set('client_id', client.client_id)
+            logout.searchParams.set('post_logout_redirect_uri', 'https://evil.example.test/landing')
+
+            const form = { 'content-type': 'application/x-www-form-urlencoded' }
+            const pushed = authorizeUrl(app, client).searchParams.toString()
+            for (const [name, response] of [
+                ['userinfo', await fetch(`${app.issuer}/me`, { headers: { authorization: 'Bearer x' } })],
+                ['logout', await fetch(logout, { redirect: 'manual' })],
+                [
+                    'pushed request',
+                    await fetch(`${app.issuer}/request`, { method: 'POST', headers: form, body: pushed })
+                ]
+            ] as const)
+                assert(response.status === 404, `${name}: ${response.status}`)
+
+            const discovery = await (await fetch(`${app.issuer}/.well-known/openid-configuration`)).json()
+            const offered = ['userinfo_endpoint', 'end_session_endpoint', 'pushed_authorization_request_endpoint']
+            assert(!offered.some(name => name in discovery), `The engine offers ${Object.keys(discovery)}`)
+        })
+
         await test("every sign-in goes through the app's page, even right after one in the same browser", async () => {
             // A web client: the engine always asks a native (loopback) client again anyway
             const webCallback = 'https://client.example.test/callback'
@@ -1663,19 +1695,6 @@ async function main() {
                 url => isLoginPage(url) || isRedirectUri(url, webCallback)
             )
             assert(isLoginPage(again), `Signed in again without the app's page: ${again.href}`)
-        })
-
-        await test('logout cannot redirect to a URL a client registered for itself', async () => {
-            const landing = 'https://evil.example.test/landing'
-            const client = await register(app, { post_logout_redirect_uris: [landing] })
-            const logout = new URL(`${app.issuer}/session/end`)
-            logout.searchParams.set('client_id', client.client_id)
-            logout.searchParams.set('post_logout_redirect_uri', landing)
-
-            const reachedEvil = (url: URL) => url.hostname === 'evil.example.test'
-            const result = await new Browser().follow(logout, reachedEvil).catch((error: unknown) => error)
-            assert(result instanceof BrowserStopped, `Logout went to ${String(result)}`)
-            assert((result as BrowserStopped).status === 400, `Expected 400, got ${(result as BrowserStopped).status}`)
         })
 
         await test('a sign-in request can be answered only once', async () => {
@@ -1988,6 +2007,7 @@ async function main() {
     const pairwiseDocuments = [{ grant_types: 7 }, { grant_types: null }, { redirect_uris: ['not a url'] }].map(
         (malformed, index) => ({
             client_id: `https://client.example.test/pairwise/${index}.json`,
+            client_name: 'Pairwise client',
             redirect_uris: ['http://127.0.0.1/callback'],
             token_endpoint_auth_methods_supported: ['none'],
             subject_type: 'pairwise',
@@ -2045,6 +2065,21 @@ async function main() {
                     wrong.push(`${field}=${JSON.stringify(value)}: ${response.status}`)
             }
             assert(wrong.length === 0, wrong.join(' | '))
+        })
+
+        // The MCP spec requires one, and the page would have no name to show
+        await test('CIMD: a document without a client_name is refused', async () => {
+            const clientId = 'https://client.example.test/nameless.json'
+            const { client_name: _name, ...nameless } = { ...cimdDocument, client_id: clientId }
+            served.set(clientId, nameless)
+            const opened = authorizeUrl(cimdApp, nameless as unknown as Registered)
+            const response = await fetch(opened, { redirect: 'manual' })
+            const page = await response.text()
+            assert(response.status === 400 && page.includes('client_name'), `${response.status} ${page.slice(0, 200)}`)
+
+            // A client that registers itself may leave it out (RFC 7591)
+            const registered = await requestRegistration(cimdApp, { client_name: undefined })
+            assert(registered.status === 201, `Registration without a name: ${registered.status}`)
         })
 
         await test('CIMD: a malformed document from a pairwise client gets a 400 page too', async () => {
