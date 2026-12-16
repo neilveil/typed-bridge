@@ -67,7 +67,7 @@ export const createBridge = (
     app.use(handleBodyError(mcpMount?.path ?? null))
 
     // Typed bridge middleware
-    let requestId = 0
+    let totalRequests = 0
     let activeRequests = 0
     app.use((req, res, next) => {
         const _req: any = req
@@ -83,7 +83,7 @@ export const createBridge = (
         // Set typed bridge header
         res.setHeader('X-Powered-By', 'typed-bridge')
 
-        requestId++
+        const requestId = ++totalRequests
         activeRequests++
 
         // Bind data
@@ -103,12 +103,16 @@ export const createBridge = (
             )
         }
 
-        // Log response
+        // Log response. `close` fires once for every request, `finish` only for an answered one, so
+        // a client that disconnected would count as active forever
         const startTime = Date.now()
-        res.on('finish', () => {
+        res.on('close', () => {
             activeRequests--
-            const log = `RES | ${new Date().toISOString()} | ${requestId} :: ${res.statusCode} | ${Date.now() - startTime}ms`
-            if (tbConfig.logs.response) console.log(res.statusCode < 400 ? chalk.green(log) : chalk.red(log))
+
+            const status = res.writableFinished ? res.statusCode : 'aborted'
+            const log = `RES | ${new Date().toISOString()} | ${requestId} :: ${status} | ${Date.now() - startTime}ms`
+            const isSuccess = res.writableFinished && res.statusCode < 400
+            if (tbConfig.logs.response) console.log(isSuccess ? chalk.green(log) : chalk.red(log))
         })
 
         next()
@@ -125,7 +129,7 @@ export const createBridge = (
         res.status(200).json({
             status: 'OK',
             activeRequests: activeRequests - 1,
-            totalRequests: requestId,
+            totalRequests,
             timestamp: new Date().toISOString()
         })
     })

@@ -1,5 +1,5 @@
 /**
- * Tests for the HTTP bridge: error logs, results and the body limit.
+ * Tests for the HTTP bridge: error logs, results, the body limit and /health.
  * Each one starts its own server on a port the OS assigns, so unlike `test:bridge` it needs no
  * demo server.
  *
@@ -8,8 +8,9 @@
 
 import express from 'express'
 import { once } from 'node:events'
-import { Server as HttpServer } from 'node:http'
+import { request as httpRequest, Server as HttpServer } from 'node:http'
 import { Server } from 'node:net'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { gzipSync } from 'node:zlib'
 import { createBridge, createMiddleware, defineBridge, defineEntry, mountMCP, notFound, tbConfig, z } from '../src'
 
@@ -42,6 +43,11 @@ const entries = {
         args: z.object({ text: z.string() }),
         res: z.number(),
         handler: async args => args.text.length
+    }),
+    'call.hang': defineEntry({ res: z.any(), handler: () => new Promise<never>(() => {}) }),
+    'call.slow': defineEntry({
+        res: z.string(),
+        handler: () => sleep(200, 'done')
     })
 }
 
@@ -203,6 +209,47 @@ async function main() {
         assert(http.status === 200 && mcp.status === 200, `Expected 200 twice, got ${http.status} and ${mcp.status}`)
     })
 
+    console.log('\n--- Requests in progress ---\n')
+
+    const activeRequests = async (): Promise<number> =>
+        (await (await fetch(`${origin}/bridge/health`)).json()).activeRequests
+
+    await test('a client that disconnects no longer counts as active', async () => {
+        const before = await activeRequests()
+        const clients = Array.from({ length: 3 }, () => hangingCall(`${origin}/bridge/call.hang`))
+        await until(async () => (await activeRequests()) === before + 3, 'the three calls to count as active')
+
+        clients.forEach(client => client.destroy())
+        await until(async () => (await activeRequests()) === before, 'the count to go back down')
+    })
+
+    await test('the RES line has its own request ID, and says when the client left', async () => {
+        tbConfig.logs.request = true
+        tbConfig.logs.response = true
+
+        const { logs } = await captureLogs(async () => {
+            const slow = call('call.slow', {})
+            const aborted = hangingCall(`${origin}/bridge/call.hang`)
+            await sleep(50)
+            aborted.destroy()
+            await call('result.zero', {})
+            await slow
+            await sleep(50)
+        }).finally(() => {
+            tbConfig.logs.request = false
+            tbConfig.logs.response = false
+        })
+
+        const idOf = (entry: string) =>
+            / (\d+) :: POST/.exec(logs.find(line => line.startsWith('REQ') && line.includes(entry)) ?? '')?.[1]
+        const answerTo = (entry: string) =>
+            logs.find(line => line.startsWith('RES') && line.includes(`| ${idOf(entry)} ::`))
+
+        for (const entry of ['call.slow', 'result.zero'])
+            assert(!!answerTo(entry)?.includes(':: 200 |'), `${entry}: got "${answerTo(entry)}"\n${logs.join('\n')}`)
+        assert(!!answerTo('call.hang')?.includes(':: aborted |'), `call.hang: got "${answerTo('call.hang')}"`)
+    })
+
     stop(server)
 
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
@@ -263,6 +310,19 @@ const callMCPTool = (url: string, size: number) =>
         { accept: 'application/json, text/event-stream' }
     )
 
+// A call on its own connection that never gets an answer. Its socket error is the test's doing.
+const hangingCall = (url: string) => {
+    const client = httpRequest(url, {
+        method: 'POST',
+        agent: false,
+        headers: { 'content-type': 'application/json' }
+    })
+    client.on('error', () => {})
+    client.end('{}')
+
+    return client
+}
+
 // Everything console prints while `fn` runs, one string per call
 async function captureLogs<T>(fn: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
     const { log, error } = console
@@ -278,6 +338,15 @@ async function captureLogs<T>(fn: () => Promise<T>): Promise<{ result: T; logs: 
     } finally {
         console.log = log
         console.error = error
+    }
+}
+
+async function until(condition: () => Promise<boolean> | boolean, what: string): Promise<void> {
+    const deadline = Date.now() + 5000
+
+    while (!(await condition())) {
+        if (Date.now() > deadline) throw new Error(`Waited 5 seconds for ${what}`)
+        await sleep(25)
     }
 }
 
