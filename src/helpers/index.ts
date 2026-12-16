@@ -21,6 +21,10 @@ const getLocalIPList = () => {
     return ipList
 }
 
+// The largest request body read when the app sets no limit: HTTP, MCP and a script's callTool alike.
+// Validating a body full of invalid values takes about 2 GB of memory per MB.
+export const DEFAULT_BODY_LIMIT_BYTES = 256 * 1024
+
 const seperator = '\n-x-x-x-x-x-\n'
 
 export const printStartLogs = (port: number) => {

@@ -17,7 +17,7 @@ import {
 } from '@modelcontextprotocol/server'
 import { config } from '../config'
 import { bodyErrorStatus, BridgeError } from '../error'
-import { trimTrailingSlashes } from '../helpers'
+import { DEFAULT_BODY_LIMIT_BYTES, trimTrailingSlashes } from '../helpers'
 import { AuthIdentity } from '../middleware'
 import { MCPAuth, mcpAuthGate, MCPResource, mountMCPAuthRoutes, resolveMCPResource } from './auth'
 import {
@@ -77,9 +77,6 @@ const BODY_TOO_LARGE = -32000
 // it is fetched with the caller's own credentials, so no shared cache should keep it.
 const TOOLS_LIST_CACHE_HINT: CacheHint = { ttlMs: 300_000, cacheScope: 'private' }
 
-// createBridge's own default, for an app that mounts the endpoint itself
-export const DEFAULT_MCP_BODY_LIMIT_BYTES = 256 * 1024
-
 // The package's own version, shown to MCP clients in the initialize handshake. The same path works
 // from src (tsx) and from the published dist build, and a bundler inlines a `require`, where it
 // would leave a file read looking for a package.json that isn't deployed.
@@ -103,7 +100,7 @@ export function mountMCP(app: Application, bridge: Bridge, entries: BridgeEntrie
     const mountPath = trimTrailingSlashes(options.path ?? DEFAULT_PATH)
 
     if (options.auth) mountMCPAuth(app, mountPath, options)
-    mountMCPEndpoint(app, bridge, entries, mountPath, options, DEFAULT_MCP_BODY_LIMIT_BYTES)
+    mountMCPEndpoint(app, bridge, entries, mountPath, options, DEFAULT_BODY_LIMIT_BYTES)
 }
 
 // The routes `mcp.auth` brings besides the endpoint: protected-resource metadata and the

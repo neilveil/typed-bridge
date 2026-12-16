@@ -6,7 +6,14 @@ import { Server } from 'http'
 import _path from 'path'
 import { tbConfig } from '..'
 import { bodyErrorStatus, toPublicError } from '../error'
-import { formatForLog, getOwn, printStartLogs, printStopLogs, trimTrailingSlashes } from '../helpers'
+import {
+    DEFAULT_BODY_LIMIT_BYTES,
+    formatForLog,
+    getOwn,
+    printStartLogs,
+    printStopLogs,
+    trimTrailingSlashes
+} from '../helpers'
 import { runMiddlewares } from '../middleware'
 import { MCPOptions, mountMCPAuth, mountMCPEndpoint } from '../mcp'
 import { Bridge, BridgeEntries, ToolMode } from '../tools'
@@ -45,8 +52,6 @@ type CORSOrigin = boolean | string | RegExp | (boolean | string | RegExp)[]
 
 type CORSOriginCallback = (error: Error | null, origin?: CORSOrigin) => void
 
-const DEFAULT_BODY_LIMIT = '256kb'
-
 const MCP_EXPOSED_HEADERS = ['WWW-Authenticate', 'Mcp-Protocol-Version']
 
 // Docker kills a container 10 seconds after asking it to stop; this leaves the app's shutdown
@@ -69,7 +74,7 @@ export const createBridge = (
 
     // Resolved first, so a misconfiguration fails at startup rather than on the first request
     const mcpMount = resolveMCPMount(path, options)
-    const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT
+    const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES
     const bodyLimitBytes = toBytes(bodyLimit)
 
     // MCP auth routes (resource metadata, the authorization server) go first: they answer their

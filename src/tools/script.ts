@@ -12,6 +12,7 @@ import {
 } from 'quickjs-emscripten'
 import { config } from '../config'
 import { BridgeError } from '../error'
+import { DEFAULT_BODY_LIMIT_BYTES } from '../helpers'
 import { ToolCaller } from '../middleware'
 import { Bridge, BridgeEntries, toolUse, toPublicToolError, ToolSurface, visibleEntry } from '.'
 
@@ -43,9 +44,8 @@ const GUEST_STACK_BYTES = 256 * 1024
 // QuickJS stops its own loops at the deadline. The watchdog comes this much later, for what's left.
 const WATCHDOG_GRACE_MS = 100
 
-// The default body limit of a direct call. Zod makes an object for every bad item, so a one-line
-// script could otherwise build arguments that take more memory than the process has.
-const MAX_ARGS_CHARS = 256 * 1024
+// A one-line script could otherwise build arguments that take more memory than the process has
+const MAX_ARGS_CHARS = DEFAULT_BODY_LIMIT_BYTES
 
 // A thrown error goes back to the model without passing `maxToolOutputChars`
 const MAX_ERROR_CHARS = 2000
