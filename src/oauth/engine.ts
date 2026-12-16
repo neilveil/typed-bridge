@@ -164,7 +164,8 @@ export function authorizationServerMetadata(provider: Provider, settings: Engine
 }
 
 // One client metadata property whose validator adjusts every DCR and CIMD client. Its own value
-// is never read.
+// is never read. It runs before the engine checks any types, so a field of the wrong type is left
+// as it came, for the engine to refuse.
 const CLIENT_POLICY_PROPERTY = 'typed_bridge_client_policy'
 
 function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata: ClientMetadata): void {
@@ -177,13 +178,15 @@ function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata
     // DCR and CIMD clients default to 'web', where the redirect URI must match exactly. A
     // client that only redirects to loopback is a local app on a port it picks per run, and
     // the engine ignores the port only for 'native' clients.
-    const redirectUris = metadata.redirect_uris ?? []
-    if (redirectUris.length && redirectUris.every(isLoopbackHttp)) metadata.application_type = 'native'
+    const redirectUris = metadata.redirect_uris
+    if (Array.isArray(redirectUris) && redirectUris.length && redirectUris.every(isLoopbackHttp))
+        metadata.application_type = 'native'
 
-    // The default is ['authorization_code'], which would leave every client without a refresh
-    // token and send the user back through sign-in each hour
-    const grantTypes = metadata.grant_types ?? ['authorization_code']
-    if (!grantTypes.includes('refresh_token')) metadata.grant_types = [...grantTypes, 'refresh_token']
+    // The engine fills in ['authorization_code'] when a client names none, which would leave it
+    // without a refresh token and send the user back through sign-in each hour
+    const grantTypes = metadata.grant_types
+    if (Array.isArray(grantTypes) && !grantTypes.includes('refresh_token'))
+        metadata.grant_types = [...grantTypes, 'refresh_token']
 
     // MCP clients ask to register the resource's scopes ('mcp'), which the engine would refuse
     // as unknown OIDC scopes. They are granted per resource, so keep only the engine's own.
@@ -194,8 +197,8 @@ function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata
     }
 }
 
-export function isLoopbackHttp(uri: string): boolean {
-    const url = URL.parse(uri)
+export function isLoopbackHttp(uri: unknown): boolean {
+    const url = typeof uri === 'string' ? URL.parse(uri) : null
     return url?.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
 }
 

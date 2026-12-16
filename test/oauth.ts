@@ -332,6 +332,22 @@ async function register(app: TestApp, metadata: Record<string, unknown> = {}): P
     return body
 }
 
+// Wrong types for every client metadata field typed-bridge reads before the engine validates it
+const MALFORMED_METADATA: [string, unknown][] = [
+    ['redirect_uris', CALLBACK],
+    ['redirect_uris', 7],
+    ['redirect_uris', null],
+    ['redirect_uris', { 0: CALLBACK }],
+    ['redirect_uris', [7]],
+    ['grant_types', 'authorization_code'],
+    ['grant_types', 7],
+    ['grant_types', null],
+    ['grant_types', [null]],
+    ['scope', 7],
+    ['scope', null],
+    ['scope', ['mcp']]
+]
+
 function pkce() {
     const verifier = randomBytes(32).toString('base64url')
     return { verifier, challenge: createHash('sha256').update(verifier).digest('base64url') }
@@ -695,6 +711,26 @@ async function main() {
             await revoke(app, clientId, refreshed.body.refresh_token)
             const afterRevoke = await whoami(app.mcpUrl, refreshed.body.access_token)
             assert(afterRevoke.status === 401, `Expected 401 after revocation, got ${afterRevoke.status}`)
+        })
+
+        await test('malformed client metadata gets a 400 from registration, never a 500', async () => {
+            const wrong: string[] = []
+            for (const [field, value] of MALFORMED_METADATA) {
+                const response = await fetch(app.metadata.registration_endpoint, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({
+                        redirect_uris: [CALLBACK],
+                        token_endpoint_auth_method: 'none',
+                        [field]: value
+                    })
+                })
+                const body = await response.json()
+                const expected = field === 'redirect_uris' ? 'invalid_redirect_uri' : 'invalid_client_metadata'
+                if (response.status !== 400 || body.error !== expected || !body.error_description?.includes(field))
+                    wrong.push(`${field}=${JSON.stringify(value)}: ${response.status} ${JSON.stringify(body)}`)
+            }
+            assert(wrong.length === 0, wrong.join(' | '))
         })
 
         await test('no dev login: a POST to /oauth/interaction/x with a login field signs nobody in', async () => {
@@ -1213,20 +1249,21 @@ async function main() {
     // CIMD needs an https client ID on the public internet, so its document is served in
     // process through the internal test hook
     const CIMD_CLIENT_ID = 'https://client.example.test/oauth/client-metadata.json'
+    const cimdDocument = {
+        client_id: CIMD_CLIENT_ID,
+        client_name: 'CIMD test client',
+        redirect_uris: ['http://127.0.0.1/callback'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none'
+    }
+    const malformedDocuments = MALFORMED_METADATA.map(([field, value], index) => ({
+        ...cimdDocument,
+        client_id: `https://client.example.test/malformed/${index}.json`,
+        [field]: value
+    }))
     serveClientMetadataInProcess(
-        new Map([
-            [
-                CIMD_CLIENT_ID,
-                {
-                    client_id: CIMD_CLIENT_ID,
-                    client_name: 'CIMD test client',
-                    redirect_uris: ['http://127.0.0.1/callback'],
-                    grant_types: ['authorization_code'],
-                    response_types: ['code'],
-                    token_endpoint_auth_method: 'none'
-                }
-            ]
-        ])
+        new Map([cimdDocument, ...malformedDocuments].map(document => [document.client_id, document]))
     )
     const cimdApp = await startApp()
     serveClientMetadataInProcess(undefined)
@@ -1247,6 +1284,18 @@ async function main() {
             assert(shownRequests[0]?.clientHost === 'client.example.test', `clientHost ${shownRequests[0]?.clientHost}`)
             assert(shownRequests[0]?.clientVerified === true, `clientVerified ${shownRequests[0]?.clientVerified}`)
             assert(shownRequests[0]?.clientName === 'CIMD test client', `clientName ${shownRequests[0]?.clientName}`)
+        })
+
+        await test('CIMD: a malformed document gets a 400 page, never a 500', async () => {
+            const wrong: string[] = []
+            for (const [index, { client_id }] of malformedDocuments.entries()) {
+                const response = await fetch(authorizeUrl(cimdApp, { client_id } as Registered), { redirect: 'manual' })
+                const page = await response.text()
+                const [field, value] = MALFORMED_METADATA[index]
+                if (response.status !== 400 || !page.includes('invalid_client') || !page.includes(field))
+                    wrong.push(`${field}=${JSON.stringify(value)}: ${response.status}`)
+            }
+            assert(wrong.length === 0, wrong.join(' | '))
         })
     } finally {
         cimdApp.close()

@@ -20,13 +20,8 @@ declare module 'oidc-provider' {
         revokeByGrantId(grantId: string): Promise<void>
     }
 
-    export type ClientMetadata = {
-        redirect_uris?: string[]
-        grant_types?: string[]
-        application_type?: string
-        scope?: string
-        [key: string]: unknown
-    }
+    // As the client sent it: `extraClientMetadata.validator` runs before the engine validates types
+    export type ClientMetadata = Record<string, unknown>
 
     export interface Client {
         clientId: string
