@@ -19,7 +19,9 @@ const users: User[] = [
 ]
 
 export const fetch = defineEntry({
+    title: 'Fetch user',
     description: 'Fetch a user by their unique ID',
+    annotations: { readOnlyHint: true },
     args: z.object({
         id: z.number().min(1).describe('Unique user identifier')
     }),
@@ -39,7 +41,9 @@ export const fetch = defineEntry({
 // so the demo covers what a handler can decide rather than only what it can
 // return
 export const refuse = defineEntry({
+    title: 'Refuse a call',
     description: 'Refuse a call with a chosen status, to exercise error mapping',
+    annotations: { readOnlyHint: true },
     args: z.object({ as: z.enum(['notFound', 'forbidden', 'badRequest', 'unhandled']) }),
     res: z.object({ never: z.boolean() }),
     handler: async args => {
@@ -54,7 +58,9 @@ export const refuse = defineEntry({
 })
 
 export const create = defineEntry({
+    title: 'Create user',
     description: 'Create a new user account',
+    annotations: { readOnlyHint: false, destructiveHint: false },
     args: z.object({
         name: z.string().min(1).describe('Full name of the user'),
         email: z.email().describe('Email address')
@@ -74,7 +80,9 @@ export const create = defineEntry({
 })
 
 export const update = defineEntry({
+    title: 'Update user',
     description: 'Update an existing user',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     args: z.object({
         id: z.number().min(1).describe('User ID to update'),
         name: z.string().optional().describe('New name'),
@@ -93,7 +101,9 @@ export const update = defineEntry({
 })
 
 export const remove = defineEntry({
+    title: 'Delete user',
     description: 'Delete a user by ID',
+    annotations: { readOnlyHint: false, destructiveHint: true },
     args: z.object({
         id: z.number().min(1).describe('User ID to delete')
     }),
@@ -112,7 +122,9 @@ export const remove = defineEntry({
 })
 
 export const fetchAll = defineEntry({
+    title: 'List users',
     description: 'Fetch all users',
+    annotations: { readOnlyHint: true },
     res: z.array(userSchema),
     handler: async () => {
         return users

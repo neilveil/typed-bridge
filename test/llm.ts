@@ -91,7 +91,8 @@ async function runConversation(
                 // product.*/order.* gates. `authContext` is the base; middleware merges on top.
                 result = await handleToolCall(bridge, entries, toolCall, {
                     context: authContext,
-                    headers
+                    headers,
+                    toolMode: 'on_demand'
                 })
             } catch (error: unknown) {
                 result = { error: error instanceof Error ? error.message : String(error) }
@@ -141,10 +142,10 @@ Search for tools with query="user". After searching, list the exact tool names y
         )
 
         assert(toolCalls.includes('tool_search'), 'Expected tool_search call')
-        assert(lastAssistantMessage.includes('user.fetch'), 'Expected user.fetch in response')
-        assert(lastAssistantMessage.includes('user.create'), 'Expected user.create in response')
-        assert(!lastAssistantMessage.includes('product.fetch'), 'Should NOT include product tools')
-        assert(!lastAssistantMessage.includes('order.create'), 'Should NOT include order tools')
+        assert(lastAssistantMessage.includes('user_fetch'), 'Expected user_fetch in response')
+        assert(lastAssistantMessage.includes('user_create'), 'Expected user_create in response')
+        assert(!lastAssistantMessage.includes('product_fetch'), 'Should NOT include product tools')
+        assert(!lastAssistantMessage.includes('order_create'), 'Should NOT include order tools')
     })
 
     // Test 3: describe before use — the model must inspect the output schema.
@@ -183,7 +184,7 @@ List every field name the tool RETURNS in its response.`,
     await test('Zod validation error is returned to LLM for invalid args', async () => {
         const { toolCalls, lastAssistantMessage } = await runConversation(
             `You are a helpful assistant. Use the provided tools.
-IMPORTANT: When calling tool_use for user.fetch, use id=0 (zero) exactly. Do not change the arguments. Report any error you receive back to the user verbatim.`,
+IMPORTANT: When calling tool_use for user_fetch, use id=0 (zero) exactly. Do not change the arguments. Report any error you receive back to the user verbatim.`,
             'Fetch user with ID 0. Report exactly what happens.',
             { requestedAt: Date.now(), userId: 1 }
         )

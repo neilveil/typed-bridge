@@ -19,7 +19,9 @@ const products: Product[] = [
 ]
 
 export const fetch = defineEntry({
+    title: 'Fetch product',
     description: 'Fetch a product by ID',
+    annotations: { readOnlyHint: true },
     args: z.object({
         id: z.number().min(1).describe('Product identifier')
     }),
@@ -33,7 +35,9 @@ export const fetch = defineEntry({
 })
 
 export const create = defineEntry({
+    title: 'Create product',
     description: 'Create a new product',
+    annotations: { readOnlyHint: false, destructiveHint: false },
     args: z.object({
         name: z.string().min(1).describe('Product name'),
         price: z.number().min(0).describe('Product price in dollars')
@@ -53,7 +57,9 @@ export const create = defineEntry({
 })
 
 export const list = defineEntry({
+    title: 'List products',
     description: 'List all products',
+    annotations: { readOnlyHint: true },
     res: z.array(productSchema),
     handler: async () => {
         return products

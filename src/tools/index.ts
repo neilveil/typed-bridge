@@ -6,10 +6,26 @@ import { getOwn } from '../helpers'
 import { runMiddlewaresForTool } from '../middleware'
 import { runScript } from './script'
 
+// MCP's behaviour hints for a tool. Clients use them to decide what to auto-approve and what to
+// confirm, so set `readOnlyHint` only on entries that change nothing.
+export type ToolAnnotations = {
+    // The tool changes nothing. Only these entries are callable from tool_script.
+    readOnlyHint?: boolean
+    // A write may destroy or overwrite data (only meaningful when not read-only)
+    destructiveHint?: boolean
+    // Repeating a call with the same args has no further effect
+    idempotentHint?: boolean
+    // The tool reaches outside this app (the web, third-party APIs)
+    openWorldHint?: boolean
+}
+
 export type BridgeEntry = {
     handler: (...args: any[]) => Promise<any>
     // Optional so `defineBridge` can be used purely for auto-validation, without MCP/LLM metadata
     description?: string
+    // A human-readable name, shown by MCP clients instead of the tool name
+    title?: string
+    annotations?: ToolAnnotations
     args?: z.ZodType
     res: z.ZodType
     // Exposed as an MCP tool by default. Set `false` to hide a handler from MCP clients.
@@ -91,6 +107,10 @@ export interface HandleToolCallOptions {
     // Request headers forwarded to the middleware chain. MCP supplies the client's
     // forwarded headers automatically; LLM/direct callers pass them in (e.g. `req.headers`).
     headers?: IncomingHttpHeaders
+    // The mode the tool list was built with. Default 'attach_all', where the discovery tools
+    // (tool_search, tool_describe, tool_use) are refused; a loop that lists them with
+    // `getTools(…, { toolMode: 'on_demand' })` passes 'on_demand' here too.
+    toolMode?: ToolMode
 }
 
 export interface ToolCall {
@@ -102,10 +122,23 @@ export function defineBridge<T extends BridgeEntries>(entries: T): ExtractHandle
     // No prototype, so a lookup by a caller-supplied name can only ever find a registered handler
     const bridge: Bridge = Object.create(null)
 
+    // Each wire name seen so far, with the entry that claimed it
+    const wireNameOwners = new Map<string, string>()
+
     for (const [key, entry] of Object.entries(entries)) {
+        const wireName = toWireName(key)
+
         // Reserved: these names drive the on_demand discovery flow. An entry using one
         // would be shadowed by the meta-tool in handleToolCall and never reachable by name.
-        if (isMetaToolName(key)) throw new Error(`Entry name "${key}" is reserved for a meta-tool — rename the entry.`)
+        if (isMetaToolName(wireName))
+            throw new Error(`Entry name "${key}" is reserved for a meta-tool — rename the entry.`)
+
+        // 'user.fetch' and 'user_fetch' would both be listed as user_fetch, and only one of
+        // them could ever be called
+        const owner = wireNameOwners.get(wireName)
+        if (owner)
+            throw new Error(`Entries "${owner}" and "${key}" are both listed as the tool "${wireName}" — rename one.`)
+        wireNameOwners.set(wireName, key)
 
         bridge[key] = async (...handlerArgs: any[]) => {
             if (entry.args) handlerArgs[0] = parseArgs(entry.args, handlerArgs[0])
@@ -181,6 +214,8 @@ function withValueAt(input: unknown, path: readonly PropertyKey[], value: unknow
  */
 export function defineEntry<A extends z.ZodType, R extends z.ZodType>(entry: {
     description?: string
+    title?: string
+    annotations?: ToolAnnotations
     args: A
     res: R
     mcp?: boolean
@@ -188,6 +223,8 @@ export function defineEntry<A extends z.ZodType, R extends z.ZodType>(entry: {
     handler: (args: z.infer<A>, context: any) => Promise<z.infer<R>>
 }): {
     description?: string
+    title?: string
+    annotations?: ToolAnnotations
     args: A
     res: R
     mcp?: boolean
@@ -196,12 +233,16 @@ export function defineEntry<A extends z.ZodType, R extends z.ZodType>(entry: {
 }
 export function defineEntry<R extends z.ZodType>(entry: {
     description?: string
+    title?: string
+    annotations?: ToolAnnotations
     res: R
     mcp?: boolean
     llm?: boolean
     handler: (args: undefined, context: any) => Promise<z.infer<R>>
 }): {
     description?: string
+    title?: string
+    annotations?: ToolAnnotations
     res: R
     mcp?: boolean
     llm?: boolean
@@ -252,6 +293,29 @@ export function schemaToJSONSchema(schema: z.ZodType, io: 'input' | 'output' = '
     return jsonSchema
 }
 
+// What an MCP client may validate a result against. Only an object root qualifies: MCP's
+// `structuredContent` must be an object, so arrays and unions are returned as text alone.
+export function toToolOutputSchema(res: z.ZodType): { type: 'object'; [key: string]: unknown } | undefined {
+    const jsonSchema = schemaToJSONSchema(res, 'output')
+
+    return jsonSchema?.type === 'object' ? jsonSchema : undefined
+}
+
+// --- Wire names ---
+
+// The name a tool is listed and called by on MCP and LLM surfaces. The Anthropic API rejects
+// dots in tool names (Claude Code already rewrites them this way), so 'user.fetch' is listed
+// as 'user_fetch'. HTTP routes and middleware patterns keep the dotted entry key.
+export const toWireName = (entryKey: string): string => entryKey.replace(/\./g, '_')
+
+// The entry key a tool call names, in either form. An exact key wins, so an app that never
+// used dots keeps working unchanged.
+export function resolveEntryKey(entries: BridgeEntries, name: string): string | undefined {
+    if (getEntry(entries, name)) return name
+
+    return Object.keys(entries).find(key => toWireName(key) === name)
+}
+
 // --- Direct tool generation (attach all tools to LLM) ---
 
 export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) {
@@ -265,9 +329,10 @@ export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) 
 
     const tools: unknown[] = []
 
-    for (const [name, entry] of Object.entries(entries)) {
+    for (const [key, entry] of Object.entries(entries)) {
         if (!isEntryVisible(entry, surface)) continue
 
+        const name = toWireName(key)
         const description = entry.description
         const parameters = toToolInputSchema(entry.args)
 
@@ -307,24 +372,43 @@ export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) 
 
 // --- Meta-tools (tool_search → tool_describe → tool_use, plus tool_script) ---
 
-// The shape every meta-tool is authored in, before it's reshaped per LLM format.
-type MetaToolDef = {
+// The shape every meta-tool is authored in, before it's reshaped per surface. `title` and
+// `annotations` reach MCP only: the LLM APIs reject fields they don't know.
+export type MetaToolDef = {
     name: string
+    title: string
     description: string
+    annotations: ToolAnnotations
     parameters: { type: 'object'; properties: Record<string, JSONValue>; required?: string[] }
 }
 
 // Plain JSON, which is all a tool schema may contain on any surface
 type JSONValue = string | number | boolean | null | JSONValue[] | { [key: string]: JSONValue }
 
-export function getMetaTools(options?: { format?: LLMToolFormat; surface?: ToolSurface }): unknown[] {
-    const format = options?.format || 'openai'
-    const surface = options?.surface || 'llm'
+// Discovery reads the entry table and nothing else
+const DISCOVERY_ANNOTATIONS: ToolAnnotations = { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
 
+export function getMetaTools(options?: { format?: LLMToolFormat; surface?: ToolSurface }): unknown[] {
+    return formatMetaTools(metaToolDefs(options?.surface || 'llm', 'on_demand'), options?.format || 'openai')
+}
+
+/**
+ * The meta-tools a mode lists: the three discovery tools in 'on_demand' only, plus
+ * `tool_script` in both when it is enabled for the surface.
+ */
+export function metaToolDefs(surface: ToolSurface, toolMode: ToolMode): MetaToolDef[] {
+    const scriptTools = scriptToolDefs(surface, toolMode)
+
+    return toolMode === 'on_demand' ? [...discoveryToolDefs(), ...scriptTools] : scriptTools
+}
+
+function discoveryToolDefs(): MetaToolDef[] {
     const searchTool: MetaToolDef = {
         name: 'tool_search',
+        title: 'Search tools',
         description:
             'Search for available tools by keyword. Returns matching tool names and descriptions. Use tool_describe to get the full schema before calling tool_use.',
+        annotations: DISCOVERY_ANNOTATIONS,
         parameters: {
             type: 'object',
             properties: {
@@ -338,24 +422,30 @@ export function getMetaTools(options?: { format?: LLMToolFormat; surface?: ToolS
 
     const describeTool: MetaToolDef = {
         name: 'tool_describe',
+        title: 'Describe a tool',
         description:
             'Get the full input and output schema for a tool. Call this after tool_search and before tool_use.',
+        annotations: DISCOVERY_ANNOTATIONS,
         parameters: {
             type: 'object',
             properties: {
                 name: {
                     type: 'string',
-                    description: 'The tool name returned by tool_search (e.g., "user.fetch")'
+                    description: 'The tool name returned by tool_search (e.g., "user_fetch")'
                 }
             },
             required: ['name']
         }
     }
 
+    // Not read-only: it runs whichever entry it names, writes included, so a client must not
+    // treat it as safe to auto-approve
     const useTool: MetaToolDef = {
         name: 'tool_use',
+        title: 'Use a tool',
         description:
             'Execute a tool by name. Use tool_search and tool_describe first to discover tools and their schemas.',
+        annotations: { readOnlyHint: false, openWorldHint: false },
         parameters: {
             type: 'object',
             properties: {
@@ -372,9 +462,7 @@ export function getMetaTools(options?: { format?: LLMToolFormat; surface?: ToolS
         }
     }
 
-    const tools = [searchTool, describeTool, useTool, ...scriptToolDefs(surface, 'on_demand')]
-
-    return formatMetaTools(tools, format)
+    return [searchTool, describeTool, useTool]
 }
 
 /**
@@ -383,16 +471,18 @@ export function getMetaTools(options?: { format?: LLMToolFormat; surface?: ToolS
  *
  * Unlike the three discovery tools, this one belongs to both modes. It is not a way to find
  * tools; it is the only way past `maxToolOutputChars`, and `attach_all` callers hit that cap
- * on exactly the same entries.
+ * on exactly the same entries. It can only call read-only entries, so it is read-only too.
  */
 export function scriptToolDefs(surface: ToolSurface, toolMode: ToolMode): MetaToolDef[] {
-    // Opt-out via config.script.enabled, and only on the configured surfaces.
+    // Opt-in via config.script.enabled, and only on the configured surfaces.
     if (!config.script.enabled || !config.script.surfaces.includes(surface)) return []
 
     return [
         {
             name: 'tool_script',
+            title: 'Run a script over read-only tools',
             description: scriptToolDescription(toolMode),
+            annotations: { readOnlyHint: true, openWorldHint: false },
             parameters: {
                 type: 'object',
                 properties: {
@@ -414,7 +504,7 @@ function scriptToolDescription(toolMode: ToolMode): string {
     const discovery =
         toolMode === 'on_demand'
             ? 'Discover tool names and schemas with tool_search and tool_describe first.'
-            : 'Use the names and schemas of the tools listed alongside this one.'
+            : 'Use the names and schemas of the read-only tools listed alongside this one.'
 
     const { maxToolCalls } = config.script
     const budget = maxToolCalls > 0 ? ` At most ${maxToolCalls} callTool invocations per run.` : ''
@@ -422,20 +512,24 @@ function scriptToolDescription(toolMode: ToolMode): string {
     return (
         'Run a JavaScript snippet in a sandbox to process data across multiple tools in one step. ' +
         'Inside the code you can `await callTool(name, args)` as many times as needed and `return` a value. ' +
+        'Only read-only tools can be called. ' +
         'Tool results fetched here are NOT size-limited, so use this to fetch large data and ' +
         'filter/aggregate/join it down to the small result you actually need — only your returned value is ' +
         'sent back (and is size-limited). ' +
         discovery +
         budget +
         ' Example: ' +
-        "`const users = await callTool('user.fetchAll', {}); return users.filter(u => u.active).length`"
+        "`const users = await callTool('user_fetchAll', {}); return users.filter(u => u.active).length`"
     )
 }
 
 function formatMetaTools(tools: MetaToolDef[], format: LLMToolFormat): unknown[] {
     switch (format) {
         case 'openai':
-            return tools.map(tool => ({ type: 'function', function: tool }))
+            return tools.map(tool => ({
+                type: 'function',
+                function: { name: tool.name, description: tool.description, parameters: tool.parameters }
+            }))
 
         case 'anthropic':
             return tools.map(tool => ({
@@ -444,17 +538,25 @@ function formatMetaTools(tools: MetaToolDef[], format: LLMToolFormat): unknown[]
                 input_schema: tool.parameters
             }))
 
-        default:
-            return tools
+        case 'json-schema':
+            return tools.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))
+
+        default: {
+            const exhaustiveCheck: never = format
+            throw new Error(`Unhandled LLM tool format: ${exhaustiveCheck}`)
+        }
     }
 }
 
 export function toolSearch(entries: BridgeEntries, query?: string, surface: ToolSurface = 'llm') {
     const visible: { name: string; description?: string }[] = []
+    // The dotted key too, so a query written either way ('user.fetch', 'user_fetch') matches
+    const entryKeys = new Map<string, string>()
 
-    for (const [name, entry] of Object.entries(entries)) {
+    for (const [key, entry] of Object.entries(entries)) {
         if (!isEntryVisible(entry, surface)) continue
-        visible.push({ name, description: entry.description })
+        visible.push({ name: toWireName(key), description: entry.description })
+        entryKeys.set(toWireName(key), key)
     }
 
     const q = query?.trim().toLowerCase()
@@ -472,7 +574,7 @@ export function toolSearch(entries: BridgeEntries, query?: string, surface: Tool
 
     return visible
         .map(tool => {
-            const name = tool.name.toLowerCase()
+            const name = `${tool.name} ${entryKeys.get(tool.name) ?? ''}`.toLowerCase()
             const description = (tool.description || '').toLowerCase()
             const haystack = `${name} ${description}`
 
@@ -493,11 +595,12 @@ export function toolSearch(entries: BridgeEntries, query?: string, surface: Tool
 }
 
 export function toolDescribe(entries: BridgeEntries, name: string, surface: ToolSurface = 'llm') {
-    const entry = getEntry(entries, name)
-    if (!entry || !isEntryVisible(entry, surface)) throw toolNotFound(name)
+    const entryKey = resolveEntryKey(entries, name)
+    const entry = entryKey ? getEntry(entries, entryKey) : undefined
+    if (!entryKey || !entry || !isEntryVisible(entry, surface)) throw toolNotFound(name)
 
     return {
-        name,
+        name: toWireName(entryKey),
         description: entry.description,
         args: toToolInputSchema(entry.args),
         response: schemaToJSONSchema(entry.res)
@@ -606,10 +709,11 @@ export async function handleMetaToolCall(
         case 'tool_use': {
             const args = toolCall.arguments as { name: string; arguments?: Record<string, unknown> }
 
-            const entry = getEntry(entries, args.name)
-            if (!entry || !isEntryVisible(entry, surface)) throw toolNotFound(args.name)
+            const entryKey = resolveEntryKey(entries, args.name)
+            const entry = entryKey ? getEntry(entries, entryKey) : undefined
+            if (!entryKey || !entry || !isEntryVisible(entry, surface)) throw toolNotFound(args.name)
 
-            return toolUse(bridge, args.name, args.arguments || {}, context, headers, { entry, surface })
+            return toolUse(bridge, entryKey, args.arguments || {}, context, headers, { entry, surface })
         }
 
         case 'tool_script': {
@@ -643,10 +747,10 @@ export function isMetaToolName(name: string): boolean {
  *
  * `tool_script` appears in both because it is not a discovery tool. It is the way past
  * `maxToolOutputChars`, which applies identically in either mode — withholding it from
- * `attach_all` left that cap with no way through. Remove it with `tbConfig.script.enabled`.
+ * `attach_all` left that cap with no way through. It is off until `tbConfig.script.enabled`.
  */
 export function getTools(entries: BridgeEntries, options?: GetToolsOptions): unknown[] {
-    const toolMode = options?.toolMode || 'on_demand'
+    const toolMode = options?.toolMode || 'attach_all'
     const format = options?.format || 'openai'
     const surface = options?.surface || 'llm'
 
@@ -654,7 +758,7 @@ export function getTools(entries: BridgeEntries, options?: GetToolsOptions): unk
 
     return [
         ...toLLMTools(entries, { format, surface, includeResponse: options?.includeResponse }),
-        ...formatMetaTools(scriptToolDefs(surface, 'attach_all'), format)
+        ...formatMetaTools(metaToolDefs(surface, 'attach_all'), format)
     ]
 }
 
@@ -683,22 +787,29 @@ async function dispatchToolCall(
     options?: HandleToolCallOptions
 ): Promise<unknown> {
     const surface = options?.surface || 'llm'
+    const toolMode = options?.toolMode || 'attach_all'
     const context = options?.context
     const headers = options?.headers
 
     if (isMetaToolName(toolCall.name)) {
+        // Only what the mode lists is callable: in attach_all every entry is already a tool of
+        // its own, and tool_use there would be a second, unlisted way to run all of them
+        if (!metaToolDefs(surface, toolMode).some(tool => tool.name === toolCall.name))
+            throw toolNotFound(toolCall.name)
+
         return handleMetaToolCall(bridge, entries, toolCall, context, surface, headers)
     }
 
-    // Direct entry call (attach_all mode): respect per-surface visibility.
-    const entry = getEntry(entries, toolCall.name)
-    if (!entry || !isEntryVisible(entry, surface)) throw toolNotFound(toolCall.name)
+    // Direct entry call, by its wire name or its entry key: respect per-surface visibility.
+    const entryKey = resolveEntryKey(entries, toolCall.name)
+    const entry = entryKey ? getEntry(entries, entryKey) : undefined
+    if (!entryKey || !entry || !isEntryVisible(entry, surface)) throw toolNotFound(toolCall.name)
 
     // `toolUse` runs the middleware chain and enforces tbConfig.maxToolOutputChars on the
     // executed result — the only place output is unbounded. Discovery results (tool_search /
     // tool_describe) are deliberately left uncapped, and skip middleware, so a blanket search
     // can never deadlock the model's own recovery path.
-    return toolUse(bridge, toolCall.name, toolCall.arguments || {}, context, headers, { entry, surface })
+    return toolUse(bridge, entryKey, toolCall.arguments || {}, context, headers, { entry, surface })
 }
 
 // What a model sees when a call fails, on MCP and in an app's own LLM loop alike: the text of

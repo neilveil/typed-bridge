@@ -112,7 +112,10 @@ export function mountChat(app: Application, bridge: Bridge, entries: BridgeEntri
                     try {
                         // Forward the incoming request headers so the same middleware chain that
                         // guards HTTP (auth, context injection) also applies to LLM tool calls.
-                        result = await handleToolCall(bridge, entries, toolCall, { headers: req.headers })
+                        result = await handleToolCall(bridge, entries, toolCall, {
+                            headers: req.headers,
+                            toolMode: 'on_demand'
+                        })
                     } catch (error: unknown) {
                         result = { error: error instanceof Error ? error.message : String(error) }
                     }

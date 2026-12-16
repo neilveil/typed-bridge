@@ -20,13 +20,19 @@ import { bodyErrorStatus, BridgeError } from '../error'
 import {
     Bridge,
     BridgeEntries,
-    getMetaTools,
+    BridgeEntry,
+    getEntry,
     handleToolCall,
     isEntryVisible,
-    scriptToolDefs,
+    isMetaToolName,
+    MetaToolDef,
+    metaToolDefs,
+    resolveEntryKey,
     ToolMode,
     ToolNotFoundError,
-    toToolInputSchema
+    toToolInputSchema,
+    toToolOutputSchema,
+    toWireName
 } from '../tools'
 
 /**
@@ -44,7 +50,8 @@ export type MCPOptions = {
     icons?: Icon[]
     // How to use this server, returned in `initialize` and `server/discover`
     instructions?: string
-    // 'on_demand' lists the discovery meta-tools; 'attach_all' lists every visible entry
+    // 'attach_all' (default) lists every visible entry; 'on_demand' lists the discovery
+    // meta-tools instead
     toolMode?: ToolMode
     // This server's own hostnames. Set, a request whose Host is not listed gets a 403.
     allowedHosts?: string[]
@@ -144,7 +151,7 @@ function toOriginHostname(origin: string): string {
 // One Server per request. Built from the low-level `Server` rather than `McpServer`, because
 // `McpServer.registerTool` would validate our generated JSON Schema a second time.
 function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOptions): Server {
-    const toolMode = options.toolMode || 'on_demand'
+    const toolMode = options.toolMode || 'attach_all'
 
     const server = new Server(serverInfo(options), {
         capabilities: { tools: {} },
@@ -159,18 +166,18 @@ function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOpt
         const req = expressRequestStore.getStore()
 
         try {
-            // Mode-agnostic dispatch: meta-tool names run discovery, anything else runs the
-            // entry directly. The client's headers drive the middleware chain, which builds
-            // the handler context. Visibility (`mcp: false`) and the output limit are
+            // Dispatch on the name: the meta-tools this mode lists run their flow, anything else
+            // runs the entry it names. The client's headers drive the middleware chain, which
+            // builds the handler context. Visibility (`mcp: false`) and the output limit are
             // enforced inside.
             const result = await handleToolCall(
                 bridge,
                 entries,
                 { name, arguments: args || {} },
-                { surface: 'mcp', headers: req?.headers }
+                { surface: 'mcp', headers: req?.headers, toolMode }
             )
 
-            return { content: [{ type: 'text', text: JSON.stringify(result) ?? '' }] }
+            return toCallToolResult(server, structuredEntryFor(entries, name), name, result)
         } catch (error: unknown) {
             // Calling a tool that doesn't exist is a protocol error, not a failed tool run
             if (error instanceof ToolNotFoundError && error.toolName === name)
@@ -194,27 +201,83 @@ function serverInfo(options: MCPOptions): Implementation {
 }
 
 function listTools(entries: BridgeEntries, toolMode: ToolMode): Tool[] {
+    const metaTools = metaToolDefs('mcp', toolMode).map(toMCPTool)
+
     // on_demand: hand the model the meta-tools and let it discover the rest
-    if (toolMode === 'on_demand') return metaToolsForMCP()
+    if (toolMode === 'on_demand') return metaTools
 
-    // attach_all: one tool per entry visible to MCP (respects `mcp: false`)
-    const tools: Tool[] = Object.entries(entries)
+    // attach_all: one tool per entry visible to MCP (respects `mcp: false`), plus tool_script
+    // when enabled. The output cap applies to these entries exactly as it does in on_demand,
+    // and the sandbox is the only way past it.
+    const entryTools = Object.entries(entries)
         .filter(([, entry]) => isEntryVisible(entry, 'mcp'))
-        .map(([name, entry]) => ({
-            name,
-            description: entry.description,
-            inputSchema: toToolInputSchema(entry.args)
-        }))
+        .map(([key, entry]) => entryToMCPTool(key, entry))
 
-    // tool_script rides along in attach_all too. The output cap applies to these entries
-    // exactly as it does in on_demand, and the sandbox is the only way past it.
-    const scriptTools: Tool[] = scriptToolDefs('mcp', 'attach_all').map(tool => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.parameters
-    }))
+    return [...entryTools, ...metaTools]
+}
 
-    return [...tools, ...scriptTools]
+// Fields the app didn't set are left out rather than sent empty
+function entryToMCPTool(key: string, entry: BridgeEntry): Tool {
+    const outputSchema = toToolOutputSchema(entry.res)
+
+    return {
+        name: toWireName(key),
+        ...(entry.title ? { title: entry.title } : {}),
+        description: entry.description,
+        inputSchema: toToolInputSchema(entry.args),
+        ...(outputSchema ? { outputSchema } : {}),
+        ...(entry.annotations ? { annotations: entry.annotations } : {})
+    }
+}
+
+const toMCPTool = (tool: MetaToolDef): Tool => ({
+    name: tool.name,
+    title: tool.title,
+    description: tool.description,
+    inputSchema: tool.parameters,
+    annotations: tool.annotations
+})
+
+// The entry a direct call names, when its result is listed with an outputSchema. Meta-tools
+// return whatever they ran, so their results stay text.
+function structuredEntryFor(entries: BridgeEntries, name: string): BridgeEntry | undefined {
+    if (isMetaToolName(name)) return undefined
+
+    const entryKey = resolveEntryKey(entries, name)
+    const entry = entryKey ? getEntry(entries, entryKey) : undefined
+
+    return entry && toToolOutputSchema(entry.res) ? entry : undefined
+}
+
+// A result with a declared object schema goes out as `structuredContent`, parsed with `res` so
+// it carries exactly the declared fields, and as the same JSON in text for clients that read
+// only text. The SDK projects it to whatever the negotiated protocol version expects.
+function toCallToolResult(
+    server: Server,
+    entry: BridgeEntry | undefined,
+    name: string,
+    result: unknown
+): CallToolResult {
+    if (!entry) return { content: [{ type: 'text', text: JSON.stringify(result) ?? '' }] }
+
+    const parsed = entry.res.safeParse(result)
+
+    // The handler broke its own contract; a client validating against outputSchema would
+    // reject the result anyway, so say so instead of sending it
+    if (!parsed.success) {
+        if (config.logs.error) console.error(`MCP | ${name} :: result did not match res ::`, parsed.error)
+        return toolErrorResult(new BridgeError('Result did not match the declared schema', 500))
+    }
+
+    // Through JSON once, so dates and other class instances arrive as the strings the
+    // outputSchema describes
+    const text = JSON.stringify(parsed.data) ?? '{}'
+    const structuredContent: Record<string, unknown> = JSON.parse(text)
+
+    return server.projectCallToolResult(
+        { content: [{ type: 'text', text }], structuredContent },
+        toToolOutputSchema(entry.res)
+    )
 }
 
 // The error as JSON, so the model knows *why* a call was denied (e.g. an auth middleware's
@@ -225,17 +288,6 @@ function toolErrorResult(error: unknown): CallToolResult {
 
     return { content: [{ type: 'text', text: JSON.stringify({ error: message, status }) }], isError: true }
 }
-
-// The meta-tools, shaped for MCP's { name, description, inputSchema } listing. Uses the 'mcp'
-// surface so tool_script is only listed when enabled for MCP.
-const metaToolsForMCP = (): Tool[] =>
-    (
-        getMetaTools({ format: 'json-schema', surface: 'mcp' }) as {
-            name: string
-            description: string
-            parameters: Tool['inputSchema']
-        }[]
-    ).map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.parameters }))
 
 const handleMCPBodyError = (error: unknown, _req: Request, res: Response, next: NextFunction): void => {
     const status = bodyErrorStatus(error)

@@ -7,11 +7,15 @@
  * Run: `npm run test:script`
  */
 
+import { z } from 'zod'
 import { config } from '../src/config'
-import { defineBridge, handleToolCall } from '../src/tools'
+import { defineBridge, defineEntry, handleToolCall } from '../src/tools'
 import { entries } from '../src/demo/bridge'
 // Side-effect import: registers the demo's auth middleware, which runs on tool calls too.
 import '../src/demo/middleware'
+
+// tool_script is off by default since 5.0; this suite is about the sandbox, so it turns it on
+config.script.enabled = true
 
 const bridge = defineBridge(entries)
 const headers = { authorization: 'Bearer 1' }
@@ -92,12 +96,7 @@ async function main() {
             // Direct fetch of the big dataset is rejected — it blows the (lowered) cap.
             await expectReject(
                 () =>
-                    handleToolCall(
-                        bridge,
-                        entries,
-                        { name: 'tool_use', arguments: { name: 'analytics.events', arguments: {} } },
-                        { context, headers }
-                    ),
+                    handleToolCall(bridge, entries, { name: 'analytics.events', arguments: {} }, { context, headers }),
                 'too large'
             )
 
@@ -242,6 +241,21 @@ async function main() {
         assert(message === 'Internal server error', `Leaked or wrong text: "${message}"`)
     })
 
+    // tool_script is listed as read-only, so a client may auto-approve it; a write through it
+    // would break that promise
+    await test('callTool refuses an entry not marked readOnlyHint, by either name', async () => {
+        for (const name of ['user.create', 'user_create'])
+            await expectReject(
+                () => runScriptTool(`return await callTool('${name}', { name: 'X', email: 'x@x.com' })`),
+                'can only call read-only tools'
+            )
+    })
+
+    await test('callTool accepts a read-only entry by its wire name', async () => {
+        const product = (await runScriptTool(`return await callTool('product_fetch', { id: 1 })`)) as { id: number }
+        assert(product.id === 1, `Expected product 1, got ${JSON.stringify(product)}`)
+    })
+
     await test('callTool is denied by auth middleware when headers are missing', async () => {
         await expectReject(
             () => runScriptTool(`return await callTool('user.fetch', { id: 1 })`, { headers: {} }),
@@ -260,6 +274,39 @@ async function main() {
         config.script.timeoutMs = 200
         try {
             await expectReject(() => runScriptTool(`while (true) {}`), '')
+        } finally {
+            config.script.timeoutMs = original
+        }
+    })
+
+    // The interrupt handler only runs while guest code executes, so a script parked on a slow
+    // callTool used to outlive its deadline until the call came back
+    await test('the timeout also covers time spent awaiting callTool', async () => {
+        const slowEntries = {
+            'slow.wait': defineEntry({
+                annotations: { readOnlyHint: true },
+                res: z.object({ done: z.boolean() }),
+                handler: async () => {
+                    await new Promise(resolve => setTimeout(resolve, 1500))
+                    return { done: true }
+                }
+            })
+        }
+        const original = config.script.timeoutMs
+        config.script.timeoutMs = 200
+        const startedAt = Date.now()
+        try {
+            await expectReject(
+                () =>
+                    handleToolCall(
+                        defineBridge(slowEntries),
+                        slowEntries,
+                        { name: 'tool_script', arguments: { code: `return await callTool('slow_wait', {})` } },
+                        { context, headers }
+                    ),
+                'timed out'
+            )
+            assert(Date.now() - startedAt < 1000, `The run took ${Date.now() - startedAt} ms, past its deadline`)
         } finally {
             config.script.timeoutMs = original
         }

@@ -19,8 +19,8 @@ interface config {
     // capped by maxToolOutputChars — only the script's final return value is — so the model
     // can fetch large data, reduce it in the sandbox, and return just the small projection.
     script: {
-        // On by default. The sandbox is a hard boundary and every callTool still runs
-        // visibility + middleware, so this is safe to default-on. Set false to disable.
+        // Off by default. When on, the sandbox can call only entries marked
+        // `annotations.readOnlyHint`, and every callTool still runs visibility + middleware.
         enabled: boolean
         // Hard wall-clock cap for a single script run (ms); runaway loops are interrupted.
         timeoutMs: number
@@ -49,7 +49,7 @@ export const config: config = {
     responseDelay: 0,
     maxToolOutputChars: 100_000,
     script: {
-        enabled: true,
+        enabled: false,
         timeoutMs: 5000,
         memoryBytes: 64 * 1024 * 1024,
         maxToolCalls: 50,

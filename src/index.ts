@@ -16,6 +16,7 @@ export type {
     HandleToolCallOptions,
     LLMToolFormat,
     ToolCall,
+    ToolAnnotations,
     ToolMode,
     ToolSurface
 } from './tools'

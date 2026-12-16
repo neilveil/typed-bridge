@@ -40,17 +40,25 @@ type MCPResponse = {
     sessionId: string | null
     body?: {
         result?: {
-            tools?: { name: string }[]
+            tools?: ListedTool[]
             serverInfo?: { name?: string; version?: string; title?: string }
             instructions?: string
             supportedVersions?: string[]
             resultType?: string
             content?: { type: string; text: string }[]
+            structuredContent?: Record<string, unknown>
             isError?: boolean
             _meta?: Record<string, { name?: string; version?: string; title?: string }>
         }
         error?: { code: number; message: string }
     }
+}
+
+type ListedTool = {
+    name: string
+    title?: string
+    annotations?: { readOnlyHint?: boolean }
+    outputSchema?: { type?: string }
 }
 
 // The per-request envelope a 2026-07-28 client puts in every request's `_meta`
@@ -95,74 +103,107 @@ const expectReject = async (fn: () => Promise<unknown>, substring: string) => {
 
 const totalEntries = Object.keys(entries).length
 
+// on_demand lists (and so allows) the discovery tools; attach_all, the default, refuses them
+const onDemand = { toolMode: 'on_demand' as const }
+
+// tool_script is off by default; turn it on for one test and back off afterwards
+async function withScript(fn: () => Promise<void> | void): Promise<void> {
+    config.script.enabled = true
+    try {
+        await fn()
+    } finally {
+        config.script.enabled = false
+    }
+}
+
 async function main() {
     console.log('\n--- Tool mode / surface / visibility ---\n')
 
+    // --- getTools: defaults ---
+
+    await test('the default mode is attach_all: every entry, by its wire name', () => {
+        const tools = getTools(entries, { format: 'openai' }) as { function: { name: string } }[]
+        const names = tools.map(t => t.function.name)
+        assert(tools.length === totalEntries, `Expected ${totalEntries} tools, got ${tools.length}`)
+        assert(names.includes('user_fetch'), `Expected "user_fetch", got ${names.join(', ')}`)
+        assert(!names.some(name => name.includes('.')), `A dotted name leaked: ${names.join(', ')}`)
+    })
+
+    await test('tool_script is off by default, in both modes', () => {
+        for (const toolMode of ['attach_all', 'on_demand'] as const) {
+            const tools = getTools(entries, { toolMode, format: 'openai' }) as { function: { name: string } }[]
+            assert(!tools.some(t => t.function.name === 'tool_script'), `tool_script listed in ${toolMode}`)
+        }
+    })
+
     // --- getTools: on_demand ---
 
-    await test('on_demand returns the 4 meta-tools (incl. tool_script, enabled by default)', () => {
+    await test('on_demand returns the 3 discovery tools', () => {
         const tools = getTools(entries, { toolMode: 'on_demand', format: 'openai' }) as { function: { name: string } }[]
         const names = tools.map(t => t.function.name).sort()
-        assert(tools.length === 4, `Expected 4 meta-tools, got ${tools.length}`)
         assert(
-            JSON.stringify(names) === JSON.stringify(['tool_describe', 'tool_script', 'tool_search', 'tool_use']),
+            JSON.stringify(names) === JSON.stringify(['tool_describe', 'tool_search', 'tool_use']),
             `Unexpected meta-tool names: ${names.join(', ')}`
         )
     })
 
-    await test('on_demand default mode matches explicit on_demand', () => {
-        const a = getTools(entries, { format: 'openai' }) as unknown[]
-        const b = getTools(entries, { toolMode: 'on_demand', format: 'openai' }) as unknown[]
-        assert(a.length === 4 && b.length === 4, 'Default toolMode should be on_demand (4 meta-tools)')
-    })
-
-    await test('tool_script is dropped from meta-tools when disabled', () => {
-        config.script.enabled = false
-        try {
+    await test('on_demand adds tool_script when it is enabled', () =>
+        withScript(() => {
             const tools = getTools(entries, { toolMode: 'on_demand', format: 'openai' }) as {
                 function: { name: string }
             }[]
-            const names = tools.map(t => t.function.name)
-            assert(tools.length === 3, `Expected 3 meta-tools when disabled, got ${tools.length}`)
-            assert(!names.includes('tool_script'), 'tool_script must not be listed when disabled')
-        } finally {
-            config.script.enabled = true
-        }
+            assert(tools.length === 4, `Expected 4 meta-tools, got ${tools.length}`)
+            assert(
+                tools.some(t => t.function.name === 'tool_script'),
+                'tool_script should be listed once enabled'
+            )
+        }))
+
+    await test('the LLM formats carry no MCP-only fields (title, annotations)', () => {
+        const openai = getTools(entries, { toolMode: 'on_demand', format: 'openai' }) as {
+            function: Record<string, unknown>
+        }[]
+        const anthropic = getTools(entries, { toolMode: 'on_demand', format: 'anthropic' }) as Record<string, unknown>[]
+        assert(
+            openai.every(t => !('title' in t.function) && !('annotations' in t.function)),
+            'OpenAI tools must not carry title/annotations'
+        )
+        assert(
+            anthropic.every(t => !('title' in t) && !('annotations' in t)),
+            'Anthropic tools must not carry title/annotations'
+        )
     })
 
-    await test('tool_script is hidden on a surface not in config.script.surfaces', () => {
-        config.script.surfaces = ['llm']
-        try {
-            const llm = getTools(entries, { toolMode: 'on_demand', format: 'openai', surface: 'llm' }) as {
-                function: { name: string }
-            }[]
-            const mcp = getTools(entries, { toolMode: 'on_demand', format: 'openai', surface: 'mcp' }) as {
-                function: { name: string }
-            }[]
-            assert(
-                llm.some(t => t.function.name === 'tool_script'),
-                'tool_script should be listed on llm'
-            )
-            assert(!mcp.some(t => t.function.name === 'tool_script'), 'tool_script should be hidden on mcp')
-        } finally {
-            config.script.surfaces = ['llm', 'mcp']
-        }
-    })
+    await test('tool_script is hidden on a surface not in config.script.surfaces', () =>
+        withScript(() => {
+            config.script.surfaces = ['llm']
+            try {
+                const llm = getTools(entries, { toolMode: 'on_demand', format: 'openai', surface: 'llm' }) as {
+                    function: { name: string }
+                }[]
+                const mcp = getTools(entries, { toolMode: 'on_demand', format: 'openai', surface: 'mcp' }) as {
+                    function: { name: string }
+                }[]
+                assert(
+                    llm.some(t => t.function.name === 'tool_script'),
+                    'tool_script should be listed on llm'
+                )
+                assert(!mcp.some(t => t.function.name === 'tool_script'), 'tool_script should be hidden on mcp')
+            } finally {
+                config.script.surfaces = ['llm', 'mcp']
+            }
+        }))
 
     // --- getTools: attach_all + surface visibility ---
-
-    // Every entry, plus tool_script — the sandbox is listed in both modes because the output
-    // cap applies in both, and it is the only way past it.
-    const attachAllCount = totalEntries + 1
 
     await test('attach_all (llm surface) attaches every entry as a tool', () => {
         const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai' }) as {
             function: { name: string }
         }[]
-        assert(tools.length === attachAllCount, `Expected ${attachAllCount} tools, got ${tools.length}`)
+        assert(tools.length === totalEntries, `Expected ${totalEntries} tools, got ${tools.length}`)
         assert(
-            tools.some(t => t.function.name === 'user.remove'),
-            'user.remove is an LLM tool (llm not disabled)'
+            tools.some(t => t.function.name === 'user_remove'),
+            'user_remove is an LLM tool (llm not disabled)'
         )
     })
 
@@ -172,107 +213,101 @@ async function main() {
             format: 'openai',
             surface: 'mcp'
         }) as { function: { name: string } }[]
-        assert(tools.length === attachAllCount - 1, `Expected ${attachAllCount - 1} mcp tools, got ${tools.length}`)
-        assert(!tools.some(t => t.function.name === 'user.remove'), 'user.remove must be hidden from MCP')
+        assert(tools.length === totalEntries - 1, `Expected ${totalEntries - 1} mcp tools, got ${tools.length}`)
+        assert(!tools.some(t => t.function.name === 'user_remove'), 'user_remove must be hidden from MCP')
     })
 
-    // --- getTools: tool_script rides along in attach_all ---
+    // --- getTools: tool_script rides along in attach_all once enabled ---
 
-    await test('attach_all lists tool_script on both surfaces', () => {
-        for (const surface of ['llm', 'mcp'] as const) {
-            const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai', surface }) as {
-                function: { name: string }
-            }[]
-            assert(
-                tools.some(t => t.function.name === 'tool_script'),
-                `tool_script should be listed in attach_all on ${surface}`
-            )
-        }
-    })
+    await test('attach_all lists tool_script on both surfaces once enabled', () =>
+        withScript(() => {
+            for (const surface of ['llm', 'mcp'] as const) {
+                const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai', surface }) as {
+                    function: { name: string }
+                }[]
+                assert(
+                    tools.some(t => t.function.name === 'tool_script'),
+                    `tool_script should be listed in attach_all on ${surface}`
+                )
+            }
+        }))
 
-    await test('attach_all describes tool_script without naming the discovery tools', () => {
-        const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai' }) as {
-            function: { name: string; description: string }
-        }[]
-        const scriptTool = tools.find(t => t.function.name === 'tool_script')
-        assert(!!scriptTool, 'tool_script should be listed in attach_all')
-        // tool_search / tool_describe are not listed in this mode, so pointing at them would
-        // send the model after tools it cannot call.
-        assert(
-            !scriptTool.function.description.includes('tool_search'),
-            'attach_all description must not reference tool_search'
-        )
-    })
-
-    await test('attach_all drops tool_script when disabled', () => {
-        config.script.enabled = false
-        try {
+    await test('attach_all describes tool_script without naming the discovery tools', () =>
+        withScript(() => {
             const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai' }) as {
-                function: { name: string }
+                function: { name: string; description: string }
             }[]
-            assert(tools.length === totalEntries, `Expected ${totalEntries} tools, got ${tools.length}`)
-            assert(!tools.some(t => t.function.name === 'tool_script'), 'tool_script must not be listed when disabled')
-        } finally {
-            config.script.enabled = true
-        }
-    })
+            const scriptTool = tools.find(t => t.function.name === 'tool_script')
+            assert(!!scriptTool, 'tool_script should be listed in attach_all')
+            // tool_search / tool_describe are not listed in this mode, so pointing at them would
+            // send the model after tools it cannot call.
+            assert(
+                !scriptTool.function.description.includes('tool_search'),
+                'attach_all description must not reference tool_search'
+            )
+        }))
 
-    await test('attach_all drops tool_script on a surface not in config.script.surfaces', () => {
-        config.script.surfaces = ['llm']
-        try {
-            const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai', surface: 'mcp' }) as {
-                function: { name: string }
-            }[]
-            assert(!tools.some(t => t.function.name === 'tool_script'), 'tool_script must be hidden on mcp')
-        } finally {
-            config.script.surfaces = ['llm', 'mcp']
-        }
-    })
+    await test('attach_all drops tool_script on a surface not in config.script.surfaces', () =>
+        withScript(() => {
+            config.script.surfaces = ['llm']
+            try {
+                const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai', surface: 'mcp' }) as {
+                    function: { name: string }
+                }[]
+                assert(!tools.some(t => t.function.name === 'tool_script'), 'tool_script must be hidden on mcp')
+            } finally {
+                config.script.surfaces = ['llm', 'mcp']
+            }
+        }))
 
     // --- toolSearch surface filtering ---
 
-    await test('toolSearch hides user.remove from mcp but not llm', () => {
+    await test('toolSearch hides user_remove from mcp but not llm', () => {
         const llmHit = toolSearch(entries, 'user.remove', 'llm')
         const mcpHit = toolSearch(entries, 'user.remove', 'mcp')
         assert(
-            llmHit.some(r => r.name === 'user.remove'),
-            'user.remove should be searchable on llm surface'
+            llmHit.some(r => r.name === 'user_remove'),
+            'user_remove should be searchable on llm surface'
         )
-        assert(!mcpHit.some(r => r.name === 'user.remove'), 'user.remove must NOT be searchable on mcp surface')
+        assert(!mcpHit.some(r => r.name === 'user_remove'), 'user_remove must NOT be searchable on mcp surface')
     })
 
     // --- handleToolCall: on_demand (meta) dispatch ---
 
     await test('on_demand: tool_search → tool_use executes the entry', async () => {
-        const search = (await handleToolCall(bridge, entries, {
-            name: 'tool_search',
-            arguments: { query: 'user' }
-        })) as { name: string }[]
+        const search = (await handleToolCall(
+            bridge,
+            entries,
+            { name: 'tool_search', arguments: { query: 'user' } },
+            onDemand
+        )) as { name: string }[]
         assert(
-            search.some(r => r.name === 'user.fetch'),
-            'tool_search should find user.fetch'
+            search.some(r => r.name === 'user_fetch'),
+            'tool_search should find user_fetch'
         )
 
         const result = (await handleToolCall(
             bridge,
             entries,
-            { name: 'tool_use', arguments: { name: 'user.fetch', arguments: { id: 1 } } },
-            { context: ctx, headers }
+            { name: 'tool_use', arguments: { name: 'user_fetch', arguments: { id: 1 } } },
+            { context: ctx, headers, ...onDemand }
         )) as { id: number }
         assert(result.id === 1, `Expected user id 1, got ${result.id}`)
     })
 
     await test('on_demand: tool_describe returns args and response schema', async () => {
-        const described = (await handleToolCall(bridge, entries, {
-            name: 'tool_describe',
-            arguments: { name: 'product.create' }
-        })) as {
+        const described = (await handleToolCall(
+            bridge,
+            entries,
+            { name: 'tool_describe', arguments: { name: 'product.create' } },
+            onDemand
+        )) as {
             name: string
             args: { properties?: Record<string, unknown> }
             response: { properties?: Record<string, unknown> }
         }
 
-        assert(described.name === 'product.create', 'Expected described tool name product.create')
+        assert(described.name === 'product_create', 'Expected described tool name product_create')
         assert(
             !!described.args.properties?.name && !!described.args.properties?.price,
             'Expected name & price in args schema'
@@ -287,7 +322,7 @@ async function main() {
                     bridge,
                     entries,
                     { name: 'tool_describe', arguments: { name: 'user.remove' } },
-                    { surface: 'mcp' }
+                    { surface: 'mcp', ...onDemand }
                 ),
             'Tool not found'
         )
@@ -300,7 +335,7 @@ async function main() {
                     bridge,
                     entries,
                     { name: 'tool_use', arguments: { name: 'user.remove', arguments: { id: 1 } } },
-                    { context: ctx, surface: 'mcp' }
+                    { context: ctx, surface: 'mcp', ...onDemand }
                 ),
             'Tool not found'
         )
@@ -311,28 +346,55 @@ async function main() {
             bridge,
             entries,
             { name: 'tool_use', arguments: { name: 'user.create', arguments: { name: 'Temp', email: 't@t.com' } } },
-            { context: ctx, headers }
+            { context: ctx, headers, ...onDemand }
         )) as { id: number }
 
         const removed = (await handleToolCall(
             bridge,
             entries,
             { name: 'tool_use', arguments: { name: 'user.remove', arguments: { id: created.id } } },
-            { context: ctx, surface: 'llm', headers: adminHeaders }
+            { context: ctx, surface: 'llm', headers: adminHeaders, ...onDemand }
         )) as { success: boolean }
         assert(removed.success === true, 'user.remove should succeed on llm surface')
     })
 
     // --- handleToolCall: attach_all (direct) dispatch ---
 
-    await test('attach_all: direct entry name executes the handler', async () => {
-        const result = (await handleToolCall(
-            bridge,
-            entries,
-            { name: 'product.fetch', arguments: { id: 1 } },
-            { context: ctx, headers }
-        )) as { id: number }
-        assert(result.id === 1, `Expected product id 1, got ${result.id}`)
+    await test('attach_all: a direct call works by wire name and by entry key', async () => {
+        for (const name of ['product_fetch', 'product.fetch']) {
+            const result = (await handleToolCall(
+                bridge,
+                entries,
+                { name, arguments: { id: 1 } },
+                { context: ctx, headers }
+            )) as { id: number }
+            assert(result.id === 1, `${name}: expected product id 1, got ${result.id}`)
+        }
+    })
+
+    // attach_all already lists every entry; tool_use there would be a second, unlisted way in
+    await test('attach_all refuses tool_use, tool_search and tool_describe', async () => {
+        for (const name of ['tool_use', 'tool_search', 'tool_describe'])
+            await expectReject(
+                () =>
+                    handleToolCall(
+                        bridge,
+                        entries,
+                        { name, arguments: { name: 'product_fetch', arguments: { id: 1 } } },
+                        { context: ctx, headers }
+                    ),
+                `Tool not found: ${name}`
+            )
+    })
+
+    await test('defineBridge throws when two entries share a wire name', () => {
+        let message = ''
+        try {
+            defineBridge({ 'user.fetch': entries['user.fetch'], user_fetch: entries['user.fetch'] })
+        } catch (error: unknown) {
+            message = error instanceof Error ? error.message : String(error)
+        }
+        assert(message.includes('user_fetch'), `Expected a collision error naming user_fetch, got "${message}"`)
     })
 
     await test('attach_all (mcp surface): direct call to mcp:false entry is blocked', async () => {
@@ -372,6 +434,7 @@ async function main() {
     await test('cap error points at tool_script when the sandbox is reachable', async () => {
         const original = config.maxToolOutputChars
         config.maxToolOutputChars = 50
+        config.script.enabled = true
         try {
             await expectReject(
                 () =>
@@ -385,6 +448,7 @@ async function main() {
             )
         } finally {
             config.maxToolOutputChars = original
+            config.script.enabled = false
         }
     })
 
@@ -407,7 +471,6 @@ async function main() {
             )
         } finally {
             config.maxToolOutputChars = original
-            config.script.enabled = true
         }
     })
 
@@ -428,7 +491,6 @@ async function main() {
             )
         } finally {
             config.maxToolOutputChars = original
-            config.script.enabled = true
         }
     })
 
@@ -451,7 +513,7 @@ async function main() {
                     bridge,
                     entries,
                     { name: 'tool_use', arguments: { name: 'user.fetch', arguments: { id: 0 } } },
-                    { context: ctx, headers }
+                    { context: ctx, headers, ...onDemand }
                 ),
             ''
         )
@@ -462,10 +524,12 @@ async function main() {
     await test('tool call without headers is denied by auth middleware', async () => {
         await expectReject(
             () =>
-                handleToolCall(bridge, entries, {
-                    name: 'tool_use',
-                    arguments: { name: 'user.fetch', arguments: { id: 1 } }
-                }),
+                handleToolCall(
+                    bridge,
+                    entries,
+                    { name: 'tool_use', arguments: { name: 'user.fetch', arguments: { id: 1 } } },
+                    onDemand
+                ),
             'Unauthorized'
         )
     })
@@ -728,37 +792,130 @@ async function main() {
 
     // The server's attach_all listing is its own code path — getTools never runs for MCP — so
     // it gets exercised over the real transport rather than assumed to match.
-    await test('attach_all server lists every visible entry plus tool_script', async () => {
-        const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
+    await test('the MCP server defaults to attach_all, by wire name, with tool_script off', async () => {
+        const { server: defaultServer, url: defaultUrl } = await startMCPServer({ toolMode: undefined })
         try {
-            const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+            const response = await mcpPost(defaultUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
             const names = (response.body?.result?.tools || []).map(tool => tool.name)
 
-            assert(names.includes('tool_script'), 'attach_all server must list tool_script')
-            assert(names.includes('product.fetch'), 'attach_all server must list the entries themselves')
-            assert(!names.includes('user.remove'), 'mcp:false entry must stay hidden in attach_all')
+            assert(names.includes('product_fetch'), 'The default server must list the entries themselves')
+            assert(!names.includes('user_remove'), 'mcp:false entry must stay hidden in attach_all')
             assert(!names.includes('tool_search'), 'attach_all must not list the discovery tools')
-            assert(
-                names.length === totalEntries,
-                `Expected ${totalEntries} tools (${totalEntries - 1} visible entries + tool_script), got ${names.length}`
-            )
+            assert(!names.includes('tool_script'), 'tool_script must stay off by default')
+            assert(names.length === totalEntries - 1, `Expected ${totalEntries - 1} tools, got ${names.length}`)
         } finally {
-            attachAllServer.close()
+            defaultServer.close()
         }
     })
 
-    await test('attach_all server drops tool_script when mcp is not a configured surface', async () => {
-        config.script.surfaces = ['llm']
-        const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
+    await test('attach_all server lists tool_script once enabled, read-only', () =>
+        withScript(async () => {
+            const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
+            try {
+                const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+                const scriptTool = listedTool(response, 'tool_script')
+                assert(!!scriptTool, 'attach_all server must list tool_script once enabled')
+                assert(scriptTool?.annotations?.readOnlyHint === true, 'tool_script must be marked read-only')
+            } finally {
+                attachAllServer.close()
+            }
+        }))
+
+    await test('attach_all server drops tool_script when mcp is not a configured surface', () =>
+        withScript(async () => {
+            config.script.surfaces = ['llm']
+            const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
+            try {
+                const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+                const names = (response.body?.result?.tools || []).map(tool => tool.name)
+                assert(!names.includes('tool_script'), 'tool_script must be hidden when mcp is not a script surface')
+            } finally {
+                config.script.surfaces = ['llm', 'mcp']
+                attachAllServer.close()
+            }
+        }))
+
+    await test('tools/list carries title, annotations and outputSchema, leaving unset fields out', async () => {
+        const { server: listServer, url: listUrl } = await startMCPServer({ toolMode: 'attach_all' })
         try {
-            const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
-            const names = (response.body?.result?.tools || []).map(tool => tool.name)
-            assert(!names.includes('tool_script'), 'tool_script must be hidden when mcp is not a script surface')
+            const response = await mcpPost(listUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+
+            const userFetch = listedTool(response, 'user_fetch')
+            assert(userFetch?.title === 'Fetch user', `Expected title "Fetch user", got "${userFetch?.title}"`)
+            assert(userFetch?.annotations?.readOnlyHint === true, 'Expected readOnlyHint on user_fetch')
+            assert(userFetch?.outputSchema?.type === 'object', 'An object res must be listed as outputSchema')
+
+            // order.resolve returns a union and user.fetchAll an array: no object root, no outputSchema
+            const resolve = listedTool(response, 'order_resolve')
+            const fetchAll = listedTool(response, 'user_fetchAll')
+            assert(!!resolve && !('outputSchema' in resolve), 'A union res must not be listed as outputSchema')
+            assert(!!fetchAll && !('outputSchema' in fetchAll), 'An array res must not be listed as outputSchema')
+
+            const { server: bareServer, url: bareUrl } = await startMCPServer({ toolMode: 'attach_all' }, shapeEntries)
+            try {
+                const bare = listedTool(
+                    await mcpPost(bareUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+                    'shape_area'
+                )
+                assert(!!bare, 'Expected shape_area to be listed')
+                assert(!('title' in bare) && !('annotations' in bare), 'Unset title/annotations must be left out')
+            } finally {
+                bareServer.close()
+            }
         } finally {
-            config.script.surfaces = ['llm', 'mcp']
-            attachAllServer.close()
+            listServer.close()
         }
     })
+
+    const { server: structuredServer, url: structuredUrl } = await startMCPServer(
+        { toolMode: 'attach_all' },
+        profileEntries
+    )
+
+    await test('a result with extra keys is stripped to res, in structuredContent and in text', async () => {
+        const response = await mcpPost(structuredUrl, {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'profile_get', arguments: {} }
+        })
+        const result = response.body?.result
+        const text = JSON.parse(result?.content?.[0]?.text || '{}')
+
+        assert(
+            JSON.stringify(result?.structuredContent) ===
+                JSON.stringify({ id: 1, name: 'Neil', joinedAt: '2026-01-02T03:04:05.000Z' }),
+            `Unexpected structuredContent ${JSON.stringify(result?.structuredContent)}`
+        )
+        assert(!('passwordHash' in text), 'An undeclared key leaked into the text content')
+        assert(text.joinedAt === '2026-01-02T03:04:05.000Z', 'Text and structuredContent should carry the same JSON')
+    })
+
+    await test('a result that fails res returns the schema-mismatch tool error', async () => {
+        const response = await mcpPost(structuredUrl, {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'profile_broken', arguments: {} }
+        })
+        assert(response.body?.result?.isError === true, 'Expected a tool error')
+        assert(
+            toolErrorOf(response).error === 'Result did not match the declared schema',
+            `Unexpected error ${response.body?.result?.content?.[0]?.text}`
+        )
+    })
+
+    await test('tools/call tool_use on an attach_all server is a -32602 "Tool not found"', async () => {
+        const response = await mcpPost(structuredUrl, {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'tool_use', arguments: { name: 'profile_get', arguments: {} } }
+        })
+        assert(response.body?.error?.code === -32602, `Expected -32602, got ${JSON.stringify(response.body)}`)
+    })
+
+    structuredServer.close()
 
     // The old shared-server design would fail here: Protocol.connect() throws once a Server is
     // already bound to a transport, so a second in-flight request would collide with the first.
@@ -821,6 +978,26 @@ const shapeEntries = {
 }
 const shapeBridge = defineBridge(shapeEntries)
 
+// Results that don't match their own `res`: one with an undeclared key, one with a wrong type
+const profileEntries = {
+    'profile.get': defineEntry({
+        description: 'The signed-in profile',
+        res: z.object({ id: z.number(), name: z.string(), joinedAt: z.date() }),
+        // The extra key is what a careless handler leaks: a whole database row, not the declared shape
+        handler: async () =>
+            ({ id: 1, name: 'Neil', joinedAt: new Date('2026-01-02T03:04:05Z'), passwordHash: 'x' }) as {
+                id: number
+                name: string
+                joinedAt: Date
+            }
+    }),
+    'profile.broken': defineEntry({
+        description: 'Returns the wrong type',
+        res: z.object({ id: z.number() }),
+        handler: async () => JSON.parse('{"id":"not-a-number"}')
+    })
+}
+
 async function runSafetyAndSchemaTests() {
     console.log('\n--- Entry lookup, schemas, error policy ---\n')
 
@@ -840,12 +1017,12 @@ async function runSafetyAndSchemaTests() {
                         bridge,
                         entries,
                         { name: 'tool_use', arguments: { name, arguments: {} } },
-                        { context: ctx, headers }
+                        { context: ctx, headers, ...onDemand }
                     ),
                 `Tool not found: ${name}`
             )
             await expectReject(
-                () => handleToolCall(bridge, entries, { name: 'tool_describe', arguments: { name } }),
+                () => handleToolCall(bridge, entries, { name: 'tool_describe', arguments: { name } }, onDemand),
                 `Tool not found: ${name}`
             )
         }
@@ -860,7 +1037,7 @@ async function runSafetyAndSchemaTests() {
             name: string
             parameters: { properties: { shippingAddress: { required?: string[] } } }
         }[]
-        const orderCreate = tools.find(tool => tool.name === 'order.create')
+        const orderCreate = tools.find(tool => tool.name === 'order_create')
         const required = orderCreate?.parameters.properties.shippingAddress.required || []
         assert(required.includes('street'), `Expected "street" to stay required, got ${required.join(', ')}`)
         assert(!required.includes('country'), 'A .default() field must not be listed as required')
@@ -959,6 +1136,11 @@ async function rejectionOf(fn: () => Promise<unknown>): Promise<unknown> {
     throw new Error('Expected a rejection, but the call resolved successfully')
 }
 
+// One tool from a tools/list response, by name
+function listedTool(response: MCPResponse, name: string): ListedTool | undefined {
+    return response.body?.result?.tools?.find(tool => tool.name === name)
+}
+
 // The JSON a tools/call error carries in its text content
 function toolErrorOf(response: MCPResponse): { error?: string; status?: number } {
     const text = response.body?.result?.content?.[0]?.text || '{}'
@@ -985,10 +1167,11 @@ async function startBridgeServer(
 
 // Boots a bare express app carrying only the MCP endpoint, on an OS-assigned port so parallel
 // test runs never collide.
-async function startMCPServer(options: MCPOptions = {}) {
+async function startMCPServer(options: MCPOptions = {}, serverEntries: Parameters<typeof defineBridge>[0] = entries) {
     const app = express()
     app.use(express.json())
-    mountMCP(app, bridge, entries, { path: '/mcp', toolMode: 'on_demand', ...options })
+    const serverBridge = serverEntries === entries ? bridge : defineBridge(serverEntries)
+    mountMCP(app, serverBridge, serverEntries, { path: '/mcp', toolMode: 'on_demand', ...options })
 
     const server = app.listen(0)
     await new Promise<void>(resolve => server.once('listening', () => resolve()))

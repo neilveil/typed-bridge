@@ -7,6 +7,7 @@ import {
     BridgeEntries,
     getEntry,
     isEntryVisible,
+    resolveEntryKey,
     toolNotFound,
     toolUse,
     toPublicToolError,
@@ -89,7 +90,9 @@ export async function runScript(
         vm.runtime.executePendingJobs()
         promiseHandle.dispose()
 
-        const resolved = await resolvedPromise
+        // The interrupt handler only fires while guest code runs, so a script parked on a slow
+        // callTool would outlive its deadline. Race the run against the same deadline.
+        const resolved = await withDeadline(resolvedPromise, deadline, timeoutMs)
         const valueHandle = vm.unwrapResult(resolved)
         const value = vm.dump(valueHandle)
         valueHandle.dispose()
@@ -197,8 +200,17 @@ async function runToolCall(
             `Script exceeded maxToolCalls (${maxToolCalls}). Batch or narrow the work, then return what you have.`
         )
 
-    const entry = getEntry(entries, name)
-    if (!entry || !isEntryVisible(entry, ctx.surface)) throw toolNotFound(name)
+    const entryKey = resolveEntryKey(entries, name)
+    const entry = entryKey ? getEntry(entries, entryKey) : undefined
+    if (!entryKey || !entry || !isEntryVisible(entry, ctx.surface)) throw toolNotFound(name)
+
+    // tool_script is listed as read-only, and a client may auto-approve it on that promise, so
+    // it can never reach an entry that writes
+    if (entry.annotations?.readOnlyHint !== true)
+        throw new BridgeError(
+            `callTool can only call read-only tools; "${name}" is not marked annotations.readOnlyHint.`,
+            403
+        )
 
     let args: unknown
     try {
@@ -207,7 +219,25 @@ async function runToolCall(
         throw new BridgeError(`callTool("${name}") received invalid JSON arguments`)
     }
 
-    return toolUse(bridge, name, args, ctx.context, ctx.headers, { enforceLimit: false })
+    return toolUse(bridge, entryKey, args, ctx.context, ctx.headers, { enforceLimit: false })
+}
+
+// Rejects with the script's timeout once the deadline passes, so a run never outlives it
+async function withDeadline<T>(promise: Promise<T>, deadline: number, timeoutMs: number): Promise<T> {
+    let timer: NodeJS.Timeout | undefined
+
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+            () => reject(new BridgeError(`Script timed out after ${timeoutMs} ms`)),
+            Math.max(0, deadline - Date.now())
+        )
+    })
+
+    try {
+        return await Promise.race([promise, timeout])
+    } finally {
+        clearTimeout(timer)
+    }
 }
 
 // An error raised inside the sandbox: a syntax error, a throw in the script, a callTool

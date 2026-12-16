@@ -46,7 +46,9 @@ const orderTags: Map<number, (string | number)[]> = new Map()
 // --- create ---
 
 export const create = defineEntry({
+    title: 'Create order',
     description: 'Create a new order',
+    annotations: { readOnlyHint: false, destructiveHint: false },
     args: z.object({
         customerId: z.number().min(1),
         items: z.array(orderItemSchema), // ZodArray<ZodObject> → {...}[]
@@ -97,7 +99,9 @@ export const create = defineEntry({
 // --- fetch ---
 
 export const fetch = defineEntry({
+    title: 'Fetch order',
     description: 'Fetch an order by ID',
+    annotations: { readOnlyHint: true },
     args: z.object({
         id: z.number().min(1)
     }),
@@ -113,7 +117,9 @@ export const fetch = defineEntry({
 // --- update ---
 
 export const update = defineEntry({
+    title: 'Update order',
     description: 'Update an existing order',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     args: z.object({
         id: z.number().min(1),
         status: orderStatusEnum.optional(),
@@ -141,7 +147,9 @@ export const update = defineEntry({
 // --- list ---
 
 export const list = defineEntry({
+    title: 'List orders',
     description: 'List all orders',
+    annotations: { readOnlyHint: true },
     res: z.array(orderSchema),
     handler: async () => {
         return orders
@@ -151,7 +159,9 @@ export const list = defineEntry({
 // --- resolve: exercises ZodDiscriminatedUnion + ZodLiteral + ZodEnum ---
 
 export const resolve = defineEntry({
+    title: 'Resolve order status',
     description: 'Resolve order status — returns found or not_found',
+    annotations: { readOnlyHint: true },
     args: z.object({
         id: z.number().min(1)
     }),
@@ -188,7 +198,9 @@ export const resolve = defineEntry({
 // --- statusFilter: exercises ZodEnum in args and response ---
 
 export const statusFilter = defineEntry({
+    title: 'Filter orders by status',
     description: 'Filter orders by status',
+    annotations: { readOnlyHint: true },
     args: z.object({
         status: orderStatusEnum
     }),
@@ -213,7 +225,9 @@ export const statusFilter = defineEntry({
 // --- tag: exercises ZodUnion ---
 
 export const tag = defineEntry({
+    title: 'Tag order',
     description: 'Tag an order with a string or numeric label',
+    annotations: { readOnlyHint: false, destructiveHint: false },
     args: z.object({
         orderId: z.number().min(1),
         tag: z.union([z.string(), z.number()])
@@ -238,7 +252,9 @@ export const tag = defineEntry({
 // --- primitives: exercises all remaining keyword types ---
 
 export const primitives = defineEntry({
+    title: 'Primitive type examples',
     description: 'Return all primitive type examples',
+    annotations: { readOnlyHint: true },
     args: z.object({
         key: z.string()
     }),

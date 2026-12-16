@@ -29,7 +29,9 @@ const events: Event[] = Array.from({ length: 600 }, (_, index) => {
 })
 
 export const events_list = defineEntry({
+    title: 'List analytics events',
     description: 'List all raw analytics events (large dataset)',
+    annotations: { readOnlyHint: true },
     res: z.array(eventSchema),
     handler: async (_args, _ctx: context.user) => {
         return events
