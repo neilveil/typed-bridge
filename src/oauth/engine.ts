@@ -100,12 +100,16 @@ export function createEngine(settings: EngineSettings): Provider {
             }
         },
 
-        // A client may leave `scope` out, and the engine only grants scopes a request names: it would
-        // refuse the sign-in after the user approved it. The engine runs this on every request,
-        // with or without the parameter, and it is the documented place to fill in a default.
+        // A client may leave `scope` out, or ask only for scopes such as 'openid' that open nothing
+        // here. The engine only grants scopes a request names, so the user would approve a sign-in
+        // that is then refused, or a token the MCP endpoint refuses. Ask for the configured ones
+        // too. The engine runs this on every request, and it is the documented place for a default.
         extraParams: {
             scope: async (ctx: KoaContextWithOIDC) => {
-                if (ctx.oidc.params) ctx.oidc.params.scope ||= settings.scopes.join(' ')
+                const { params } = ctx.oidc
+                const requested = (params?.scope ?? '').split(' ').filter(Boolean)
+                if (params && !requested.some(scope => settings.scopes.includes(scope)))
+                    params.scope = [...requested, ...settings.scopes].join(' ')
             }
         },
 

@@ -1248,6 +1248,25 @@ async function main() {
             assert((await whoami(app.mcpUrl, refreshed.body.access_token)).status === 200, 'The token was refused')
         })
 
+        await test('a client that asks for none of the configured scopes still gets a token that works', async () => {
+            const client = await register(app)
+            for (const [scope, prompt, shown] of [
+                ['openid', undefined, 'openid mcp'],
+                ['admin', undefined, 'mcp'],
+                ['', undefined, 'mcp'],
+                ['offline_access', undefined, 'mcp'],
+                ['offline_access', 'consent', 'offline_access mcp']
+            ] as const) {
+                shownRequests.length = 0
+                const signedIn = await signIn(app, new Browser(), client, 'alice', { scope, prompt })
+                assert(shownRequests[0]?.scopes.join(' ') === shown, `${scope}: shown ${shownRequests[0]?.scopes}`)
+
+                const tokens = await exchangeCode(app, client, signedIn)
+                const access = await whoami(app.mcpUrl, tokens.body.access_token)
+                assert(access.status === 200, `${scope}: ${access.status} with scope ${tokens.body.scope}`)
+            }
+        })
+
         await test('offline_access is accepted, though no longer listed', async () => {
             const client = await register(app, { scope: 'mcp offline_access' })
             for (const prompt of [undefined, 'consent']) {
