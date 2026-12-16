@@ -12,24 +12,16 @@
  */
 
 import express from 'express'
-import { Server } from 'node:http'
+import { request as httpRequest, Server } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
 import { config } from '../src/config'
 import { BridgeError } from '../src/error'
-import { mountMCP } from '../src/mcp'
+import { MCPOptions, mountMCP } from '../src/mcp'
 import { createMiddleware } from '../src/middleware'
-import {
-    defineBridge,
-    defineEntry,
-    getTools,
-    handleToolCall,
-    toolSearch,
-    ToolMode,
-    toToolInputSchema
-} from '../src/tools'
+import { defineBridge, defineEntry, getTools, handleToolCall, toolSearch, toToolInputSchema } from '../src/tools'
 import { entries } from '../src/demo/bridge'
 // Side-effect import: registers the demo's auth middleware (user.* / product.* / order.*),
 // which now runs on tool calls — mirrors how the real server wires it in demo/index.ts.
@@ -49,12 +41,23 @@ type MCPResponse = {
     body?: {
         result?: {
             tools?: { name: string }[]
-            serverInfo?: { version?: string }
+            serverInfo?: { name?: string; version?: string; title?: string }
+            instructions?: string
+            supportedVersions?: string[]
+            resultType?: string
             content?: { type: string; text: string }[]
             isError?: boolean
+            _meta?: Record<string, { name?: string; version?: string; title?: string }>
         }
         error?: { code: number; message: string }
     }
+}
+
+// The per-request envelope a 2026-07-28 client puts in every request's `_meta`
+const MODERN_ENVELOPE = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': { name: 'test', version: '0.0.0' },
+    'io.modelcontextprotocol/clientCapabilities': {}
 }
 
 let passed = 0
@@ -535,7 +538,7 @@ async function main() {
 
     // An inherited Object.prototype member used to resolve as an entry: `constructor` ran
     // `Object(args)` and echoed the arguments back as a successful result.
-    await test('tools/call with a prototype name is "Tool not found", not an inherited function', async () => {
+    await test('tools/call with a prototype name is a -32602 "Tool not found", not an inherited function', async () => {
         for (const name of PROTOTYPE_NAMES) {
             const response = await mcpPost(url, {
                 jsonrpc: '2.0',
@@ -543,10 +546,13 @@ async function main() {
                 method: 'tools/call',
                 params: { name, arguments: {} }
             })
-            assert(response.body?.result?.isError === true, `${name}: expected a tool error`)
             assert(
-                toolErrorOf(response).error === `Tool not found: ${name}`,
-                `${name}: got ${response.body?.result?.content?.[0]?.text}`
+                response.body?.error?.code === -32602,
+                `${name}: expected -32602, got ${JSON.stringify(response.body)}`
+            )
+            assert(
+                response.body?.error?.message === `Tool not found: ${name}`,
+                `${name}: got "${response.body?.error?.message}"`
             )
         }
     })
@@ -591,15 +597,139 @@ async function main() {
             params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' } }
         })
         assert(
+            response.body?.result?.serverInfo?.name === 'typed-bridge',
+            `Expected the default name "typed-bridge", got "${response.body?.result?.serverInfo?.name}"`
+        )
+        assert(
             response.body?.result?.serverInfo?.version === packageVersion,
             `Expected server version "${packageVersion}", got "${response.body?.result?.serverInfo?.version}"`
         )
     })
 
+    const { server: namedServer, url: namedUrl } = await startMCPServer({
+        name: 'hellodb',
+        version: '1.4.0',
+        title: 'HelloDB',
+        instructions: 'Call db_list first.'
+    })
+
+    await test('initialize on 2025-11-25 returns the configured serverInfo and instructions', async () => {
+        const response = await mcpPost(namedUrl, {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' } }
+        })
+        const result = response.body?.result
+        assert(response.status === 200, `Expected 200, got ${response.status}`)
+        assert(
+            result?.serverInfo?.name === 'hellodb' &&
+                result.serverInfo.version === '1.4.0' &&
+                result.serverInfo.title === 'HelloDB',
+            `Unexpected serverInfo ${JSON.stringify(result?.serverInfo)}`
+        )
+        assert(result?.instructions === 'Call db_list first.', `Unexpected instructions "${result?.instructions}"`)
+    })
+
+    await test('server/discover on 2026-07-28 returns serverInfo and instructions', async () => {
+        const response = await mcpPost(
+            namedUrl,
+            { jsonrpc: '2.0', id: 1, method: 'server/discover', params: { _meta: MODERN_ENVELOPE } },
+            { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'server/discover' }
+        )
+        const result = response.body?.result
+        assert(response.status === 200, `Expected 200, got ${response.status}`)
+        assert(!!result?.supportedVersions?.includes('2026-07-28'), 'Expected 2026-07-28 among supportedVersions')
+        assert(result?.instructions === 'Call db_list first.', `Unexpected instructions "${result?.instructions}"`)
+        assert(
+            result?._meta?.['io.modelcontextprotocol/serverInfo']?.name === 'hellodb',
+            `Unexpected serverInfo ${JSON.stringify(result?._meta)}`
+        )
+    })
+
+    await test('tools/call on 2026-07-28 returns resultType "complete"', async () => {
+        const response = await mcpPost(
+            namedUrl,
+            {
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: { name: 'product.fetch', arguments: { id: 1 }, _meta: MODERN_ENVELOPE }
+            },
+            { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'product.fetch' }
+        )
+        const result = response.body?.result
+        assert(response.status === 200, `Expected 200, got ${response.status}: ${JSON.stringify(response.body)}`)
+        assert(result?.resultType === 'complete', `Expected resultType "complete", got "${result?.resultType}"`)
+        assert(JSON.parse(result?.content?.[0]?.text || '{}').id === 1, 'Expected product 1 in the result')
+    })
+
+    await test('a 2026-07-28 request without Mcp-Method gets 400 -32020', async () => {
+        const response = await mcpPost(
+            namedUrl,
+            { jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: MODERN_ENVELOPE } },
+            { 'mcp-protocol-version': '2026-07-28' }
+        )
+        assert(response.status === 400, `Expected 400, got ${response.status}`)
+        assert(response.body?.error?.code === -32020, `Expected -32020, got ${response.body?.error?.code}`)
+    })
+
+    namedServer.close()
+
+    const { server: guardedServer, url: guardedUrl } = await startMCPServer({
+        allowedHosts: ['127.0.0.1'],
+        allowedOrigins: ['https://app.example.com']
+    })
+    const listTools = { jsonrpc: '2.0', id: 1, method: 'tools/list' }
+
+    await test('a request from a listed Origin, or with no Origin, passes', async () => {
+        const listed = await mcpPost(guardedUrl, listTools, { origin: 'https://app.example.com' })
+        const noOrigin = await mcpPost(guardedUrl, listTools)
+        assert(listed.status === 200, `Listed origin: expected 200, got ${listed.status}`)
+        assert(noOrigin.status === 200, `No origin: expected 200, got ${noOrigin.status}`)
+    })
+
+    await test('a request from an Origin outside allowedOrigins gets 403', async () => {
+        const response = await mcpPost(guardedUrl, listTools, { origin: 'https://evil.example.com' })
+        assert(response.status === 403, `Expected 403, got ${response.status}`)
+    })
+
+    await test('a request whose Host is outside allowedHosts gets 403', async () => {
+        // fetch() drops a custom Host header, so this goes through node:http
+        const status = await postWithHost(guardedUrl, 'attacker.example.com', listTools)
+        assert(status === 403, `Expected 403, got ${status}`)
+        assert((await postWithHost(guardedUrl, '127.0.0.1', listTools)) === 200, 'A listed Host should pass')
+    })
+
+    guardedServer.close()
+
+    await test('createBridge exposes WWW-Authenticate and Mcp-Protocol-Version to browsers', async () => {
+        const { server, origin } = await startBridgeServer(bridge, entries, true)
+        try {
+            const response = await fetch(`${origin}/bridge/health`, { headers: { origin: 'https://app.example.com' } })
+            const exposed = (response.headers.get('access-control-expose-headers') || '').toLowerCase()
+            assert(exposed.includes('www-authenticate'), `WWW-Authenticate not exposed: "${exposed}"`)
+            assert(exposed.includes('mcp-protocol-version'), `Mcp-Protocol-Version not exposed: "${exposed}"`)
+        } finally {
+            server.close()
+        }
+    })
+
+    // 4.x skipped the mount silently, leaving an app with no MCP endpoint and no hint why
+    await test('createBridge with mcp but no entries throws at startup', () => {
+        let message = ''
+        try {
+            createBridge(bridge, 0, '/bridge', { mcp: true })
+        } catch (error: unknown) {
+            message = error instanceof Error ? error.message : String(error)
+        }
+        assert(message.includes('entries'), `Expected a startup error naming entries, got "${message}"`)
+    })
+
     // The server's attach_all listing is its own code path — getTools never runs for MCP — so
     // it gets exercised over the real transport rather than assumed to match.
     await test('attach_all server lists every visible entry plus tool_script', async () => {
-        const { server: attachAllServer, url: attachAllUrl } = await startMCPServer('attach_all')
+        const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
         try {
             const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
             const names = (response.body?.result?.tools || []).map(tool => tool.name)
@@ -619,7 +749,7 @@ async function main() {
 
     await test('attach_all server drops tool_script when mcp is not a configured surface', async () => {
         config.script.surfaces = ['llm']
-        const { server: attachAllServer, url: attachAllUrl } = await startMCPServer('attach_all')
+        const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
         try {
             const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
             const names = (response.body?.result?.tools || []).map(tool => tool.name)
@@ -643,7 +773,7 @@ async function main() {
         })
     })
 
-    // RFC 7231 requires a 405 to name the methods the resource does accept.
+    // RFC 9110 requires a 405 to name the methods the resource does accept.
     await test('GET returns 405 with Allow — stateless mode has no standalone stream', async () => {
         const response = await fetch(url, { headers: { accept: 'text/event-stream' } })
         assert(response.status === 405, `Expected 405, got ${response.status}`)
@@ -855,10 +985,10 @@ async function startBridgeServer(
 
 // Boots a bare express app carrying only the MCP endpoint, on an OS-assigned port so parallel
 // test runs never collide.
-async function startMCPServer(toolMode: ToolMode = 'on_demand') {
+async function startMCPServer(options: MCPOptions = {}) {
     const app = express()
     app.use(express.json())
-    mountMCP(app, bridge, entries, '/mcp', toolMode)
+    mountMCP(app, bridge, entries, { path: '/mcp', toolMode: 'on_demand', ...options })
 
     const server = app.listen(0)
     await new Promise<void>(resolve => server.once('listening', () => resolve()))
@@ -869,14 +999,19 @@ async function startMCPServer(toolMode: ToolMode = 'on_demand') {
     return { server, url: `http://127.0.0.1:${address.port}/mcp` }
 }
 
-async function mcpPost(url: string, payload: Record<string, unknown>): Promise<MCPResponse> {
+async function mcpPost(
+    url: string,
+    payload: Record<string, unknown>,
+    extraHeaders: Record<string, string> = {}
+): Promise<MCPResponse> {
     const response = await fetch(url, {
         method: 'POST',
         headers: {
             'content-type': 'application/json',
             // The spec requires both types on POST; the transport answers 406 without them.
             accept: 'application/json, text/event-stream',
-            authorization: 'Bearer 1'
+            authorization: 'Bearer 1',
+            ...extraHeaders
         },
         body: JSON.stringify(payload)
     })
@@ -886,6 +1021,32 @@ async function mcpPost(url: string, payload: Record<string, unknown>): Promise<M
         sessionId: response.headers.get('mcp-session-id'),
         body: parseMCPBody(await response.text())
     }
+}
+
+// POSTs with an explicit Host header and resolves with the status
+function postWithHost(url: string, host: string, payload: Record<string, unknown>): Promise<number> {
+    const body = JSON.stringify(payload)
+
+    return new Promise((resolve, reject) => {
+        const request = httpRequest(
+            url,
+            {
+                method: 'POST',
+                headers: {
+                    host,
+                    'content-type': 'application/json',
+                    'content-length': Buffer.byteLength(body),
+                    accept: 'application/json, text/event-stream'
+                }
+            },
+            response => {
+                response.resume()
+                resolve(response.statusCode ?? 0)
+            }
+        )
+        request.on('error', reject)
+        request.end(body)
+    })
 }
 
 // The transport replies over SSE unless JSON-only mode is enabled, so the JSON-RPC payload

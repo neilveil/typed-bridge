@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import compression from 'compression'
-import cors from 'cors'
+import cors, { CorsOptions } from 'cors'
 import express, { Application, NextFunction, Request, Response } from 'express'
 import { Server } from 'http'
 import _path from 'path'
@@ -8,21 +8,28 @@ import { tbConfig } from '..'
 import { bodyErrorStatus, toPublicError } from '../error'
 import { getOwn, printStartLogs, printStopLogs } from '../helpers'
 import { runMiddlewares } from '../middleware'
-import { mountMCP } from '../mcp'
+import { MCPOptions, mountMCPEndpoint } from '../mcp'
 import { Bridge, BridgeEntries, ToolMode } from '../tools'
 
-interface CreateBridgeOptions {
+export type CreateBridgeOptions = {
     entries?: BridgeEntries
-    // How the MCP server presents tools. 'on_demand' (default) exposes the 3 meta-tools;
-    // 'attach_all' lists every visible entry as its own tool.
+    // The MCP endpoint: `true` mounts it at '<path>/mcp', a string mounts it at that exact
+    // path, and an object configures it (its `path` is relative to the bridge path). Needs
+    // `entries`.
+    mcp?: boolean | string | MCPOptions
+    // 4.x's place for the MCP tool mode, still honoured. Set `mcp.toolMode` instead.
     toolMode?: ToolMode
-    mcp?: boolean | string
     // Largest request body accepted on HTTP and MCP, in body-parser's format ('4mb', '500kb')
     // or bytes. Larger bodies get a 413.
     bodyLimit?: string | number
+    // Passed to cors(). WWW-Authenticate and Mcp-Protocol-Version are always exposed, so a
+    // browser-based MCP client can read the auth challenge and the negotiated version.
+    cors?: CorsOptions
 }
 
 const DEFAULT_BODY_LIMIT = '4mb'
+
+const MCP_EXPOSED_HEADERS = ['WWW-Authenticate', 'Mcp-Protocol-Version']
 
 let shutdownCallback = () => {}
 
@@ -36,20 +43,23 @@ export const createBridge = (
 ): { app: Application; server: Server } => {
     const app = express()
 
+    // Resolved first, so a misconfiguration fails at startup rather than on the first request
+    const mcpMount = resolveMCPMount(path, options)
+    const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT
+    const bodyLimitBytes = toBytes(bodyLimit)
+
     // cors
-    app.use(cors())
+    app.use(cors(withMCPExposedHeaders(options?.cors)))
 
     // Compression
     app.use(compression())
 
     // Body parser
-    const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT
     app.use(express.json({ limit: bodyLimit }))
     app.use(express.urlencoded({ extended: true, limit: bodyLimit }))
 
     // A bad body on the MCP path is answered by the MCP endpoint itself, as JSON-RPC
-    const mcpPath = options?.mcp ? resolveMCPPath(path, options.mcp) : null
-    app.use(handleBodyError(mcpPath))
+    app.use(handleBodyError(mcpMount?.path ?? null))
 
     // Typed bridge middleware
     let requestId = 0
@@ -116,7 +126,7 @@ export const createBridge = (
     })
 
     // MCP endpoint
-    if (mcpPath && options?.entries) mountMCP(app, bridge, options.entries, mcpPath, options.toolMode || 'on_demand')
+    if (mcpMount) mountMCPEndpoint(app, bridge, mcpMount.entries, mcpMount.path, mcpMount.options, bodyLimitBytes)
 
     app.use(path, bridgeHandler(bridge))
 
@@ -198,8 +208,57 @@ const bridgeHandler =
         }
     }
 
-const resolveMCPPath = (bridgePath: string, mcp: boolean | string): string =>
-    typeof mcp === 'string' ? mcp : _path.join(bridgePath, 'mcp')
+type MCPMount = { path: string; entries: BridgeEntries; options: MCPOptions }
+
+// Where the MCP endpoint goes and how it is configured, from any of the `mcp` shorthands
+function resolveMCPMount(bridgePath: string, options?: CreateBridgeOptions): MCPMount | null {
+    const mcp = options?.mcp
+    if (!mcp) return null
+
+    // Silently skipping the mount left apps without an MCP endpoint and no hint why
+    if (!options.entries) throw new Error('createBridge: `mcp` needs `entries` to know which tools to serve.')
+
+    const legacyToolMode = options.toolMode
+
+    if (mcp === true)
+        return {
+            path: _path.posix.join(bridgePath, 'mcp'),
+            entries: options.entries,
+            options: { toolMode: legacyToolMode }
+        }
+
+    if (typeof mcp === 'string') return { path: mcp, entries: options.entries, options: { toolMode: legacyToolMode } }
+
+    return {
+        path: _path.posix.join(bridgePath, mcp.path ?? '/mcp'),
+        entries: options.entries,
+        options: { ...mcp, toolMode: mcp.toolMode ?? legacyToolMode }
+    }
+}
+
+const withMCPExposedHeaders = (corsOptions: CorsOptions = {}): CorsOptions => {
+    const appHeaders = corsOptions.exposedHeaders ?? []
+
+    return {
+        ...corsOptions,
+        exposedHeaders: [
+            ...(typeof appHeaders === 'string' ? appHeaders.split(',') : appHeaders),
+            ...MCP_EXPOSED_HEADERS
+        ]
+    }
+}
+
+// The body limit in bytes, for the MCP handler's own bound. Accepts body-parser's format.
+const BYTE_UNITS: Record<string, number> = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3 }
+
+function toBytes(limit: string | number): number {
+    if (typeof limit === 'number') return limit
+
+    const match = /^\s*(\d+(?:\.\d+)?)\s*(b|kb|mb|gb)?\s*$/i.exec(limit)
+    if (!match) throw new Error(`createBridge: invalid bodyLimit "${limit}". Use bytes or a size like '4mb'.`)
+
+    return Math.floor(Number(match[1]) * BYTE_UNITS[(match[2] || 'b').toLowerCase()])
+}
 
 // Body-parser failures the caller can fix: malformed JSON (400) and an oversized body (413).
 // Everything else body-parser raises (unsupported charset or encoding, an aborted upload)

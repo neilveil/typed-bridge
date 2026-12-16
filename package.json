@@ -13,6 +13,9 @@
     "author": "neilveil",
     "repository": "neilveil/typed-bridge",
     "license": "MIT",
+    "engines": {
+        "node": ">=22.12.0"
+    },
     "scripts": {
         "start": "tsx src/index.ts",
         "dist": "rimraf dist && tsc",
@@ -29,7 +32,9 @@
         "typed-bridge": "./dist/scripts/cli.js"
     },
     "dependencies": {
-        "@modelcontextprotocol/sdk": "^1.29.0",
+        "@modelcontextprotocol/express": "^2.0.2",
+        "@modelcontextprotocol/node": "^2.1.2",
+        "@modelcontextprotocol/server": "^2.5.0",
         "chalk": "^5.4.1",
         "commander": "^13.1.0",
         "compression": "^1.8.0",
@@ -43,6 +48,7 @@
     },
     "devDependencies": {
         "@eslint/js": "^9.25.0",
+        "@modelcontextprotocol/client": "^2.5.0",
         "@types/compression": "^1.7.5",
         "@types/cors": "^2.8.17",
         "@types/express": "^5.0.1",

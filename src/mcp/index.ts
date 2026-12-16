@@ -1,10 +1,22 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
-import { IncomingHttpHeaders } from 'node:http'
 import { join } from 'node:path'
-import { Application, NextFunction, Request, Response } from 'express'
-import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { Application, NextFunction, Request, RequestHandler, Response } from 'express'
+import { hostHeaderValidation, originValidation } from '@modelcontextprotocol/express'
+import { toNodeHandler } from '@modelcontextprotocol/node'
+import {
+    CacheHint,
+    CallToolResult,
+    createMcpHandler,
+    Icon,
+    Implementation,
+    ProtocolError,
+    ProtocolErrorCode,
+    Server,
+    Tool
+} from '@modelcontextprotocol/server'
+import { config } from '../config'
+import { bodyErrorStatus, BridgeError } from '../error'
 import {
     Bridge,
     BridgeEntries,
@@ -12,18 +24,46 @@ import {
     handleToolCall,
     isEntryVisible,
     scriptToolDefs,
-    toToolInputSchema,
-    ToolMode
+    ToolMode,
+    ToolNotFoundError,
+    toToolInputSchema
 } from '../tools'
-import { config } from '../config'
-import { bodyErrorStatus, BridgeError } from '../error'
 
-// JSON-RPC error codes used for failures we answer at the transport layer, before any Server
-// sees the request. -32000 is the spec's "implementation-defined server error" slot.
-const METHOD_NOT_ALLOWED = -32000
+/**
+ * The MCP endpoint's options: `createBridge`'s `mcp` object, and `mountMCP`'s last argument.
+ */
+export type MCPOptions = {
+    // Where the endpoint is served. Under `createBridge` it is relative to the bridge path
+    // ('/mcp' → '/bridge/mcp'); `mountMCP` mounts it as given. Default '/mcp'.
+    path?: string
+    // serverInfo returned in `initialize` and `server/discover`. Default 'typed-bridge' and
+    // typed-bridge's own version.
+    name?: string
+    version?: string
+    title?: string
+    icons?: Icon[]
+    // How to use this server, returned in `initialize` and `server/discover`
+    instructions?: string
+    // 'on_demand' lists the discovery meta-tools; 'attach_all' lists every visible entry
+    toolMode?: ToolMode
+    // This server's own hostnames. Set, a request whose Host is not listed gets a 403.
+    allowedHosts?: string[]
+    // Origins allowed to call this server from a browser ('https://app.example.com'). Set, a
+    // request from an unlisted Origin gets a 403; a request with no Origin still passes.
+    allowedOrigins?: string[]
+}
+
+// JSON-RPC error codes for failures answered before any Server sees the request. -32000 is
+// the spec's "implementation-defined server error" slot, which the SDK also uses for a 413.
 const PARSE_ERROR = -32700
-const INVALID_REQUEST = -32600
-const INTERNAL_ERROR = -32603
+const BODY_TOO_LARGE = -32000
+
+// The tool list only changes on deploy, so a client may reuse it for a while. 'private':
+// it is fetched with the caller's own credentials, so no shared cache should keep it.
+const TOOLS_LIST_CACHE_HINT: CacheHint = { ttlMs: 300_000, cacheScope: 'private' }
+
+// The SDK's own default ceiling, used when the app sets no body limit of its own
+export const DEFAULT_MCP_BODY_LIMIT_BYTES = 4 * 1024 * 1024
 
 // The package's own version, shown to MCP clients in the initialize handshake. Resolved relative
 // to this file so the same path works from src (tsx) and from the published dist build.
@@ -31,144 +71,169 @@ const { version: packageVersion } = JSON.parse(readFileSync(join(__dirname, '../
     version: string
 }
 
-export function mountMCP(
+// The Express request being served, for the duration of its MCP call. The SDK hands tool
+// handlers a web-standard Request it built itself; the middleware chain needs the real one.
+const expressRequestStore = new AsyncLocalStorage<Request>()
+
+/**
+ * Mount an MCP endpoint on an existing Express app. `options.path` is mounted as given
+ * (default '/mcp'). Bodies the app's parser already read are reused; otherwise the endpoint
+ * reads the request itself, up to 4 MB.
+ */
+export function mountMCP(app: Application, bridge: Bridge, entries: BridgeEntries, options: MCPOptions = {}): void {
+    mountMCPEndpoint(app, bridge, entries, options.path ?? '/mcp', options, DEFAULT_MCP_BODY_LIMIT_BYTES)
+}
+
+// The shared mount behind `mountMCP` and `createBridge`. `mountPath` is absolute, and
+// `maxBodyBytes` follows the app's body limit so both bounds agree.
+export function mountMCPEndpoint(
     app: Application,
     bridge: Bridge,
     entries: BridgeEntries,
-    path: string = '/mcp',
-    toolMode: ToolMode = 'on_demand'
+    mountPath: string,
+    options: MCPOptions,
+    maxBodyBytes: number
 ): void {
-    // Stateless: every POST carries everything needed to serve it, so it gets its own Server and
-    // transport, both disposed once the response closes. Nothing is retained between requests —
-    // memory scales with in-flight requests, not with connected clients.
-    //
-    // A single shared Server is not an option: the SDK's Protocol.connect() throws when the
-    // Server is already bound to a transport ("use a separate Protocol instance per
-    // connection"), so concurrent requests would collide on it.
-    //
-    // A body the app's parser refused never reaches the handler; answer it in JSON-RPC, which
-    // is all an MCP client can read.
-    app.use(path, handleMCPBodyError)
-
-    app.post(path, async (req: Request, res: Response) => {
-        const server = createMCPServer(bridge, entries, req.headers, toolMode)
-        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
-
-        // The SDK routes send failures here and drops them when no handler is set. They matter
-        // most when a client hangs up mid-call: the tool handler still finishes, its response
-        // send then fails, and this is the only trace of it.
-        server.onerror = error => {
-            if (config.logs.error) console.error('MCP | transport error ::', error)
-        }
-
-        // Registered before handleRequest so cleanup is wired even if the response finishes
-        // immediately, and so an SSE stream is torn down only once the client goes away.
-        // Closing the Server closes the transport with it (Protocol.close), so this covers both.
-        res.on('close', () => {
-            server.close().catch(() => {})
-        })
-
-        try {
-            await server.connect(transport)
-            await transport.handleRequest(req, res, req.body)
-        } catch (error: unknown) {
-            // A throw here means the request never reached the JSON-RPC layer, so the transport
-            // has not written anything. The cause is ours, not the caller's, and this route
-            // answers before any auth middleware — so log it in full and return a fixed message
-            // rather than leaking internals to an unauthenticated caller.
-            if (config.logs.error) console.error('MCP | request failed ::', error)
-
-            // Mid-stream failures can't carry an error payload anymore — end the response so the
-            // client isn't left hanging and the close cleanup above fires right away.
-            if (!res.headersSent) res.status(500).json(jsonRpcError(INTERNAL_ERROR, 'Internal server error'))
-            else res.end()
-        }
-    })
-
-    // Stateless mode has no standalone stream to open and no session to tear down, so the
-    // spec's GET (server-initiated SSE) and DELETE (session teardown) verbs have nothing to do.
-    // RFC 7231 requires a 405 to advertise what the resource does accept.
-    const methodNotAllowed = (_req: Request, res: Response) => {
-        res.set('Allow', 'POST').status(405).json(jsonRpcError(METHOD_NOT_ALLOWED, 'Method not allowed'))
+    // Stateless: every request is served by a throwaway Server built by this factory, so any
+    // instance of the app can answer any request and nothing is retained between them.
+    // `legacy: 'stateless'` serves 2025-era clients the same way, next to 2026-07-28 traffic.
+    const onerror = (error: Error) => {
+        if (config.logs.error) console.error('MCP | request failed ::', error)
     }
 
-    app.get(path, methodNotAllowed)
-    app.delete(path, methodNotAllowed)
+    const handler = createMcpHandler(() => createMCPServer(bridge, entries, options), {
+        legacy: 'stateless',
+        maxRequestBodySize: maxBodyBytes,
+        onerror
+    })
+    const nodeHandler = toNodeHandler(handler, { maxRequestBodySize: maxBodyBytes, onerror })
+
+    // `express.json()` has already drained the request stream, so the parsed body is handed
+    // over as-is. The handler ignores Express's `next`.
+    const serve = (req: Request, res: Response) => expressRequestStore.run(req, () => nodeHandler(req, res, req.body))
+
+    // A body the app's parser refused never reaches the handler; answer it in JSON-RPC, which
+    // is all an MCP client can read.
+    app.use(mountPath, handleMCPBodyError)
+
+    app.all(mountPath, ...requestGuards(options), serve)
 }
 
-// One Server per request. `headers` is the request's own header set — it drives the middleware
-// chain that builds the handler context, and never changes for the life of this instance.
-function createMCPServer(
-    bridge: Bridge,
-    entries: BridgeEntries,
-    headers: IncomingHttpHeaders,
-    toolMode: ToolMode = 'on_demand'
-): Server {
-    const server = new Server({ name: 'typed-bridge', version: packageVersion }, { capabilities: { tools: {} } })
+// DNS-rebinding and cross-site protection, each off until the app names what it trusts
+function requestGuards(options: MCPOptions): RequestHandler[] {
+    const guards: RequestHandler[] = []
 
-    server.setRequestHandler(ListToolsRequestSchema, async () => {
-        // on_demand: hand the model the meta-tools and let it discover the rest
-        if (toolMode === 'on_demand') return { tools: metaToolsForMCP() }
+    if (options.allowedHosts) guards.push(hostHeaderValidation(options.allowedHosts))
+    if (options.allowedOrigins) guards.push(originValidation(options.allowedOrigins.map(toOriginHostname)))
 
-        // attach_all: one tool per entry visible to MCP (respects `mcp: false`)
-        const tools = Object.entries(entries)
-            .filter(([, entry]) => isEntryVisible(entry, 'mcp'))
-            .map(([name, entry]) => ({
-                name,
-                description: entry.description,
-                inputSchema: toToolInputSchema(entry.args)
-            }))
+    return guards
+}
 
-        // tool_script rides along in attach_all too. The output cap applies to these entries
-        // exactly as it does in on_demand, and the sandbox is the only way past it.
-        const scriptTools = scriptToolDefs('mcp', 'attach_all').map(tool => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.parameters
-        }))
+// The SDK compares origins by hostname only, port-agnostic. Apps think in origins
+// ('https://app.example.com'), so convert; a `<scheme>://*` wildcard passes through as is.
+function toOriginHostname(origin: string): string {
+    if (/^[a-z][a-z0-9+.-]*:\/\/\*$/.test(origin)) return origin
 
-        return { tools: [...tools, ...scriptTools] }
+    try {
+        return new URL(origin).hostname
+    } catch {
+        return origin.toLowerCase()
+    }
+}
+
+// One Server per request. Built from the low-level `Server` rather than `McpServer`, because
+// `McpServer.registerTool` would validate our generated JSON Schema a second time.
+function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOptions): Server {
+    const toolMode = options.toolMode || 'on_demand'
+
+    const server = new Server(serverInfo(options), {
+        capabilities: { tools: {} },
+        instructions: options.instructions,
+        cacheHints: { 'tools/list': TOOLS_LIST_CACHE_HINT }
     })
 
-    server.setRequestHandler(CallToolRequestSchema, async request => {
+    server.setRequestHandler('tools/list', async () => ({ tools: listTools(entries, toolMode) }))
+
+    server.setRequestHandler('tools/call', async request => {
         const { name, arguments: args } = request.params
+        const req = expressRequestStore.getStore()
 
         try {
             // Mode-agnostic dispatch: meta-tool names run discovery, anything else runs the
-            // entry directly. The client's forwarded headers drive the middleware chain, which
-            // builds the handler context. Visibility (`mcp: false`) and the output limit are
+            // entry directly. The client's headers drive the middleware chain, which builds
+            // the handler context. Visibility (`mcp: false`) and the output limit are
             // enforced inside.
             const result = await handleToolCall(
                 bridge,
                 entries,
-                { name, arguments: (args as Record<string, unknown>) || {} },
-                { surface: 'mcp', headers }
+                { name, arguments: args || {} },
+                { surface: 'mcp', headers: req?.headers }
             )
 
-            return { content: [{ type: 'text' as const, text: JSON.stringify(result) ?? '' }] }
+            return { content: [{ type: 'text', text: JSON.stringify(result) ?? '' }] }
         } catch (error: unknown) {
-            // Surface the error as JSON so the model knows *why* a call was denied (e.g. an
-            // auth middleware's message and status) instead of seeing an opaque stop.
-            // handleToolCall has already filtered it to what a caller may see.
-            const { message, status } = error instanceof BridgeError ? error : new BridgeError(String(error), 500)
-            return {
-                content: [{ type: 'text' as const, text: JSON.stringify({ error: message, status }) }],
-                isError: true
-            }
+            // Calling a tool that doesn't exist is a protocol error, not a failed tool run
+            if (error instanceof ToolNotFoundError && error.toolName === name)
+                throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message)
+
+            return toolErrorResult(error)
         }
     })
 
     return server
 }
 
+// Leaves out what the app didn't set, so clients see no empty fields
+function serverInfo(options: MCPOptions): Implementation {
+    return {
+        name: options.name ?? 'typed-bridge',
+        version: options.version ?? packageVersion,
+        ...(options.title ? { title: options.title } : {}),
+        ...(options.icons ? { icons: options.icons } : {})
+    }
+}
+
+function listTools(entries: BridgeEntries, toolMode: ToolMode): Tool[] {
+    // on_demand: hand the model the meta-tools and let it discover the rest
+    if (toolMode === 'on_demand') return metaToolsForMCP()
+
+    // attach_all: one tool per entry visible to MCP (respects `mcp: false`)
+    const tools: Tool[] = Object.entries(entries)
+        .filter(([, entry]) => isEntryVisible(entry, 'mcp'))
+        .map(([name, entry]) => ({
+            name,
+            description: entry.description,
+            inputSchema: toToolInputSchema(entry.args)
+        }))
+
+    // tool_script rides along in attach_all too. The output cap applies to these entries
+    // exactly as it does in on_demand, and the sandbox is the only way past it.
+    const scriptTools: Tool[] = scriptToolDefs('mcp', 'attach_all').map(tool => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.parameters
+    }))
+
+    return [...tools, ...scriptTools]
+}
+
+// The error as JSON, so the model knows *why* a call was denied (e.g. an auth middleware's
+// message and status) instead of seeing an opaque stop. handleToolCall has already filtered
+// it down to what a caller may see.
+function toolErrorResult(error: unknown): CallToolResult {
+    const { message, status } = error instanceof BridgeError ? error : new BridgeError(String(error), 500)
+
+    return { content: [{ type: 'text', text: JSON.stringify({ error: message, status }) }], isError: true }
+}
+
 // The meta-tools, shaped for MCP's { name, description, inputSchema } listing. Uses the 'mcp'
 // surface so tool_script is only listed when enabled for MCP.
-const metaToolsForMCP = () =>
+const metaToolsForMCP = (): Tool[] =>
     (
         getMetaTools({ format: 'json-schema', surface: 'mcp' }) as {
             name: string
             description: string
-            parameters: unknown
+            parameters: Tool['inputSchema']
         }[]
     ).map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.parameters }))
 
@@ -178,7 +243,7 @@ const handleMCPBodyError = (error: unknown, _req: Request, res: Response, next: 
 
     const rpcError =
         status === 413
-            ? jsonRpcError(INVALID_REQUEST, 'Request body too large')
+            ? jsonRpcError(BODY_TOO_LARGE, 'Request body too large')
             : jsonRpcError(PARSE_ERROR, 'Parse error')
 
     res.status(status).json(rpcError)

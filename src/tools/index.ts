@@ -59,7 +59,18 @@ export function isEntryVisible(entry: BridgeEntry | undefined, surface: ToolSurf
 // The entry registered under `name`, never an inherited member
 export const getEntry = (entries: BridgeEntries, name: string): BridgeEntry | undefined => getOwn(entries, name)
 
-export const toolNotFound = (name: string): BridgeError => new BridgeError(`Tool not found: ${name}`, 404)
+// Names the tool that was asked for, so a surface can tell a call to a tool that doesn't
+// exist (a protocol error on MCP) from a missing tool named inside tool_use or a script
+export class ToolNotFoundError extends BridgeError {
+    readonly toolName: string
+
+    constructor(toolName: string) {
+        super(`Tool not found: ${toolName}`, 404)
+        this.toolName = toolName
+    }
+}
+
+export const toolNotFound = (name: string): ToolNotFoundError => new ToolNotFoundError(name)
 
 export interface ToLLMToolsOptions {
     format?: LLMToolFormat
@@ -300,8 +311,11 @@ export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) 
 type MetaToolDef = {
     name: string
     description: string
-    parameters: { type: 'object'; properties: Record<string, unknown>; required?: string[] }
+    parameters: { type: 'object'; properties: Record<string, JSONValue>; required?: string[] }
 }
+
+// Plain JSON, which is all a tool schema may contain on any surface
+type JSONValue = string | number | boolean | null | JSONValue[] | { [key: string]: JSONValue }
 
 export function getMetaTools(options?: { format?: LLMToolFormat; surface?: ToolSurface }): unknown[] {
     const format = options?.format || 'openai'
