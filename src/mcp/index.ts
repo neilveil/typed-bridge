@@ -92,6 +92,10 @@ const expressRequestStore = new AsyncLocalStorage<Request>()
  * ahead of this call sets the limit; otherwise the endpoint reads the request itself, up to 256 KB.
  */
 export function mountMCP(app: Application, bridge: Bridge, entries: BridgeEntries, options: MCPOptions = {}): void {
+    // 4.x took the path here. A string has no `path`, so it would mount at '/mcp' without a word.
+    if (typeof options !== 'object' || options === null)
+        throw new Error('mountMCP: pass { path, toolMode } instead of a path string')
+
     const mountPath = options.path ?? '/mcp'
 
     if (options.auth) mountMCPAuth(app, mountPath, options)
@@ -121,7 +125,10 @@ export function mountMCPEndpoint(
         if (config.logs.error) console.error('MCP | request failed ::', error)
     }
 
-    const handler = createMcpHandler(() => createMCPServer(bridge, entries, options), {
+    // Entries never change, so their tools are built once. on_demand lists none of them.
+    const entryTools = options.toolMode === 'on_demand' ? [] : listEntryTools(entries)
+
+    const handler = createMcpHandler(() => createMCPServer(bridge, entries, options, entryTools), {
         legacy: 'stateless',
         maxRequestBodySize: maxBodyBytes,
         onerror
@@ -173,7 +180,7 @@ function toOriginHostname(origin: string): string {
 
 // One Server per request. Built from the low-level `Server` rather than `McpServer`, because
 // `McpServer.registerTool` would validate our generated JSON Schema a second time.
-function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOptions): Server {
+function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOptions, entryTools: Tool[]): Server {
     const toolMode = options.toolMode || 'attach_all'
 
     const server = new Server(serverInfo(options), {
@@ -182,7 +189,10 @@ function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOpt
         cacheHints: { 'tools/list': TOOLS_LIST_CACHE_HINT }
     })
 
-    server.setRequestHandler('tools/list', async () => ({ tools: listTools(entries, toolMode) }))
+    // The meta-tools follow tbConfig, which may still change, so they are worked out per request
+    server.setRequestHandler('tools/list', async () => ({
+        tools: [...entryTools, ...metaToolDefs('mcp', toolMode).map(toMCPTool)]
+    }))
 
     server.setRequestHandler('tools/call', async (request, ctx) => {
         const { name, arguments: args } = request.params
@@ -245,20 +255,19 @@ function serverInfo(options: MCPOptions): Implementation {
     }
 }
 
-function listTools(entries: BridgeEntries, toolMode: ToolMode): Tool[] {
-    const metaTools = metaToolDefs('mcp', toolMode).map(toMCPTool)
-
-    // on_demand: hand the model the meta-tools and let it discover the rest
-    if (toolMode === 'on_demand') return metaTools
-
-    // attach_all: one tool per entry visible to MCP (respects `mcp: false`), plus tool_script
-    // when enabled. The output cap applies to these entries exactly as it does in on_demand,
-    // and the sandbox is the only way past it.
-    const entryTools = Object.entries(entries)
+// One tool per entry visible to MCP (respects `mcp: false`). One schema that can't be converted
+// would fail the whole list for every client, so it stops startup instead.
+function listEntryTools(entries: BridgeEntries): Tool[] {
+    return Object.entries(entries)
         .filter(([, entry]) => isEntryVisible(entry, 'mcp'))
-        .map(([key, entry]) => entryToMCPTool(key, entry))
-
-    return [...entryTools, ...metaTools]
+        .map(([key, entry]) => {
+            try {
+                return entryToMCPTool(key, entry)
+            } catch (error: unknown) {
+                const reason = error instanceof Error ? error.message : String(error)
+                throw new Error(`Entry "${key}" can't be listed as an MCP tool: ${reason}`, { cause: error })
+            }
+        })
 }
 
 // Fields the app didn't set are left out rather than sent empty

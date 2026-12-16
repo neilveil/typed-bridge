@@ -655,6 +655,8 @@ async function main() {
 
     await runIdentityTests()
 
+    await runMountTests()
+
     await runResourceServerTests()
 
     // --- MCP transport: stateless, no sessions ---
@@ -2277,6 +2279,100 @@ const stubAuth = (overrides: Partial<MCPAuth> = {}): MCPAuth => ({
         req.headers.authorization === 'Bearer hdb_static' ? { subject: 'service-bot' } : null,
     ...overrides
 })
+
+// --- Mounting: what stops startup, and what is worked out once ---
+
+async function runMountTests() {
+    console.log('\n--- Mounting the MCP endpoint ---\n')
+
+    const mount = (options: unknown, mountEntries: Parameters<typeof defineBridge>[0] = identityEntries) => {
+        const app = express()
+        mountMCP(app, defineBridge(mountEntries), mountEntries, options as MCPOptions)
+        return app
+    }
+
+    const mountErrorOf = (...args: Parameters<typeof mount>): unknown => {
+        try {
+            mount(...args)
+        } catch (error: unknown) {
+            return error
+        }
+        return undefined
+    }
+
+    await test('the 4.x call with a path string is refused, not mounted at /mcp', () => {
+        for (const options of ['/custom', null]) {
+            const error = mountErrorOf(options)
+            assert(
+                error instanceof Error &&
+                    error.message === 'mountMCP: pass { path, toolMode } instead of a path string',
+                `${options}: got ${String(error)}`
+            )
+        }
+    })
+
+    // z.toJSONSchema reads a catch value by calling it, and this one needs a real failure
+    const failingCatch = z.number().catch(ctx => ctx.issues[0].path.length)
+
+    await test('a schema that cannot be listed stops startup, and the error names its entry', () => {
+        const badSchemas = {
+            args: defineEntry({ args: z.object({ size: failingCatch }), res: z.any(), handler: async () => 1 }),
+            res: defineEntry({ res: z.object({ size: failingCatch }), handler: async () => ({ size: 1 }) })
+        }
+
+        for (const [side, entry] of Object.entries(badSchemas)) {
+            const error = mountErrorOf({}, { 'report.get': entry })
+            assert(error instanceof Error && error.message.includes('"report.get"'), `${side}: got ${String(error)}`)
+            assert(error.cause instanceof Error, `${side}: expected the conversion error in cause`)
+        }
+
+        // Nothing is listed here, so the entry stays callable
+        const hidden = { 'report.get': { ...badSchemas.args, mcp: false } }
+        assert(mountErrorOf({}, hidden) === undefined, 'A hidden entry stopped startup')
+        assert(
+            mountErrorOf({ toolMode: 'on_demand' }, { 'report.get': badSchemas.args }) === undefined,
+            'on_demand lists no entry, but startup stopped'
+        )
+    })
+
+    await test('entries are converted once, while tool_script still follows tbConfig', async () => {
+        let conversions = 0
+        const countedCatch = z.number().catch(() => {
+            conversions++
+            return 0
+        })
+        const { server, url } = await startMCPServer(
+            { toolMode: 'attach_all' },
+            {
+                'report.get': defineEntry({
+                    args: z.object({ size: countedCatch }),
+                    res: z.object({ size: countedCatch }),
+                    handler: async () => ({ size: 1 })
+                })
+            }
+        )
+
+        try {
+            const listNames = async () => {
+                const response = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+                return (response.body?.result?.tools ?? []).map(tool => tool.name).join()
+            }
+
+            const atStartup = conversions
+            assert(atStartup > 0, 'Expected the entry to be converted at startup')
+            assert((await listNames()) === 'report_get', `Listed ${await listNames()}`)
+            await callTool(url, 'report_get', { size: 1 })
+            assert(conversions === atStartup, `Converted ${conversions - atStartup} more times while serving`)
+
+            await withScript(async () => {
+                const names = await listNames()
+                assert(names === 'report_get,tool_script', `Listed ${names} once tool_script was on`)
+            })
+        } finally {
+            server.close()
+        }
+    })
+}
 
 const metadataUrlOf = (resourcePath: string) => `${PUBLIC_URL}/.well-known/oauth-protected-resource${resourcePath}`
 
