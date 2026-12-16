@@ -1,4 +1,4 @@
-import { z, defineEntry } from '../../..'
+import { defineEntry, notFound, z } from '../../..'
 import * as context from '../context'
 
 const productSchema = z.object({
@@ -26,7 +26,7 @@ export const fetch = defineEntry({
     res: productSchema,
     handler: async (args, _ctx: context.user) => {
         const product = products.find(p => p.id === args.id)
-        if (!product) throw new Error(`Product with ID ${args.id} not found`)
+        if (!product) throw notFound(`Product with ID ${args.id} not found`)
 
         return product
     }

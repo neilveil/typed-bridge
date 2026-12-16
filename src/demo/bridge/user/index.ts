@@ -83,7 +83,7 @@ export const update = defineEntry({
     res: userSchema,
     handler: async (args, _ctx: context.user) => {
         const user = users.find(u => u.id === args.id)
-        if (!user) throw new Error(`User with ID ${args.id} not found`)
+        if (!user) throw notFound(`User with ID ${args.id} not found`)
 
         if (args.name) user.name = args.name
         if (args.email) user.email = args.email
@@ -104,7 +104,7 @@ export const remove = defineEntry({
     mcp: false,
     handler: async (args, _ctx: context.admin) => {
         const index = users.findIndex(u => u.id === args.id)
-        if (index === -1) throw new Error(`User with ID ${args.id} not found`)
+        if (index === -1) throw notFound(`User with ID ${args.id} not found`)
 
         users.splice(index, 1)
         return { success: true }

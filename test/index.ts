@@ -279,6 +279,81 @@ const main = async () => {
         assert((await statusOfCall('unhandled')) === 500, 'expected 500')
     })
 
+    console.log('\n--- error text ---\n')
+
+    const callRaw = (entry: string, body: string) =>
+        globalThis.fetch(`http://localhost:8080/bridge/${entry}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer 123' },
+            body
+        })
+
+    await test('an unhandled throw returns "Internal server error", never the real message', async () => {
+        const response = await callRaw('user.refuse', JSON.stringify({ as: 'unhandled' }))
+        const text = await response.text()
+        assert(response.status === 500, `Expected 500, got ${response.status}`)
+        assert(JSON.parse(text).error === 'Internal server error', `Leaked or wrong text: ${text}`)
+    })
+
+    await test('a BridgeError keeps its text and status', async () => {
+        const response = await callRaw('user.refuse', JSON.stringify({ as: 'forbidden' }))
+        const body = (await response.json()) as { error: string }
+        assert(response.status === 403, `Expected 403, got ${response.status}`)
+        assert(body.error === 'Not yours', `Expected "Not yours", got "${body.error}"`)
+    })
+
+    await test('a validation error stays readable plain text', async () => {
+        const response = await callRaw('user.fetch', JSON.stringify({ id: 0 }))
+        const text = await response.text()
+        assert(response.status === 400, `Expected 400, got ${response.status}`)
+        assert(text.startsWith('id: '), `Expected "id: …", got "${text}"`)
+    })
+
+    console.log('\n--- prototype names ---\n')
+
+    // An inherited Object.prototype member used to resolve as a handler: `constructor` ran
+    // `Object(args)` and echoed the request body back with a 200.
+    for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+        await test(`POST /bridge/${name} is a 404, not an inherited function`, async () => {
+            const response = await callRaw(name, JSON.stringify({ echo: true }))
+            assert(response.status === 404, `Expected 404, got ${response.status}`)
+        })
+    }
+
+    console.log('\n--- body limit ---\n')
+
+    await test('a 150 KB body is accepted (the 4.x limit was 100 KB)', async () => {
+        const response = await callRaw('order.primitives', JSON.stringify({ key: 'x'.repeat(150 * 1024) }))
+        assert(response.status === 200, `Expected 200, got ${response.status}`)
+    })
+
+    await test('a body over the 4 MB default gets 413', async () => {
+        const response = await callRaw('order.primitives', JSON.stringify({ key: 'x'.repeat(5 * 1024 * 1024) }))
+        assert(response.status === 413, `Expected 413, got ${response.status}`)
+    })
+
+    await test('malformed JSON on the MCP path gets a JSON-RPC parse error, not plain text', async () => {
+        const response = await globalThis.fetch('http://localhost:8080/bridge/mcp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+            body: '{"jsonrpc": "2.0", "id": 1,'
+        })
+        const body = (await response.json()) as { jsonrpc?: string; error?: { code: number } }
+        assert(response.status === 400, `Expected 400, got ${response.status}`)
+        assert(body.jsonrpc === '2.0' && body.error?.code === -32700, `Expected a -32700 error, got ${JSON.stringify(body)}`)
+    })
+
+    await test('an oversized body on the MCP path gets 413 as JSON-RPC', async () => {
+        const response = await globalThis.fetch('http://localhost:8080/bridge/mcp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { pad: 'x'.repeat(5 * 1024 * 1024) } })
+        })
+        const body = (await response.json()) as { jsonrpc?: string; error?: { code: number } }
+        assert(response.status === 413, `Expected 413, got ${response.status}`)
+        assert(body.jsonrpc === '2.0' && !!body.error, `Expected a JSON-RPC error, got ${JSON.stringify(body)}`)
+    })
+
     // Summary
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
     process.exit(failed > 0 ? 1 : 0)

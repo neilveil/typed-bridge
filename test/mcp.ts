@@ -12,12 +12,24 @@
  */
 
 import express from 'express'
+import { Server } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { z } from 'zod'
+import { createBridge } from '../src/bridge'
 import { config } from '../src/config'
+import { BridgeError } from '../src/error'
 import { mountMCP } from '../src/mcp'
 import { createMiddleware } from '../src/middleware'
-import { defineBridge, getTools, handleToolCall, toolSearch, ToolMode } from '../src/tools'
+import {
+    defineBridge,
+    defineEntry,
+    getTools,
+    handleToolCall,
+    toolSearch,
+    ToolMode,
+    toToolInputSchema
+} from '../src/tools'
 import { entries } from '../src/demo/bridge'
 // Side-effect import: registers the demo's auth middleware (user.* / product.* / order.*),
 // which now runs on tool calls — mirrors how the real server wires it in demo/index.ts.
@@ -35,7 +47,12 @@ type MCPResponse = {
     status: number
     sessionId: string | null
     body?: {
-        result?: { tools?: { name: string }[]; serverInfo?: { version?: string } }
+        result?: {
+            tools?: { name: string }[]
+            serverInfo?: { version?: string }
+            content?: { type: string; text: string }[]
+            isError?: boolean
+        }
         error?: { code: number; message: string }
     }
 }
@@ -508,11 +525,55 @@ async function main() {
         assert(seenKey === 'product.list', `Expected req.path-derived key "product.list", got "${seenKey}"`)
     })
 
+    await runSafetyAndSchemaTests()
+
     // --- MCP transport: stateless, no sessions ---
 
     console.log('\n--- MCP transport (stateless) ---\n')
 
     const { server: httpServer, url } = await startMCPServer()
+
+    // An inherited Object.prototype member used to resolve as an entry: `constructor` ran
+    // `Object(args)` and echoed the arguments back as a successful result.
+    await test('tools/call with a prototype name is "Tool not found", not an inherited function', async () => {
+        for (const name of PROTOTYPE_NAMES) {
+            const response = await mcpPost(url, {
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: { name, arguments: {} }
+            })
+            assert(response.body?.result?.isError === true, `${name}: expected a tool error`)
+            assert(
+                toolErrorOf(response).error === `Tool not found: ${name}`,
+                `${name}: got ${response.body?.result?.content?.[0]?.text}`
+            )
+        }
+    })
+
+    await test('an unhandled throw reaches an MCP client as "Internal server error" with status 500', async () => {
+        const response = await mcpPost(url, {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'user.refuse', arguments: { as: 'unhandled' } }
+        })
+        const toolError = toolErrorOf(response)
+        assert(toolError.error === 'Internal server error', `Leaked or wrong text: ${toolError.error}`)
+        assert(toolError.status === 500, `Expected status 500, got ${toolError.status}`)
+    })
+
+    await test('a BridgeError reaches an MCP client with its own text and status', async () => {
+        const response = await mcpPost(url, {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'user.refuse', arguments: { as: 'forbidden' } }
+        })
+        const toolError = toolErrorOf(response)
+        assert(toolError.error === 'Not yours', `Expected "Not yours", got ${toolError.error}`)
+        assert(toolError.status === 403, `Expected status 403, got ${toolError.status}`)
+    })
 
     await test('POST lists tools with no session handshake', async () => {
         const response = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
@@ -605,6 +666,191 @@ async function main() {
 
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
     process.exit(failed > 0 ? 1 : 0)
+}
+
+// --- Phase 1: entry lookup, listed schemas, date args, error policy, blocked requests ---
+
+const PROTOTYPE_NAMES = ['constructor', 'toString', '__proto__', 'hasOwnProperty']
+
+// Entries exercising argument shapes the demo doesn't have. `shape.area` takes a union root;
+// `event.schedule` takes dates, which JSON can only carry as strings.
+const shapeEntries = {
+    'shape.area': defineEntry({
+        description: 'Area of a circle or a square',
+        args: z.union([z.object({ radius: z.number() }), z.object({ side: z.number() })]),
+        res: z.object({ area: z.number() }),
+        handler: async args => ({ area: 'radius' in args ? Math.PI * args.radius ** 2 : args.side ** 2 })
+    }),
+    'event.schedule': defineEntry({
+        description: 'Schedule an event',
+        args: z.object({ at: z.date(), reminders: z.array(z.date()).optional() }),
+        res: z.object({ year: z.number(), reminderCount: z.number() }),
+        // getUTCFullYear throws on a string, so a passing call proves the handler got a Date
+        handler: async args => ({ year: args.at.getUTCFullYear(), reminderCount: args.reminders?.length ?? 0 })
+    })
+}
+const shapeBridge = defineBridge(shapeEntries)
+
+async function runSafetyAndSchemaTests() {
+    console.log('\n--- Entry lookup, schemas, error policy ---\n')
+
+    await test('a prototype name is never callable as a direct tool call', async () => {
+        for (const name of PROTOTYPE_NAMES)
+            await expectReject(
+                () => handleToolCall(bridge, entries, { name, arguments: {} }, { context: ctx, headers }),
+                `Tool not found: ${name}`
+            )
+    })
+
+    await test('a prototype name is never callable or describable through tool_use / tool_describe', async () => {
+        for (const name of PROTOTYPE_NAMES) {
+            await expectReject(
+                () =>
+                    handleToolCall(
+                        bridge,
+                        entries,
+                        { name: 'tool_use', arguments: { name, arguments: {} } },
+                        { context: ctx, headers }
+                    ),
+                `Tool not found: ${name}`
+            )
+            await expectReject(
+                () => handleToolCall(bridge, entries, { name: 'tool_describe', arguments: { name } }),
+                `Tool not found: ${name}`
+            )
+        }
+    })
+
+    await test('defineBridge returns a handler table with no inherited members', () => {
+        assert(Object.getPrototypeOf(bridge) === null, 'The bridge should be built on Object.create(null)')
+    })
+
+    await test('a .default() field is optional in the listed schema', () => {
+        const tools = getTools(entries, { toolMode: 'attach_all', format: 'json-schema' }) as {
+            name: string
+            parameters: { properties: { shippingAddress: { required?: string[] } } }
+        }[]
+        const orderCreate = tools.find(tool => tool.name === 'order.create')
+        const required = orderCreate?.parameters.properties.shippingAddress.required || []
+        assert(required.includes('street'), `Expected "street" to stay required, got ${required.join(', ')}`)
+        assert(!required.includes('country'), 'A .default() field must not be listed as required')
+    })
+
+    await test('a union args root is listed as an object with anyOf, not as a no-args tool', () => {
+        const schema = toToolInputSchema(shapeEntries['shape.area'].args) as { type: string; anyOf?: unknown[] }
+        assert(schema.type === 'object', `Expected type "object", got ${schema.type}`)
+        assert(schema.anyOf?.length === 2, `Expected 2 anyOf branches, got ${schema.anyOf?.length}`)
+    })
+
+    await test('a union args entry is callable with either branch', async () => {
+        const square = (await handleToolCall(shapeBridge, shapeEntries, {
+            name: 'shape.area',
+            arguments: { side: 3 }
+        })) as { area: number }
+        assert(square.area === 9, `Expected area 9, got ${square.area}`)
+    })
+
+    await test('a z.date() arg accepts an ISO string, nested in an array too', async () => {
+        const result = (await handleToolCall(shapeBridge, shapeEntries, {
+            name: 'event.schedule',
+            arguments: { at: '2026-03-01T10:00:00Z', reminders: ['2026-02-28T09:00:00.000Z', '2026-02-27'] }
+        })) as { year: number; reminderCount: number }
+        assert(result.year === 2026, `Expected year 2026, got ${result.year}`)
+        assert(result.reminderCount === 2, `Expected 2 reminders, got ${result.reminderCount}`)
+    })
+
+    await test('a z.date() arg still rejects a string that is not an ISO date', async () => {
+        await expectReject(
+            () =>
+                handleToolCall(shapeBridge, shapeEntries, {
+                    name: 'event.schedule',
+                    arguments: { at: 'next tuesday' }
+                }),
+            'at: '
+        )
+    })
+
+    await test('an unhandled throw becomes "Internal server error" with status 500', async () => {
+        const error = await rejectionOf(() =>
+            handleToolCall(bridge, entries, { name: 'user.refuse', arguments: { as: 'unhandled' } }, { headers })
+        )
+        assert(error instanceof BridgeError, 'Expected a BridgeError')
+        assert(error.message === 'Internal server error', `Leaked the real message: "${error.message}"`)
+        assert(error.status === 500, `Expected status 500, got ${error.status}`)
+    })
+
+    await test('a BridgeError keeps its text and status on a tool call', async () => {
+        const error = await rejectionOf(() =>
+            handleToolCall(bridge, entries, { name: 'user.refuse', arguments: { as: 'notFound' } }, { headers })
+        )
+        assert(error instanceof BridgeError, 'Expected a BridgeError')
+        assert(error.message === 'Nothing here', `Expected "Nothing here", got "${error.message}"`)
+        assert(error.status === 404, `Expected status 404, got ${error.status}`)
+    })
+
+    await test('a validation error is flattened to "path: message" with status 400', async () => {
+        const error = await rejectionOf(() =>
+            handleToolCall(bridge, entries, { name: 'user.fetch', arguments: { id: 0 } }, { headers })
+        )
+        assert(error instanceof BridgeError, 'Expected a BridgeError')
+        assert(error.message.startsWith('id: '), `Expected "id: …", got "${error.message}"`)
+        assert(!error.message.includes('"code"'), `Raw issue JSON leaked: ${error.message}`)
+        assert(error.status === 400, `Expected status 400, got ${error.status}`)
+    })
+
+    await test('a middleware that blocks without responding gets a 403 instead of hanging', async () => {
+        const silentEntries = {
+            'silent.block': defineEntry({ res: z.object({ ok: z.boolean() }), handler: async () => ({ ok: true }) })
+        }
+        createMiddleware('silent.block', async () => ({ next: false }))
+
+        const { server, origin } = await startBridgeServer(defineBridge(silentEntries), silentEntries)
+        try {
+            const response = await fetch(`${origin}/bridge/silent.block`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: '{}',
+                signal: AbortSignal.timeout(3000)
+            })
+            assert(response.status === 403, `Expected 403, got ${response.status}`)
+        } finally {
+            server.close()
+        }
+    })
+}
+
+// The error a call rejected with, or a failure if it resolved
+async function rejectionOf(fn: () => Promise<unknown>): Promise<unknown> {
+    try {
+        await fn()
+    } catch (error: unknown) {
+        return error
+    }
+    throw new Error('Expected a rejection, but the call resolved successfully')
+}
+
+// The JSON a tools/call error carries in its text content
+function toolErrorOf(response: MCPResponse): { error?: string; status?: number } {
+    const text = response.body?.result?.content?.[0]?.text || '{}'
+    return JSON.parse(text)
+}
+
+// A full createBridge app on an OS-assigned port, with request logs off so test output stays readable
+async function startBridgeServer(
+    testBridge: ReturnType<typeof defineBridge>,
+    testEntries: Parameters<typeof defineBridge>[0],
+    mcp?: boolean
+): Promise<{ server: Server; origin: string }> {
+    config.logs.request = false
+    config.logs.response = false
+
+    const { server } = createBridge(testBridge, 0, '/bridge', { entries: testEntries, mcp })
+    if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()))
+
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Expected an assigned TCP port')
+
+    return { server, origin: `http://127.0.0.1:${address.port}` }
 }
 
 // Boots a bare express app carrying only the MCP endpoint, on an OS-assigned port so parallel

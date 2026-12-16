@@ -6,7 +6,8 @@ import tseslint from 'typescript-eslint'
 export default [
   // typedBridge.ts is a locally generated client — its eslint-disable header is meant for
   // consumer repos, so linting it here only produces unused-directive noise.
-  { ignores: ['dist/**', 'typedBridge.ts'] },
+  // .tmp/ is gitignored scratch, never shipped code.
+  { ignores: ['dist/**', 'typedBridge.ts', '.tmp/**'] },
   { files: ['**/*.{js,mjs,cjs,ts}'] },
   { languageOptions: { globals: globals.browser } },
   pluginJs.configs.recommended,

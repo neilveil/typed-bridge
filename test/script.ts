@@ -220,6 +220,28 @@ async function main() {
         )
     })
 
+    // An inherited Object.prototype member used to resolve as an entry, so `constructor`
+    // ran `Object(args)` from inside the sandbox.
+    await test('callTool cannot reach an inherited prototype member by name', async () => {
+        for (const name of ['constructor', 'toString', '__proto__'])
+            await expectReject(
+                () => runScriptTool(`return await callTool('${name}', {})`, { surface: 'mcp' }),
+                `Tool not found: ${name}`
+            )
+    })
+
+    await test('an internal error inside callTool reaches the script as "Internal server error"', async () => {
+        const message = (await runScriptTool(`
+            try {
+                await callTool('user.refuse', { as: 'unhandled' })
+                return 'no rejection'
+            } catch (error) {
+                return error.message
+            }
+        `)) as string
+        assert(message === 'Internal server error', `Leaked or wrong text: "${message}"`)
+    })
+
     await test('callTool is denied by auth middleware when headers are missing', async () => {
         await expectReject(
             () => runScriptTool(`return await callTool('user.fetch', { id: 1 })`, { headers: {} }),

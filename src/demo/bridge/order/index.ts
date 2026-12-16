@@ -1,4 +1,4 @@
-import { z, defineEntry } from '../../..'
+import { defineEntry, notFound, z } from '../../..'
 import * as context from '../context'
 
 // --- Reusable schemas ---
@@ -104,7 +104,7 @@ export const fetch = defineEntry({
     res: orderSchema,
     handler: async (args, _ctx: context.user) => {
         const order = orders.find(o => o.id === args.id)
-        if (!order) throw new Error(`Order with ID ${args.id} not found`)
+        if (!order) throw notFound(`Order with ID ${args.id} not found`)
 
         return order
     }
@@ -127,7 +127,7 @@ export const update = defineEntry({
     }),
     handler: async (args, _ctx: context.user) => {
         const order = orders.find(o => o.id === args.id)
-        if (!order) throw new Error(`Order with ID ${args.id} not found`)
+        if (!order) throw notFound(`Order with ID ${args.id} not found`)
 
         if (args.status) order.status = args.status
         if (args.shippingAddress) order.shippingAddress = args.shippingAddress
@@ -225,7 +225,7 @@ export const tag = defineEntry({
     }),
     handler: async (args, _ctx: context.user) => {
         const order = orders.find(o => o.id === args.orderId)
-        if (!order) throw new Error(`Order with ID ${args.orderId} not found`)
+        if (!order) throw notFound(`Order with ID ${args.orderId} not found`)
 
         const tags = orderTags.get(args.orderId) || []
         tags.push(args.tag)

@@ -1,7 +1,17 @@
 import { IncomingHttpHeaders } from 'node:http'
-import { getQuickJS, QuickJSContext, QuickJSDeferredPromise, QuickJSWASMModule } from 'quickjs-emscripten'
+import { errors, getQuickJS, QuickJSContext, QuickJSDeferredPromise, QuickJSWASMModule } from 'quickjs-emscripten'
 import { config } from '../config'
-import { Bridge, BridgeEntries, isEntryVisible, toolUse, ToolSurface } from '.'
+import { BridgeError } from '../error'
+import {
+    Bridge,
+    BridgeEntries,
+    getEntry,
+    isEntryVisible,
+    toolNotFound,
+    toolUse,
+    toPublicToolError,
+    ToolSurface
+} from '.'
 
 export type RunScriptContext = {
     context?: unknown
@@ -39,7 +49,8 @@ export async function runScript(
     code: unknown,
     ctx: RunScriptContext
 ): Promise<unknown> {
-    if (typeof code !== 'string' || !code.trim()) throw new Error('tool_script requires a non-empty "code" string')
+    if (typeof code !== 'string' || !code.trim())
+        throw new BridgeError('tool_script requires a non-empty "code" string')
 
     const { timeoutMs, memoryBytes } = config.script
 
@@ -84,6 +95,8 @@ export async function runScript(
         valueHandle.dispose()
 
         return value
+    } catch (error: unknown) {
+        throw toGuestError(error, timeoutMs)
     } finally {
         // Dispose any callTool deferreds the script left unsettled (fire-and-forget calls) so
         // the context can be freed without tripping QuickJS's "runtime freed with live handles"
@@ -147,7 +160,8 @@ function installCallTool(
                     // `catch (error) { error.message }` works inside the sandbox. Recovering
                     // from a failed call is the whole point of rejecting one (the call budget
                     // relies on it), and a string rejection makes `.message` undefined.
-                    const message = error instanceof Error ? error.message : String(error)
+                    // Filtered like any tool error: the script sees what a direct call would.
+                    const message = toPublicToolError(name, error).message
                     const errorHandle = vm.newError(message)
                     deferred.reject(errorHandle)
                     errorHandle.dispose()
@@ -179,18 +193,42 @@ async function runToolCall(
     budget.toolCalls++
 
     if (maxToolCalls > 0 && budget.toolCalls > maxToolCalls)
-        throw new Error(
+        throw new BridgeError(
             `Script exceeded maxToolCalls (${maxToolCalls}). Batch or narrow the work, then return what you have.`
         )
 
-    if (!isEntryVisible(entries[name], ctx.surface)) throw new Error(`Tool not found: ${name}`)
+    const entry = getEntry(entries, name)
+    if (!entry || !isEntryVisible(entry, ctx.surface)) throw toolNotFound(name)
 
     let args: unknown
     try {
         args = argsJson ? JSON.parse(argsJson) : {}
     } catch {
-        throw new Error(`callTool("${name}") received invalid JSON arguments`)
+        throw new BridgeError(`callTool("${name}") received invalid JSON arguments`)
     }
 
     return toolUse(bridge, name, args, ctx.context, ctx.headers, { enforceLimit: false })
 }
+
+// An error raised inside the sandbox: a syntax error, a throw in the script, a callTool
+// rejection the script didn't catch, or the interrupt at the deadline. Everything the guest can
+// see is already public (the model's own code, and tool results and errors that passed the
+// policy), so its text goes back to the model as a refusal it can act on.
+function toGuestError(error: unknown, timeoutMs: number): unknown {
+    if (!(error instanceof errors.QuickJSUnwrapError)) return error
+
+    const guestError: unknown = error.cause
+    const name = isNamedError(guestError) ? guestError.name : ''
+    const message = isNamedError(guestError) ? guestError.message : error.message
+
+    if (name === 'InternalError' && message === 'interrupted')
+        return new BridgeError(`Script timed out after ${timeoutMs} ms`)
+
+    return new BridgeError(name && name !== 'Error' ? `${name}: ${message}` : message)
+}
+
+const isNamedError = (value: unknown): value is { name: string; message: string } =>
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, 'name') === 'string' &&
+    typeof Reflect.get(value, 'message') === 'string'

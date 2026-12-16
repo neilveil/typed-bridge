@@ -1,5 +1,6 @@
 import { IncomingHttpHeaders } from 'node:http'
 import { Request, Response } from 'express'
+import { BridgeError } from '../error'
 import { getPatternSpecificity, matchesPattern } from '../helpers'
 
 export type Middleware = {
@@ -41,16 +42,21 @@ export const runMiddlewares = async (
 
 // A stand-in for the Express response on tool surfaces (MCP / LLM), which have no real
 // HTTP response. A middleware that blocks with `res.status(code).send(msg)` (or `.json`)
-// throws a plain Error carrying that message — so the surface can report *why* access was
-// denied (the message) back to the model, instead of a meaningless silent stop. The status
-// code is irrelevant off HTTP, so it's ignored.
+// throws a BridgeError carrying that message and status — so the surface can report *why*
+// access was denied back to the model, instead of a meaningless silent stop. A denial with no
+// status set reads as 403, since the middleware refused the call.
 const createToolRes = (): Response => {
+    let status = 403
+
     const fail = (body: unknown) => {
-        throw new Error(typeof body === 'string' ? body : JSON.stringify(body))
+        throw new BridgeError(typeof body === 'string' ? body : JSON.stringify(body), status)
     }
 
     const res: any = {
-        status: () => res,
+        status: (code: number) => {
+            status = code
+            return res
+        },
         send: fail,
         json: fail,
         setHeader: () => res,
@@ -66,10 +72,7 @@ const createToolRes = (): Response => {
 // MCP can forward nothing else, so middlewares must rely on headers/path alone.
 // Blocking via `res.status().send()` throws (caught by the caller and returned as JSON);
 // a bare `{ next: false }` with no response throws a generic error so access is still denied.
-export const runMiddlewaresForTool = async (
-    name: string,
-    headers?: IncomingHttpHeaders
-): Promise<any> => {
+export const runMiddlewaresForTool = async (name: string, headers?: IncomingHttpHeaders): Promise<any> => {
     // `path` mirrors HTTP's last-segment convention: on HTTP `req.path` is `/bridge/user.fetch`
     // and handlers do `.split('/').pop()`; here it's the bare entry name, which pops to itself.
     const req = { headers: headers || {}, path: name } as Request
@@ -77,7 +80,7 @@ export const runMiddlewaresForTool = async (
 
     const { blocked, context } = await runMiddlewares(name, req, res)
 
-    if (blocked) throw new Error('Access denied')
+    if (blocked) throw new BridgeError('Access denied', 403)
 
     return context
 }

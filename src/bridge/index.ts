@@ -1,12 +1,12 @@
 import chalk from 'chalk'
 import compression from 'compression'
 import cors from 'cors'
-import express, { Application, Request, Response } from 'express'
+import express, { Application, NextFunction, Request, Response } from 'express'
 import { Server } from 'http'
 import _path from 'path'
 import { tbConfig } from '..'
-import { statusOf } from '../error'
-import { printStartLogs, printStopLogs } from '../helpers'
+import { bodyErrorStatus, toPublicError } from '../error'
+import { getOwn, printStartLogs, printStopLogs } from '../helpers'
 import { runMiddlewares } from '../middleware'
 import { mountMCP } from '../mcp'
 import { Bridge, BridgeEntries, ToolMode } from '../tools'
@@ -17,7 +17,12 @@ interface CreateBridgeOptions {
     // 'attach_all' lists every visible entry as its own tool.
     toolMode?: ToolMode
     mcp?: boolean | string
+    // Largest request body accepted on HTTP and MCP, in body-parser's format ('4mb', '500kb')
+    // or bytes. Larger bodies get a 413.
+    bodyLimit?: string | number
 }
+
+const DEFAULT_BODY_LIMIT = '4mb'
 
 let shutdownCallback = () => {}
 
@@ -38,8 +43,13 @@ export const createBridge = (
     app.use(compression())
 
     // Body parser
-    app.use(express.json())
-    app.use(express.urlencoded({ extended: true }))
+    const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT
+    app.use(express.json({ limit: bodyLimit }))
+    app.use(express.urlencoded({ extended: true, limit: bodyLimit }))
+
+    // A bad body on the MCP path is answered by the MCP endpoint itself, as JSON-RPC
+    const mcpPath = options?.mcp ? resolveMCPPath(path, options.mcp) : null
+    app.use(handleBodyError(mcpPath))
 
     // Typed bridge middleware
     let requestId = 0
@@ -89,13 +99,6 @@ export const createBridge = (
         next()
     })
 
-    // Handle invalid json in post request
-    app.use((error: any, req: any, res: any, next: any) => {
-        if (error?.type === 'entity.parse.failed') {
-            res.status(400).send('Can not parse request!')
-        } else next()
-    })
-
     // Custom responseDelay
     if (tbConfig.responseDelay)
         app.use((req, res, next) => {
@@ -113,10 +116,7 @@ export const createBridge = (
     })
 
     // MCP endpoint
-    if (options?.mcp && options?.entries) {
-        const mcpPath = typeof options.mcp === 'string' ? options.mcp : _path.join(path, 'mcp')
-        mountMCP(app, bridge, options.entries, mcpPath, options.toolMode || 'on_demand')
-    }
+    if (mcpPath && options?.entries) mountMCP(app, bridge, options.entries, mcpPath, options.toolMode || 'on_demand')
 
     app.use(path, bridgeHandler(bridge))
 
@@ -152,7 +152,7 @@ const bridgeHandler =
 
             if (!path) throw new Error('Bridge not found!')
 
-            const serverFunction = bridge[path]
+            const serverFunction = getOwn(bridge, path)
             if (!serverFunction) {
                 const error = 'Bridge not found: ' + path
                 if (tbConfig.logs.error) console.error(error)
@@ -161,7 +161,12 @@ const bridgeHandler =
 
             const { blocked, context: middlewareContext } = await runMiddlewares(path, req, res)
 
-            if (blocked) return
+            // A middleware that blocks without writing a response would leave the request
+            // hanging until the client gives up
+            if (blocked) {
+                if (!res.headersSent) res.status(403).json({ error: 'Access denied' })
+                return
+            }
 
             context = middlewareContext
 
@@ -172,26 +177,43 @@ const bridgeHandler =
             if (tbConfig.logs.argsOnError) console.error(`ARGS | ${id} ::`, JSON.stringify(args, null, 2))
             if (tbConfig.logs.contextOnError) console.error(`CONTEXT | ${id} ::`, JSON.stringify(context, null, 2))
 
-            if (Array.isArray(error.issues) && error.issues.length) {
-                const keyPath = error.issues[0].path.join('/')
-                const errorMessage = (keyPath ? keyPath + ': ' : '') + error.issues[0].message
-                return res.status(400).send(errorMessage)
+            const publicError = toPublicError(error)
+
+            // A real fault: logged in full here, and the caller sees only the fixed message
+            if (publicError.kind === 'internal') {
+                if (tbConfig.logs.error) console.error(`ERROR | ${id} ::`, error)
+
+                return res.status(publicError.status).json({ error: publicError.message })
             }
 
-            // A refusal the handler chose — not found, forbidden, invalid.
-            // Logged as one line rather than a stack trace: it is expected
-            // behaviour, and burying real faults under it is how error logs
-            // stop being read.
-            const status = statusOf(error)
+            // A refusal the handler chose — not found, forbidden, invalid — or a validation
+            // failure. Logged as one line rather than a stack trace: it is expected
+            // behaviour, and burying real faults under it is how error logs stop being read.
+            if (tbConfig.logs.error) console.error(`REFUSED | ${id} :: ${publicError.status} ${publicError.message}`)
 
-            if (status) {
-                if (tbConfig.logs.error) console.error(`REFUSED | ${id} :: ${status} ${error.message}`)
+            // Validation failures stay plain text, as they always have on HTTP
+            if (publicError.kind === 'validation') return res.status(400).send(publicError.message)
 
-                return res.status(status).json({ error: error.message })
-            }
-
-            if (tbConfig.logs.error) console.error(`ERROR | ${id} ::`, error)
-
-            return res.status(500).json({ error: error.message })
+            return res.status(publicError.status).json({ error: publicError.message })
         }
     }
+
+const resolveMCPPath = (bridgePath: string, mcp: boolean | string): string =>
+    typeof mcp === 'string' ? mcp : _path.join(bridgePath, 'mcp')
+
+// Body-parser failures the caller can fix: malformed JSON (400) and an oversized body (413).
+// Everything else body-parser raises (unsupported charset or encoding, an aborted upload)
+// carries its own status, so it goes on to Express's error handler. Requests under the MCP
+// path are left to the MCP endpoint, which answers in JSON-RPC.
+const handleBodyError =
+    (mcpPath: string | null) =>
+    (error: unknown, req: Request, res: Response, next: NextFunction): void => {
+        const status = bodyErrorStatus(error)
+
+        if (!status || (mcpPath && isUnderPath(req.path, mcpPath))) return next(error)
+
+        res.status(status).send(status === 413 ? 'Request body too large!' : 'Can not parse request!')
+    }
+
+const isUnderPath = (requestPath: string, basePath: string): boolean =>
+    requestPath === basePath || requestPath.startsWith(basePath.endsWith('/') ? basePath : basePath + '/')

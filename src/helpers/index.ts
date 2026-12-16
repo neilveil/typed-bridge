@@ -39,6 +39,12 @@ export const printStopLogs = () => {
     console.log(seperator)
 }
 
+// Entry tables are plain objects keyed by caller-supplied names. A bare `record[name]` also
+// finds inherited members, so `constructor` or `toString` would resolve to Object.prototype's
+// functions and run as if they were entries.
+export const getOwn = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
+    Object.hasOwn(record, key) ? record[key] : undefined
+
 export const getPatternSpecificity = (pattern: string): number => {
     return pattern.split('.').reduce((score, part) => score + (part === '*' ? 1 : 2), 0)
 }

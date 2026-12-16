@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { IncomingHttpHeaders } from 'node:http'
 import { join } from 'node:path'
-import { Application, Request, Response } from 'express'
+import { Application, NextFunction, Request, Response } from 'express'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
@@ -16,10 +16,13 @@ import {
     ToolMode
 } from '../tools'
 import { config } from '../config'
+import { bodyErrorStatus, BridgeError } from '../error'
 
 // JSON-RPC error codes used for failures we answer at the transport layer, before any Server
 // sees the request. -32000 is the spec's "implementation-defined server error" slot.
 const METHOD_NOT_ALLOWED = -32000
+const PARSE_ERROR = -32700
+const INVALID_REQUEST = -32600
 const INTERNAL_ERROR = -32603
 
 // The package's own version, shown to MCP clients in the initialize handshake. Resolved relative
@@ -42,6 +45,11 @@ export function mountMCP(
     // A single shared Server is not an option: the SDK's Protocol.connect() throws when the
     // Server is already bound to a transport ("use a separate Protocol instance per
     // connection"), so concurrent requests would collide on it.
+    //
+    // A body the app's parser refused never reaches the handler; answer it in JSON-RPC, which
+    // is all an MCP client can read.
+    app.use(path, handleMCPBodyError)
+
     app.post(path, async (req: Request, res: Response) => {
         const server = createMCPServer(bridge, entries, req.headers, toolMode)
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
@@ -139,10 +147,14 @@ function createMCPServer(
 
             return { content: [{ type: 'text' as const, text: JSON.stringify(result) ?? '' }] }
         } catch (error: unknown) {
-            // Surface the error message as JSON so the model knows *why* a call was denied
-            // (e.g. an auth middleware's message) instead of seeing an opaque stop.
-            const message = error instanceof Error ? error.message : String(error)
-            return { content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }], isError: true }
+            // Surface the error as JSON so the model knows *why* a call was denied (e.g. an
+            // auth middleware's message and status) instead of seeing an opaque stop.
+            // handleToolCall has already filtered it to what a caller may see.
+            const { message, status } = error instanceof BridgeError ? error : new BridgeError(String(error), 500)
+            return {
+                content: [{ type: 'text' as const, text: JSON.stringify({ error: message, status }) }],
+                isError: true
+            }
         }
     })
 
@@ -159,6 +171,18 @@ const metaToolsForMCP = () =>
             parameters: unknown
         }[]
     ).map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.parameters }))
+
+const handleMCPBodyError = (error: unknown, _req: Request, res: Response, next: NextFunction): void => {
+    const status = bodyErrorStatus(error)
+    if (!status) return next(error)
+
+    const rpcError =
+        status === 413
+            ? jsonRpcError(INVALID_REQUEST, 'Request body too large')
+            : jsonRpcError(PARSE_ERROR, 'Parse error')
+
+    res.status(status).json(rpcError)
+}
 
 const jsonRpcError = (code: number, message: string) => ({
     jsonrpc: '2.0',

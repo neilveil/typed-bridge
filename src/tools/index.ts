@@ -1,6 +1,8 @@
 import { IncomingHttpHeaders } from 'node:http'
 import { z } from 'zod'
 import { config } from '../config'
+import { BridgeError, toPublicError } from '../error'
+import { getOwn } from '../helpers'
 import { runMiddlewaresForTool } from '../middleware'
 import { runScript } from './script'
 
@@ -46,11 +48,18 @@ export function isToolMode(value: string): value is ToolMode {
 // Which visibility flag governs a given surface
 export type ToolSurface = 'llm' | 'mcp'
 
-// An entry is exposed to a surface unless it explicitly opts out via its flag.
+// An entry is exposed to a surface unless it explicitly opts out via its flag. Anything that
+// isn't shaped like an entry (an inherited Object.prototype member reached by name) is not
+// an entry at all, so it is never visible.
 export function isEntryVisible(entry: BridgeEntry | undefined, surface: ToolSurface): boolean {
-    if (!entry) return false
+    if (typeof entry?.handler !== 'function') return false
     return surface === 'mcp' ? entry.mcp !== false : entry.llm !== false
 }
+
+// The entry registered under `name`, never an inherited member
+export const getEntry = (entries: BridgeEntries, name: string): BridgeEntry | undefined => getOwn(entries, name)
+
+export const toolNotFound = (name: string): BridgeError => new BridgeError(`Tool not found: ${name}`, 404)
 
 export interface ToLLMToolsOptions {
     format?: LLMToolFormat
@@ -79,7 +88,8 @@ export interface ToolCall {
 }
 
 export function defineBridge<T extends BridgeEntries>(entries: T): ExtractHandlers<T> {
-    const bridge: any = {}
+    // No prototype, so a lookup by a caller-supplied name can only ever find a registered handler
+    const bridge: Bridge = Object.create(null)
 
     for (const [key, entry] of Object.entries(entries)) {
         // Reserved: these names drive the on_demand discovery flow. An entry using one
@@ -87,12 +97,68 @@ export function defineBridge<T extends BridgeEntries>(entries: T): ExtractHandle
         if (isMetaToolName(key)) throw new Error(`Entry name "${key}" is reserved for a meta-tool — rename the entry.`)
 
         bridge[key] = async (...handlerArgs: any[]) => {
-            if (entry.args) handlerArgs[0] = entry.args.parse(handlerArgs[0])
+            if (entry.args) handlerArgs[0] = parseArgs(entry.args, handlerArgs[0])
             return entry.handler(...handlerArgs)
         }
     }
 
-    return bridge
+    // The mapped handler type can't be derived from a loop, so the compiler needs telling
+    return bridge as ExtractHandlers<T>
+}
+
+// JSON has no date type, so a `z.date()` arg can only arrive as a string over HTTP, MCP or an
+// LLM tool call, and the listed schema promises an ISO 8601 string. Honour that promise: on a
+// failed parse, convert each ISO string Zod refused as "expected date", then parse once more.
+// The second parse throws the real error if anything else is still wrong.
+function parseArgs(schema: z.ZodType, input: unknown): unknown {
+    const firstPass = schema.safeParse(input)
+    if (firstPass.success) return firstPass.data
+
+    const converted = convertDateStrings(input, firstPass.error.issues)
+    if (converted === input) throw firstPass.error
+
+    return schema.parse(converted)
+}
+
+// What `z.date()` is listed as: a date-time, with or without an offset, or a bare date
+const ISO_DATE_STRING = z.union([z.iso.datetime({ offset: true, local: true }), z.iso.date()])
+
+function convertDateStrings(input: unknown, issues: readonly z.core.$ZodIssue[]): unknown {
+    let converted = input
+
+    for (const issue of issues) {
+        if (issue.code !== 'invalid_type' || issue.expected !== 'date') continue
+
+        const value = valueAt(converted, issue.path)
+        if (!ISO_DATE_STRING.safeParse(value).success) continue
+
+        converted = withValueAt(converted, issue.path, new Date(String(value)))
+    }
+
+    return converted
+}
+
+const isIndexable = (value: unknown): value is Record<PropertyKey, unknown> =>
+    typeof value === 'object' && value !== null
+
+const valueAt = (input: unknown, path: readonly PropertyKey[]): unknown =>
+    path.reduce<unknown>((value, key) => (isIndexable(value) ? Reflect.get(value, key) : undefined), input)
+
+// Copies along the path, so the caller's own args object is never mutated
+function withValueAt(input: unknown, path: readonly PropertyKey[], value: unknown): unknown {
+    if (!path.length) return value
+
+    const [key, ...rest] = path
+
+    if (Array.isArray(input)) {
+        const copy = [...input]
+        copy[Number(key)] = withValueAt(input[Number(key)], rest, value)
+        return copy
+    }
+
+    if (isIndexable(input)) return { ...input, [key]: withValueAt(Reflect.get(input, key), rest, value) }
+
+    return input
 }
 
 /**
@@ -139,15 +205,27 @@ export function defineEntry(entry: any): any {
 
 const NO_ARGS_SCHEMA = { type: 'object' as const, properties: {}, additionalProperties: false as const }
 
+// A tool's args are what the model sends, so they're listed in input mode: a `.default()`
+// field is optional there, as Zod treats it when parsing. MCP requires an object root, so a
+// union of objects is listed as an object constrained by `anyOf` rather than dropped to a
+// no-args tool that can never pass validation.
 export function toToolInputSchema(args?: z.ZodType) {
     if (!args) return { ...NO_ARGS_SCHEMA }
-    const s = schemaToJSONSchema(args)
-    if (!s || s.type !== 'object') return { ...NO_ARGS_SCHEMA }
-    return s
+
+    const jsonSchema = schemaToJSONSchema(args, 'input')
+    if (jsonSchema?.type === 'object') return jsonSchema
+
+    const branches = jsonSchema?.anyOf ?? jsonSchema?.oneOf
+    if (Array.isArray(branches)) return { type: 'object' as const, anyOf: branches }
+
+    return { ...NO_ARGS_SCHEMA }
 }
 
-export function schemaToJSONSchema(schema: z.ZodType) {
+// `io` picks which side of a transform the schema describes: 'input' for what a caller sends
+// (args), 'output' for what a handler returns (res).
+export function schemaToJSONSchema(schema: z.ZodType, io: 'input' | 'output' = 'output') {
     const jsonSchema: any = z.toJSONSchema(schema, {
+        io,
         unrepresentable: 'any',
         override: (ctx: any) => {
             // z.date() is unrepresentable in JSON Schema — emit ISO 8601 string
@@ -401,8 +479,8 @@ export function toolSearch(entries: BridgeEntries, query?: string, surface: Tool
 }
 
 export function toolDescribe(entries: BridgeEntries, name: string, surface: ToolSurface = 'llm') {
-    const entry = entries[name]
-    if (!entry || !isEntryVisible(entry, surface)) throw new Error(`Tool not found: ${name}`)
+    const entry = getEntry(entries, name)
+    if (!entry || !isEntryVisible(entry, surface)) throw toolNotFound(name)
 
     return {
         name,
@@ -435,7 +513,7 @@ export function enforceToolOutputLimit(result: unknown, limitContext?: ToolOutpu
     if (limit > 0 && serialized.length > limit) {
         const subject = limitContext?.fromScript ? 'Script return value' : 'Result'
 
-        throw new Error(
+        throw new BridgeError(
             `${subject} too large (${serialized.length} chars, limit ${limit}). ${describeRecourse(limitContext)}`
         )
     }
@@ -480,8 +558,8 @@ export async function toolUse(
     // `entry` and `surface` are only read to word the cap error; they never gate execution.
     options?: { enforceLimit?: boolean; entry?: BridgeEntry; surface?: ToolSurface }
 ) {
-    const handler = bridge[name]
-    if (!handler) throw new Error(`Tool not found: ${name}`)
+    const handler = getOwn(bridge, name)
+    if (!handler) throw toolNotFound(name)
 
     // Run the same pattern-matched middleware chain as HTTP. The caller-supplied context is
     // the base; middleware-derived context is merged on top (more authoritative, header-derived).
@@ -514,18 +592,15 @@ export async function handleMetaToolCall(
         case 'tool_use': {
             const args = toolCall.arguments as { name: string; arguments?: Record<string, unknown> }
 
-            if (!isEntryVisible(entries[args.name], surface)) throw new Error(`Tool not found: ${args.name}`)
+            const entry = getEntry(entries, args.name)
+            if (!entry || !isEntryVisible(entry, surface)) throw toolNotFound(args.name)
 
-            return toolUse(bridge, args.name, args.arguments || {}, context, headers, {
-                entry: entries[args.name],
-                surface
-            })
+            return toolUse(bridge, args.name, args.arguments || {}, context, headers, { entry, surface })
         }
 
         case 'tool_script': {
             // Respect the same gating as discovery: disabled or off-surface behaves as "not found".
-            if (!config.script.enabled || !config.script.surfaces.includes(surface))
-                throw new Error('Tool not found: tool_script')
+            if (!config.script.enabled || !config.script.surfaces.includes(surface)) throw toolNotFound('tool_script')
 
             // The sandbox runs uncapped internally; only the final return value is limit-checked.
             const value = await runScript(bridge, entries, toolCall.arguments?.code, { context, surface, headers })
@@ -535,9 +610,7 @@ export async function handleMetaToolCall(
         }
 
         default:
-            throw new Error(
-                `Unknown meta-tool: ${toolCall.name}. Expected one of ${META_TOOL_NAMES.map(name => `"${name}"`).join(', ')}.`
-            )
+            throw toolNotFound(toolCall.name)
     }
 }
 
@@ -582,6 +655,19 @@ export async function handleToolCall(
     toolCall: ToolCall,
     options?: HandleToolCallOptions
 ): Promise<unknown> {
+    try {
+        return await dispatchToolCall(bridge, entries, toolCall, options)
+    } catch (error: unknown) {
+        throw toPublicToolError(toolCall.name, error)
+    }
+}
+
+async function dispatchToolCall(
+    bridge: Bridge,
+    entries: BridgeEntries,
+    toolCall: ToolCall,
+    options?: HandleToolCallOptions
+): Promise<unknown> {
     const surface = options?.surface || 'llm'
     const context = options?.context
     const headers = options?.headers
@@ -591,14 +677,23 @@ export async function handleToolCall(
     }
 
     // Direct entry call (attach_all mode): respect per-surface visibility.
-    if (!isEntryVisible(entries[toolCall.name], surface)) throw new Error(`Tool not found: ${toolCall.name}`)
+    const entry = getEntry(entries, toolCall.name)
+    if (!entry || !isEntryVisible(entry, surface)) throw toolNotFound(toolCall.name)
 
     // `toolUse` runs the middleware chain and enforces tbConfig.maxToolOutputChars on the
     // executed result — the only place output is unbounded. Discovery results (tool_search /
     // tool_describe) are deliberately left uncapped, and skip middleware, so a blanket search
     // can never deadlock the model's own recovery path.
-    return toolUse(bridge, toolCall.name, toolCall.arguments || {}, context, headers, {
-        entry: entries[toolCall.name],
-        surface
-    })
+    return toolUse(bridge, toolCall.name, toolCall.arguments || {}, context, headers, { entry, surface })
+}
+
+// What a model sees when a call fails, on MCP and in an app's own LLM loop alike: the text of
+// a refusal or a validation failure, and a fixed message for anything else. The real error is
+// logged here, the one place every AI surface passes through.
+export function toPublicToolError(name: string, error: unknown): BridgeError {
+    const publicError = toPublicError(error)
+
+    if (publicError.kind === 'internal' && config.logs.error) console.error(`TOOL | ${name} ::`, error)
+
+    return error instanceof BridgeError ? error : new BridgeError(publicError.message, publicError.status)
 }
