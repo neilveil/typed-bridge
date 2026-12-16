@@ -11,6 +11,8 @@ import { clientMetadataTestFetch } from './test-fetch'
 // per resource instead, so they are not OIDC scopes.
 export const ENGINE_SCOPES = ['openid', 'offline_access']
 
+const GRANT_TYPES = ['authorization_code', 'refresh_token']
+
 const CLIENT_AUTH_METHODS = ['none', 'client_secret_post', 'client_secret_basic']
 
 // How long a sign-in in progress, and the engine's own browser session, may last
@@ -201,7 +203,7 @@ export function authorizationServerMetadata(provider: Provider, settings: Engine
         jwks_uri: provider.urlFor('jwks'),
         scopes_supported: [...settings.scopes, 'offline_access'],
         response_types_supported: ['code'],
-        grant_types_supported: ['authorization_code', 'refresh_token'],
+        grant_types_supported: GRANT_TYPES,
         code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
         revocation_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
@@ -226,18 +228,27 @@ function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata
     // an open redirect. Signing in a second account doesn't use them.
     delete metadata.post_logout_redirect_uris
 
-    // DCR and CIMD clients default to 'web', where the redirect URI must match exactly. A
-    // client that only redirects to loopback is a local app on a port it picks per run, and
-    // the engine ignores the port only for 'native' clients.
-    const redirectUris = metadata.redirect_uris
-    if (Array.isArray(redirectUris) && redirectUris.length && redirectUris.every(isLoopbackHttp))
-        metadata.application_type = 'native'
+    const redirects = (Array.isArray(metadata.redirect_uris) ? metadata.redirect_uris : []).map(uri =>
+        typeof uri === 'string' ? URL.parse(uri) : null
+    )
+    if (redirects.some(url => url && !isAllowedRedirect(url)))
+        throw new errors.InvalidClientMetadata(
+            'redirect_uris must use https, http on localhost, or an app scheme that contains a period'
+        )
+
+    // DCR and CIMD clients default to 'web', which refuses app schemes and needs the exact port.
+    // Only an app on the user's machine redirects to anything but https, and it picks a port per
+    // run. Cursor lists its app, its website and loopback together and sends no type.
+    if (redirects.some(url => url && url.protocol !== 'https:')) metadata.application_type = 'native'
 
     // The engine fills in ['authorization_code'] when a client names none, which would leave it
-    // without a refresh token and send the user back through sign-in each hour
+    // without a refresh token and send the user back through sign-in each hour. It also refuses a
+    // client over a grant type it lacks; RFC 7591 lets it register the client without that one.
     const grantTypes = metadata.grant_types
-    if (Array.isArray(grantTypes) && !grantTypes.includes('refresh_token'))
-        metadata.grant_types = [...grantTypes, 'refresh_token']
+    if (Array.isArray(grantTypes) && grantTypes.every(type => typeof type === 'string'))
+        metadata.grant_types = grantTypes.includes('authorization_code')
+            ? [...GRANT_TYPES]
+            : [...new Set([...grantTypes, 'refresh_token'])]
 
     // MCP clients ask to register the resource's scopes ('mcp'), which the engine would refuse
     // as unknown OIDC scopes. They are granted per resource, so keep only the engine's own.
@@ -246,6 +257,20 @@ function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata
         if (known.length) metadata.scope = known.join(' ')
         else delete metadata.scope
     }
+}
+
+// Apps whose scheme has no period in it. The host is part of the match: in an editor, it names the
+// extension that receives the code.
+const KNOWN_APPS = ['cursor://anysphere.cursor-mcp', 'claude://claude.ai']
+
+// Where a client may have its codes sent. An app scheme needs a period (RFC 8252 section 8.4): it is
+// then a domain name turned around, which another app has no reason to claim, and never one that a
+// browser or an operating system acts on itself, such as mailto: or search-ms:.
+function isAllowedRedirect(url: URL): boolean {
+    if (url.protocol === 'https:' || isLoopbackHttp(url.href)) return true
+
+    const isApp = url.protocol.includes('.') || KNOWN_APPS.includes(`${url.protocol}//${url.host}`)
+    return isApp && !url.username && !url.password
 }
 
 export function isLoopbackHttp(uri: unknown): boolean {

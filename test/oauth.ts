@@ -377,7 +377,8 @@ const isLoginPage = (url: URL) => url.href.startsWith(`${LOGIN_URL}?`)
 
 const isRedirectUri = (url: URL, redirectUri: string) => {
     const target = new URL(redirectUri)
-    return url.origin === target.origin && url.pathname === target.pathname
+    // Not `origin`, which is 'null' for every app scheme
+    return url.protocol === target.protocol && url.host === target.host && url.pathname === target.pathname
 }
 
 const unescapeHtml = (value: string) =>
@@ -417,6 +418,7 @@ type RequestDetails = {
     clientHost: string | null
     clientVerified: boolean
     redirectHost: string | null
+    redirectScheme: string | null
     scopes: string[]
     accountLabel: string | null
     selectAccount: boolean
@@ -461,8 +463,8 @@ type Registered = {
     application_type?: string
 }
 
-async function register(app: TestApp, metadata: Record<string, unknown> = {}): Promise<Registered> {
-    const response = await fetch(app.metadata.registration_endpoint, {
+const requestRegistration = (app: TestApp, metadata: Record<string, unknown>) =>
+    fetch(app.metadata.registration_endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -472,10 +474,33 @@ async function register(app: TestApp, metadata: Record<string, unknown> = {}): P
             ...metadata
         })
     })
+
+async function register(app: TestApp, metadata: Record<string, unknown> = {}): Promise<Registered> {
+    const response = await requestRegistration(app, metadata)
     const body = await response.json()
     assert(response.status === 201, `Registration failed: ${response.status} ${JSON.stringify(body)}`)
     return body
 }
+
+// Redirects nobody may register: schemes a browser or an operating system handles itself, app
+// schemes another app can claim, and plain http to another machine
+const REFUSED_REDIRECTS = [
+    'mailto:someone@example.test',
+    'search-ms:query=x',
+    'ms-msdt:/id',
+    'javascript:alert(1)',
+    'java\tscript:alert(1)',
+    'file:///etc/passwd',
+    'ftp://example.test/callback',
+    'myapp://callback',
+    'cursor://another.extension/oauth/callback',
+    'cursor://user:pass@anysphere.cursor-mcp/oauth/callback',
+    'claude://claude.ai.example.test/callback',
+    'com.example.app://user@host/callback',
+    'com.example.app:/callback#fragment',
+    'http://plain.example.test/callback',
+    'http://localhost.example.test/callback'
+]
 
 // Wrong types for every client metadata field typed-bridge reads before the engine validates it
 const MALFORMED_METADATA: [string, unknown][] = [
@@ -488,6 +513,7 @@ const MALFORMED_METADATA: [string, unknown][] = [
     ['grant_types', 7],
     ['grant_types', null],
     ['grant_types', [null]],
+    ['grant_types', ['authorization_code', 7]],
     ['scope', 7],
     ['scope', null],
     ['scope', ['mcp']]
@@ -998,6 +1024,84 @@ async function main() {
             assert(tokens.status === 200, `Token request failed: ${JSON.stringify(tokens.body)}`)
             assert(tokens.body.refresh_token, 'No refresh token without offline_access')
             assert(tokens.body.scope === 'mcp', `scope ${tokens.body.scope}`)
+        })
+
+        const CURSOR_APP = 'cursor://anysphere.cursor-mcp/oauth/callback'
+        const CURSOR_WEB = 'https://www.cursor.com/agents/mcp/oauth/callback'
+        const CURSOR_LOOPBACK = 'http://localhost:8787/callback'
+
+        await test('Cursor registers its app, web and loopback redirects together, and signs in through each', async () => {
+            // As Cursor sends it: no application_type
+            const client = await register(app, {
+                client_name: 'Cursor',
+                redirect_uris: [CURSOR_APP, CURSOR_WEB, CURSOR_LOOPBACK]
+            })
+
+            const pages: [string, Pick<RequestDetails, 'redirectHost' | 'redirectScheme' | 'localhostRedirect'>][] = [
+                [CURSOR_APP, { redirectHost: null, redirectScheme: 'cursor', localhostRedirect: false }],
+                [CURSOR_WEB, { redirectHost: 'www.cursor.com', redirectScheme: null, localhostRedirect: false }],
+                // Another port than the registered one: the app takes whichever is free
+                [
+                    'http://localhost:18787/callback',
+                    { redirectHost: 'localhost:18787', redirectScheme: null, localhostRedirect: true }
+                ]
+            ]
+            for (const [redirectUri, expected] of pages) {
+                shownRequests.length = 0
+                const signedIn = await signIn(app, new Browser(), client, 'alice', { redirectUri })
+                const tokens = await exchangeCode(app, client, signedIn)
+                assert(tokens.status === 200, `${redirectUri}: ${JSON.stringify(tokens.body)}`)
+
+                // The page has to say where this sign-in goes, not where the client could also go
+                const { redirectHost, redirectScheme, localhostRedirect } = shownRequests[0]
+                const shown = JSON.stringify({ redirectHost, redirectScheme, localhostRedirect })
+                assert(shown === JSON.stringify(expected), `${redirectUri}: the page was told ${shown}`)
+            }
+        })
+
+        await test('an app scheme is accepted with a period in it, or as one of the two known apps', async () => {
+            for (const redirectUri of [
+                CURSOR_APP,
+                'claude://claude.ai/mcp-auth-callback/sdk',
+                'com.example.app:/oauth2redirect'
+            ])
+                for (const application_type of [undefined, 'web', 'native']) {
+                    const client = await register(app, { redirect_uris: [redirectUri], application_type })
+                    const signedIn = await signIn(app, new Browser(), client, 'alice', { redirectUri })
+                    assert(signedIn.code, `${redirectUri} as ${application_type}: no code`)
+                }
+        })
+
+        await test('every other redirect is refused, whatever application_type says', async () => {
+            const wrong: string[] = []
+            for (const redirectUri of REFUSED_REDIRECTS)
+                for (const application_type of [undefined, 'web', 'native']) {
+                    const response = await requestRegistration(app, {
+                        // Next to one that is fine, which must not let it through
+                        redirect_uris: [CALLBACK, redirectUri],
+                        application_type
+                    })
+                    const body = await response.json()
+                    if (response.status !== 400 || body.error !== 'invalid_redirect_uri')
+                        wrong.push(`${redirectUri} as ${application_type}: ${response.status}`)
+                }
+            assert(wrong.length === 0, wrong.join(' | '))
+        })
+
+        // claude.ai asks for jwt-bearer too, and RFC 7591 section 2 lets a server grant less
+        await test('a grant type this server lacks is dropped, not refused', async () => {
+            const client = await register(app, {
+                grant_types: ['authorization_code', 'refresh_token', 'urn:ietf:params:oauth:grant-type:jwt-bearer']
+            })
+            assert(
+                JSON.stringify(client.grant_types) === '["authorization_code","refresh_token"]',
+                `Registered with ${client.grant_types}`
+            )
+            assert((await signIn(app, new Browser(), client, 'alice')).code, 'No code')
+
+            // Without the code grant there is nothing this server can give the client
+            const other = await requestRegistration(app, { grant_types: ['client_credentials'] })
+            assert(other.status === 400, `client_credentials alone: ${other.status}`)
         })
 
         await test('a client that leaves out scope gets the configured scopes, and the page shows them', async () => {
@@ -1662,6 +1766,11 @@ async function main() {
         response_types: ['code'],
         token_endpoint_auth_method: 'none'
     }
+    const refusedRedirectDocuments = REFUSED_REDIRECTS.map((redirectUri, index) => ({
+        ...cimdDocument,
+        client_id: `https://client.example.test/redirect/${index}.json`,
+        redirect_uris: ['http://127.0.0.1/callback', redirectUri]
+    }))
     const malformedDocuments = MALFORMED_METADATA.map(([field, value], index) => ({
         ...cimdDocument,
         client_id: `https://client.example.test/malformed/${index}.json`,
@@ -1679,7 +1788,10 @@ async function main() {
     )
     // Tests add to this and change it while the app runs
     const served = new Map<string, unknown>(
-        [cimdDocument, ...malformedDocuments, ...pairwiseDocuments].map(document => [document.client_id, document])
+        [cimdDocument, ...refusedRedirectDocuments, ...malformedDocuments, ...pairwiseDocuments].map(document => [
+            document.client_id,
+            document
+        ])
     )
     serveClientMetadataInProcess(served)
     const cimdApp = await startApp()
@@ -1701,6 +1813,18 @@ async function main() {
             assert(shownRequests[0]?.clientHost === 'client.example.test', `clientHost ${shownRequests[0]?.clientHost}`)
             assert(shownRequests[0]?.clientVerified === true, `clientVerified ${shownRequests[0]?.clientVerified}`)
             assert(shownRequests[0]?.clientName === 'CIMD test client', `clientName ${shownRequests[0]?.clientName}`)
+        })
+
+        await test('CIMD: a document with a redirect that may not be registered is refused', async () => {
+            const wrong: string[] = []
+            for (const document of refusedRedirectDocuments) {
+                const client = document as unknown as Registered
+                const response = await fetch(authorizeUrl(cimdApp, client), { redirect: 'manual' })
+                const page = await response.text()
+                if (response.status !== 400 || !page.includes('redirect_uris'))
+                    wrong.push(`${document.redirect_uris[1]}: ${response.status}`)
+            }
+            assert(wrong.length === 0, wrong.join(' | '))
         })
 
         await test('CIMD: a malformed document gets a 400 page, never a 500', async () => {

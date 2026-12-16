@@ -14,13 +14,16 @@ const requestDetails = z.object({
     clientHost: z.string().nullable(),
     // Whether `clientHost` is proven. False means nothing about who the client is was checked.
     clientVerified: z.boolean(),
-    // Where the sign-in goes once approved. Null for an app's own URL scheme.
+    // The web host this sign-in goes to once approved, localhost included, or null when it opens
+    // an app instead
     redirectHost: z.string().nullable(),
+    // The URL scheme of the app it opens, such as 'cursor', or null when it goes to a host
+    redirectScheme: z.string().nullable(),
     scopes: z.array(z.string()),
     accountLabel: z.string().nullable(),
     // Offer an account choice, so a second sign-in can pick a different account
     selectAccount: z.literal(true),
-    // Every redirect goes to this machine: a local app such as an IDE or a CLI
+    // This sign-in goes to a program on the user's own machine, such as an IDE or a CLI
     localhostRedirect: z.boolean()
 })
 

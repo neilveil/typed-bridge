@@ -120,10 +120,11 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
                 clientHost,
                 clientVerified: clientHost !== null,
                 redirectHost: hostOf(params.redirect_uri),
+                redirectScheme: appSchemeOf(params.redirect_uri),
                 scopes: grantableScopes(interaction, settings),
                 accountLabel: (resource && requested && labelOfResource(resource, requested)) ?? null,
                 selectAccount: true,
-                localhostRedirect: Boolean(client?.redirectUris.length && client.redirectUris.every(isLoopbackHttp))
+                localhostRedirect: isLoopbackHttp(params.redirect_uri)
             }
         },
 
@@ -199,11 +200,17 @@ function requestedResource(interaction: Interaction, settings: ConsentSettings):
     return typeof requested === 'string' ? requested : settings.resource()?.url
 }
 
-function hostOf(value: unknown): string | null {
-    if (typeof value !== 'string') return null
-    const url = URL.parse(value)
-    return url?.protocol === 'https:' || url?.protocol === 'http:' ? url.host : null
+const hostOf = (value: unknown): string | null => {
+    const url = typeof value === 'string' ? URL.parse(value) : null
+    return url && isWeb(url) ? url.host : null
 }
+
+const appSchemeOf = (value: unknown): string | null => {
+    const url = typeof value === 'string' ? URL.parse(value) : null
+    return url && !isWeb(url) ? url.protocol.slice(0, -1) : null
+}
+
+const isWeb = (url: URL) => url.protocol === 'https:' || url.protocol === 'http:'
 
 const hashNonce = (nonce: string) => createHash('sha256').update(nonce).digest('base64url')
 
