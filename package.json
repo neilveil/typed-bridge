@@ -4,6 +4,24 @@
     "version": "4.4.0",
     "main": "dist/index.js",
     "types": "dist/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "default": "./dist/index.js"
+        },
+        "./oauth": {
+            "types": "./dist/oauth/index.d.ts",
+            "default": "./dist/oauth/index.js"
+        },
+        "./package.json": "./package.json"
+    },
+    "typesVersions": {
+        "*": {
+            "oauth": [
+                "dist/oauth/index.d.ts"
+            ]
+        }
+    },
     "files": [
         "dist",
         "!dist/demo",
@@ -24,6 +42,7 @@
         "test:bridge": "tsx test/index.ts",
         "test:mcp": "tsx test/mcp.ts",
         "test:script": "tsx test/script.ts",
+        "test:oauth": "tsx test/oauth.ts",
         "test:llm": "tsx test/llm.ts",
         "lint": "eslint",
         "prepublishOnly": "npm run dist"
@@ -46,6 +65,14 @@
         "typescript": "^5.8.3",
         "zod": "^4.3.6"
     },
+    "peerDependencies": {
+        "oidc-provider": "9.16.1"
+    },
+    "peerDependenciesMeta": {
+        "oidc-provider": {
+            "optional": true
+        }
+    },
     "devDependencies": {
         "@eslint/js": "^9.25.0",
         "@modelcontextprotocol/client": "^2.5.0",
@@ -60,6 +87,7 @@
         "eslint-plugin-node": "^11.1.0",
         "globals": "^16.0.0",
         "nodemon": "^3.1.9",
+        "oidc-provider": "9.16.1",
         "openai": "^6.42.0",
         "prettier": "^3.5.3",
         "rimraf": "^6.0.1",

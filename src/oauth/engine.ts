@@ -1,0 +1,192 @@
+import { generateKeyPairSync, randomUUID } from 'node:crypto'
+import { OAuthMetadata } from '@modelcontextprotocol/server'
+import Provider, { ClientMetadata, errors, KoaContextWithOIDC } from 'oidc-provider'
+import { config } from '../config'
+import { labelOfResource, MCPResource } from '../mcp/auth'
+import { storeAdapter } from './adapter'
+import { OAuthStore } from './store'
+import { clientMetadataTestFetch } from './test-fetch'
+
+// The engine's own scopes. Its default list; typed-bridge's resource scopes ('mcp') are granted
+// per resource instead, so they are not OIDC scopes.
+export const ENGINE_SCOPES = ['openid', 'offline_access']
+
+const CLIENT_AUTH_METHODS = ['none', 'client_secret_post', 'client_secret_basic']
+
+// How long a sign-in in progress, and the engine's own browser session, may last
+export const INTERACTION_TTL_SECONDS = 600
+
+// The path the engine sends the browser to when a sign-in needs the user. The engine scopes its
+// interaction cookie to this path, so the completion route must sit under it.
+export const interactionPath = (uid: string) => `/oauth/interaction/${uid}`
+
+export type EngineSettings = {
+    issuer: string
+    secret: string
+    store: OAuthStore
+    scopes: string[]
+    accessTokenTtl: number
+    refreshTokenTtl: number
+    jwks?: { keys: object[] }
+    dcr: boolean
+    cimd: boolean
+    trustProxy: boolean
+    // The MCP endpoint as a resource, known once it is mounted
+    resource: () => MCPResource | undefined
+}
+
+/**
+ * The authorization server: oidc-provider, configured and never patched. Every key below is a
+ * documented option of oidc-provider 9.16.1.
+ */
+export function createEngine(settings: EngineSettings): Provider {
+    const testFetch = clientMetadataTestFetch()
+
+    const provider = new Provider(settings.issuer, {
+        adapter: storeAdapter(settings.store),
+        // Only ID tokens are signed, and MCP clients don't ask for them. Never the engine's
+        // public development keys.
+        jwks: settings.jwks ?? generateSigningKeys(),
+        cookies: { keys: [settings.secret] },
+        scopes: ENGINE_SCOPES,
+        responseTypes: ['code'],
+        clientAuthMethods: CLIENT_AUTH_METHODS,
+        // Every client, public or not. S256 is the only method the engine supports.
+        pkce: { required: () => true },
+
+        features: {
+            // On by default, and its built-in form signs anyone in as any account
+            devInteractions: { enabled: false },
+            revocation: { enabled: true },
+            registration: { enabled: settings.dcr },
+            clientIdMetadataDocument: {
+                enabled: settings.cimd,
+                ack: 'draft-03',
+                allowFetch: async (_ctx: unknown, clientId: string) => URL.parse(clientId)?.protocol === 'https:'
+            },
+            resourceIndicators: {
+                enabled: true,
+                defaultResource: async (_ctx: unknown, _client: unknown, oneOf?: string[]) =>
+                    oneOf ?? settings.resource()?.url,
+                // The plain MCP URL, or '<url>/<label>'; the token's `aud` is that exact string
+                getResourceServerInfo: async (_ctx: unknown, resourceIndicator: string) => {
+                    const resource = settings.resource()
+                    if (!resource || labelOfResource(resource, resourceIndicator) === undefined)
+                        throw new errors.InvalidTarget()
+
+                    return {
+                        scope: settings.scopes.join(' '),
+                        accessTokenFormat: 'opaque',
+                        accessTokenTTL: settings.accessTokenTtl
+                    }
+                },
+                // A refresh keeps the resource even when the client leaves it out
+                useGrantedResource: async () => true
+            }
+        },
+
+        extraClientMetadata: {
+            properties: [CLIENT_POLICY_PROPERTY],
+            validator: applyClientPolicy
+        },
+
+        // Every sign-in mints its own Grant and goes through the app's page. Reusing the
+        // session's grant would fail for a second account, and would let two labels share one.
+        loadExistingGrant: async (ctx: KoaContextWithOIDC) => {
+            const grantId = ctx.oidc.result?.consent?.grantId
+            return grantId ? provider.Grant.find(grantId) : undefined
+        },
+        issueRefreshToken: async (_ctx: unknown, client: { grantTypeAllowed(type: string): boolean }) =>
+            client.grantTypeAllowed('refresh_token'),
+        rotateRefreshToken: true,
+        // A sign-in outlives the engine's short browser session
+        expiresWithSession: async () => false,
+
+        ttl: {
+            AccessToken: settings.accessTokenTtl,
+            RefreshToken: settings.refreshTokenTtl,
+            // Refresh tokens rotate, but the Grant is not renewed: a sign-in lasts this long
+            Grant: settings.refreshTokenTtl,
+            Interaction: INTERACTION_TTL_SECONDS,
+            Session: INTERACTION_TTL_SECONDS
+        },
+
+        interactions: { url: (_ctx: unknown, interaction: { uid: string }) => interactionPath(interaction.uid) },
+
+        // Accounts are the app's own; the engine only carries the subject through
+        findAccount: async (_ctx: unknown, accountId: string) => ({
+            accountId,
+            claims: async () => ({ sub: accountId })
+        }),
+
+        ...(testFetch && { fetch: testFetch })
+    })
+
+    provider.proxy = settings.trustProxy
+
+    provider.on('server_error', (_ctx: unknown, error: unknown) => {
+        if (config.logs.error) console.error('OAUTH | server error ::', error)
+    })
+
+    return provider
+}
+
+/**
+ * RFC 8414 metadata, built here rather than by the engine: the engine derives endpoint URLs
+ * from the request path, which for these well-known paths would drop '/oauth'.
+ */
+export function authorizationServerMetadata(provider: Provider, settings: EngineSettings): OAuthMetadata {
+    return {
+        issuer: provider.issuer,
+        authorization_endpoint: provider.urlFor('authorization'),
+        token_endpoint: provider.urlFor('token'),
+        ...(settings.dcr && { registration_endpoint: provider.urlFor('registration') }),
+        revocation_endpoint: provider.urlFor('revocation'),
+        jwks_uri: provider.urlFor('jwks'),
+        scopes_supported: [...settings.scopes, 'offline_access'],
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
+        revocation_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
+        client_id_metadata_document_supported: settings.cimd,
+        authorization_response_iss_parameter_supported: true
+    }
+}
+
+// One client metadata property whose validator adjusts every DCR and CIMD client. Its own value
+// is never read.
+const CLIENT_POLICY_PROPERTY = 'typed_bridge_client_policy'
+
+function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata: ClientMetadata): void {
+    if (key !== CLIENT_POLICY_PROPERTY) return
+
+    // DCR and CIMD clients default to 'web', where the redirect URI must match exactly. A
+    // client that only redirects to loopback is a local app on a port it picks per run, and
+    // the engine ignores the port only for 'native' clients.
+    const redirectUris = metadata.redirect_uris ?? []
+    if (redirectUris.length && redirectUris.every(isLoopbackHttp)) metadata.application_type = 'native'
+
+    // The default is ['authorization_code'], which would leave every client without a refresh
+    // token and send the user back through sign-in each hour
+    const grantTypes = metadata.grant_types ?? ['authorization_code']
+    if (!grantTypes.includes('refresh_token')) metadata.grant_types = [...grantTypes, 'refresh_token']
+
+    // MCP clients ask to register the resource's scopes ('mcp'), which the engine would refuse
+    // as unknown OIDC scopes. They are granted per resource, so keep only the engine's own.
+    if (typeof metadata.scope === 'string') {
+        const known = metadata.scope.split(' ').filter(scope => ENGINE_SCOPES.includes(scope))
+        if (known.length) metadata.scope = known.join(' ')
+        else delete metadata.scope
+    }
+}
+
+export function isLoopbackHttp(uri: string): boolean {
+    const url = URL.parse(uri)
+    return url?.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+}
+
+function generateSigningKeys(): { keys: object[] } {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    return { keys: [{ ...privateKey.export({ format: 'jwk' }), kid: randomUUID(), alg: 'RS256', use: 'sig' }] }
+}

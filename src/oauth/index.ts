@@ -1,0 +1,185 @@
+import { Application, Request, Response } from 'express'
+import { AuthInfo, OAuthError, OAuthErrorCode, OAuthMetadata } from '@modelcontextprotocol/server'
+import { MCPAuth, MCPResource } from '../mcp/auth'
+import { consentEntries, mountConsentRoutes } from './consent'
+import { authorizationServerMetadata, createEngine, EngineSettings } from './engine'
+import { OAuthEntries } from './entries'
+import { OAuthStore } from './store'
+
+export { memoryStore } from './store'
+export type { OAuthStore } from './store'
+export type { OAuthEntries, OAuthRequestDetails } from './entries'
+
+export type MCPOAuthOptions = {
+    // The app's public origin, e.g. 'https://api.example.com'. The issuer is '<publicUrl>/oauth'.
+    publicUrl: string
+    // At least 32 characters, the same on every instance. Signs the sign-in cookies.
+    secret: string
+    // The app's page that signs the user in and asks for consent. Gets '?request=<id>'.
+    loginUrl: string
+    // Maps the app's middleware context to a stable user ID. Return nothing when nobody is
+    // signed in.
+    subject: (context: any) => string
+    store: OAuthStore
+    // The scopes an MCP token carries. Default ['mcp'].
+    scopes?: string[]
+    // Seconds. Default 3600.
+    accessTokenTtl?: number
+    // Seconds. How long one sign-in lasts, counted from sign-in: refresh tokens rotate on every
+    // use, but don't extend it. Default 90 days.
+    refreshTokenTtl?: number
+    // Signing keys. Only ID tokens use them, and MCP clients don't ask for those. Unset, one
+    // RS256 key is generated per instance at startup.
+    jwks?: { keys: object[] }
+    // Dynamic Client Registration. Default true; Cursor and claude.ai's fallback need it.
+    dcr?: boolean
+    // Client ID Metadata Documents. Default true.
+    cimd?: boolean
+    // Serve '<mcp path>/:label', each label its own resource and sign-in. Default true.
+    accountLabels?: boolean
+    // Set behind a TLS-terminating proxy, so the engine reads X-Forwarded-Proto. Default false.
+    trustProxy?: boolean
+    // Checked before the bearer check on every MCP request. A hit lets the request in as
+    // `via: 'static'`, so existing API keys keep working.
+    verifyStaticToken?: (req: Request) => Promise<{ subject: string; scopes?: string[] } | null>
+}
+
+/**
+ * The sign-in flow for an MCP endpoint, as `mcp.auth`. Spread `entries` into the bridge, so
+ * the app's login page can call `oauth.request` and `oauth.decide`.
+ */
+export type MCPOAuth = MCPAuth & { entries: OAuthEntries }
+
+const DEFAULT_ACCESS_TOKEN_TTL = 3600
+const DEFAULT_REFRESH_TOKEN_TTL = 90 * 24 * 60 * 60
+
+/**
+ * Host the OAuth sign-in flow MCP clients expect: click Authorize, sign in on the app's own
+ * page, done. Pass the result as `createBridge`'s `mcp.auth`, and spread its `entries` into
+ * the bridge.
+ */
+export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
+    const publicUrl = checkOptions(options)
+    const scopes = options.scopes ?? ['mcp']
+    const accessTokenTtl = options.accessTokenTtl ?? DEFAULT_ACCESS_TOKEN_TTL
+    const accountLabels = options.accountLabels ?? true
+
+    // Set when the MCP endpoint mounts this, which is when its URL is known
+    let resource: MCPResource | undefined
+    const currentResource = () => resource
+
+    const settings: EngineSettings = {
+        issuer: `${publicUrl}/oauth`,
+        secret: options.secret,
+        store: options.store,
+        scopes,
+        accessTokenTtl,
+        refreshTokenTtl: options.refreshTokenTtl ?? DEFAULT_REFRESH_TOKEN_TTL,
+        jwks: options.jwks,
+        dcr: options.dcr ?? true,
+        cimd: options.cimd ?? true,
+        trustProxy: options.trustProxy ?? false,
+        resource: currentResource
+    }
+
+    const provider = createEngine(settings)
+    const metadata = authorizationServerMetadata(provider, settings)
+    const consent = {
+        publicUrl,
+        loginUrl: options.loginUrl,
+        subject: options.subject,
+        store: options.store,
+        scopes,
+        resource: currentResource
+    }
+
+    return {
+        publicUrl,
+        authorizationServer: metadata,
+        scopes,
+        accountLabels,
+
+        // An opaque token is only as good as its Grant: revoking a sign-in destroys the Grant,
+        // so every token minted from it stops here too
+        verifyAccessToken: async (token: string): Promise<AuthInfo> => {
+            const accessToken = await provider.AccessToken.find(token)
+            if (!accessToken) throw new OAuthError(OAuthErrorCode.InvalidToken, 'Unknown or expired access token')
+
+            const grant = await provider.Grant.find(accessToken.grantId)
+            if (!grant) throw new OAuthError(OAuthErrorCode.InvalidToken, 'The sign-in was revoked or has expired')
+
+            return {
+                token,
+                clientId: accessToken.clientId,
+                scopes: accessToken.scope ? accessToken.scope.split(' ') : [],
+                expiresAt: accessToken.exp,
+                ...(typeof accessToken.aud === 'string' && { resource: new URL(accessToken.aud) }),
+                extra: { subject: accessToken.accountId }
+            }
+        },
+
+        ...(options.verifyStaticToken && { verifyStaticToken: options.verifyStaticToken }),
+
+        mount: (app: Application, mcpResource: MCPResource) => {
+            if (resource && resource.url !== mcpResource.url)
+                throw new Error(
+                    `mcpOAuth: this sign-in flow already serves ${resource.url}; create one per MCP endpoint`
+                )
+            resource = mcpResource
+
+            mountAuthorizationServerMetadata(app, metadata)
+            mountConsentRoutes(app, provider, consent)
+            app.use('/oauth', provider.callback())
+        },
+
+        entries: consentEntries(provider, consent)
+    }
+}
+
+// RFC 8414, at the path-insert form for the '/oauth' issuer and at the root, which some clients
+// try first. The engine's own '/oauth/.well-known/openid-configuration' stays as a fallback.
+function mountAuthorizationServerMetadata(app: Application, metadata: OAuthMetadata): void {
+    const paths = ['/.well-known/oauth-authorization-server/oauth', '/.well-known/oauth-authorization-server']
+
+    app.options(paths, (_req: Request, res: Response) => {
+        res.set({ 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS' })
+        res.status(204).end()
+    })
+    app.get(paths, (_req: Request, res: Response) => {
+        res.set('Access-Control-Allow-Origin', '*').json(metadata)
+    })
+}
+
+// Fails at startup on anything that would only break on a user's first sign-in. Returns the
+// public origin.
+function checkOptions(options: MCPOAuthOptions): string {
+    const publicUrl = URL.parse(options.publicUrl)
+    if (!publicUrl || publicUrl.pathname !== '/' || publicUrl.search || publicUrl.hash)
+        throw new Error(
+            `mcpOAuth: publicUrl must be an origin like 'https://api.example.com', got '${options.publicUrl}'`
+        )
+
+    if (typeof options.secret !== 'string' || options.secret.length < 32)
+        throw new Error('mcpOAuth: secret must be at least 32 characters, and the same on every instance')
+
+    const loginUrl = URL.parse(options.loginUrl)
+    if (!loginUrl || !['https:', 'http:'].includes(loginUrl.protocol))
+        throw new Error(`mcpOAuth: loginUrl must be an absolute URL, got '${options.loginUrl}'`)
+
+    if (typeof options.subject !== 'function') throw new Error('mcpOAuth: subject must be a function')
+
+    const store = options.store as Partial<OAuthStore> | undefined
+    if (
+        !store ||
+        !['get', 'set', 'delete', 'setIfAbsent'].every(name => typeof store[name as keyof OAuthStore] === 'function')
+    )
+        throw new Error('mcpOAuth: store needs get, set, delete and setIfAbsent')
+
+    for (const name of ['accessTokenTtl', 'refreshTokenTtl'] as const) {
+        const ttl = options[name]
+        if (ttl !== undefined && !(Number.isInteger(ttl) && ttl > 0))
+            throw new Error(`mcpOAuth: ${name} must be a positive whole number of seconds`)
+    }
+
+    return publicUrl.origin
+}

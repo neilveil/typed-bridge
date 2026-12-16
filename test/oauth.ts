@@ -1,0 +1,1125 @@
+/**
+ * typed-bridge/oauth end to end, in process on Express 5. A demo app hosts the sign-in flow; its
+ * login page is a stub that calls `oauth.request` and `oauth.decide` as a signed-in user, and a
+ * small cookie-keeping browser follows the redirects in between.
+ *
+ * Run: npm run test:oauth
+ */
+import { createHash, randomBytes } from 'node:crypto'
+import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { Server } from 'node:http'
+import { AddressInfo, createServer } from 'node:net'
+import { dirname, join, resolve } from 'node:path'
+import { Client, StreamableHTTPClientTransport, UnauthorizedError } from '@modelcontextprotocol/client'
+import { z } from 'zod'
+import { createBridge } from '../src/bridge'
+import { config } from '../src/config'
+import { createMiddleware } from '../src/middleware'
+import { MCPOAuthOptions, mcpOAuth, memoryStore, OAuthStore } from '../src/oauth'
+import { serveClientMetadataInProcess } from '../src/oauth/test-fetch'
+import { defineBridge, defineEntry } from '../src/tools'
+
+let passed = 0
+let failed = 0
+
+const test = async (name: string, fn: () => Promise<void> | void) => {
+    try {
+        await fn()
+        console.log(`  ✅ ${name}`)
+        passed++
+    } catch (error: unknown) {
+        console.log(`  ❌ ${name}: ${error instanceof Error ? error.message : String(error)}`)
+        failed++
+    }
+}
+
+const assert = (condition: unknown, message: string) => {
+    if (!condition) throw new Error(message)
+}
+
+// --- The demo app ---
+
+const SECRET = 'a-test-secret-that-is-at-least-32-characters'
+const LOGIN_URL = 'https://app.example.test/login'
+const CALLBACK = 'http://127.0.0.1:53682/callback'
+// Not the default, so the TTL test can tell the configured value from the engine's own
+const REFRESH_TOKEN_TTL = 7200
+
+// The identity each MCP call ran as, newest last
+const seenAuth: any[] = []
+
+const appEntries = {
+    'account.whoami': defineEntry({
+        description: 'Which account this connection is signed in as',
+        res: z.object({ subject: z.string().nullable(), label: z.string().nullable() }),
+        annotations: { readOnlyHint: true },
+        handler: async (_args, context: any) => {
+            seenAuth.push(context.auth)
+            return { subject: context.auth?.subject ?? null, label: context.auth?.label ?? null }
+        }
+    })
+}
+
+// The app's session lives in a header, as in most apps on typed-bridge
+createMiddleware('oauth.*', async req => {
+    const user = req.get('x-session')
+    return user ? { context: { userId: user } } : {}
+})
+
+// Wraps the store so one test can slow it down and make two requests overlap
+type TestStore = OAuthStore & { latencyMs: number }
+
+function slowableStore(): TestStore {
+    const inner = memoryStore()
+    const pause = () => new Promise(done => setTimeout(done, store.latencyMs))
+    const store: TestStore = {
+        latencyMs: 0,
+        get: async key => {
+            const value = await inner.get(key)
+            if (store.latencyMs) await pause()
+            return value
+        },
+        set: (key, value, ttl) => inner.set(key, value, ttl),
+        delete: key => inner.delete(key),
+        setIfAbsent: (key, value, ttl) => inner.setIfAbsent(key, value, ttl)
+    }
+    return store
+}
+
+type TestApp = {
+    publicUrl: string
+    issuer: string
+    mcpUrl: string
+    store: TestStore
+    metadata: Record<string, any>
+    close: () => void
+}
+
+async function freePort(): Promise<number> {
+    const probe = createServer().listen(0, '127.0.0.1')
+    await once(probe, 'listening')
+    const { port } = probe.address() as AddressInfo
+    await new Promise(done => probe.close(done))
+    return port
+}
+
+async function startApp(overrides: Partial<MCPOAuthOptions> = {}): Promise<TestApp> {
+    const port = await freePort()
+    const publicUrl = `http://127.0.0.1:${port}`
+    const store = slowableStore()
+
+    const oauth = mcpOAuth({
+        publicUrl,
+        secret: SECRET,
+        loginUrl: LOGIN_URL,
+        subject: context => context.userId,
+        store,
+        refreshTokenTtl: REFRESH_TOKEN_TTL,
+        ...overrides
+    })
+    const entries = { ...appEntries, ...oauth.entries }
+    const { server } = createBridge(defineBridge(entries), port, '/bridge', { entries, mcp: { auth: oauth } })
+    if (!server.listening) await once(server, 'listening')
+
+    const issuer = `${publicUrl}/oauth`
+    const metadata = await (await fetch(`${publicUrl}/.well-known/oauth-authorization-server/oauth`)).json()
+
+    return { publicUrl, issuer, mcpUrl: `${publicUrl}/bridge/mcp`, store, metadata, close: () => stop(server) }
+}
+
+function stop(server: Server) {
+    server.closeAllConnections()
+    server.close()
+}
+
+// --- A browser: keeps cookies by path, follows redirects and the engine's auto-submit forms ---
+
+type Cookie = { name: string; value: string; path: string }
+
+class Browser {
+    private cookies = new Map<string, Cookie>()
+
+    async request(url: URL, init: RequestInit = {}): Promise<Response> {
+        const cookie = [...this.cookies.values()]
+            .filter(c => pathMatches(url.pathname, c.path))
+            .map(c => `${c.name}=${c.value}`)
+            .join('; ')
+        const response = await fetch(url, {
+            ...init,
+            redirect: 'manual',
+            headers: { ...(init.headers as Record<string, string>), ...(cookie && { cookie }) }
+        })
+        this.keep(url, response)
+        return response
+    }
+
+    // Follows the browser until `stop` accepts the URL it is about to open
+    async follow(start: URL, stop: (url: URL) => boolean): Promise<URL> {
+        let url = start
+        let init: RequestInit = {}
+
+        for (let hop = 0; hop < 25; hop++) {
+            if (stop(url)) return url
+
+            const response = await this.request(url, init)
+            init = {}
+
+            const location = response.headers.get('location')
+            if (response.status >= 300 && response.status < 400 && location) {
+                url = new URL(location, url)
+                continue
+            }
+
+            const html = await response.text()
+            const form = autoSubmitForm(html)
+            if (response.status === 200 && form) {
+                url = new URL(form.action, url)
+                init = {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                    body: new URLSearchParams(form.fields).toString()
+                }
+                continue
+            }
+
+            throw new BrowserStopped(url, response.status, html)
+        }
+
+        throw new Error('Too many redirects')
+    }
+
+    // Runs a sign-in from the authorization URL to the client's redirect URI, handing the app's
+    // login page to `login`, which answers with the URL to open next
+    async authorize(
+        start: URL,
+        redirectUri: string,
+        login: (requestId: string) => Promise<string>
+    ): Promise<URLSearchParams> {
+        const atLogin = await this.follow(start, url => isLoginPage(url) || isRedirectUri(url, redirectUri))
+        if (isRedirectUri(atLogin, redirectUri)) return atLogin.searchParams
+
+        const next = await login(atLogin.searchParams.get('request') || '')
+        const done = await this.follow(new URL(next), url => isRedirectUri(url, redirectUri))
+        return done.searchParams
+    }
+
+    private keep(url: URL, response: Response) {
+        for (const line of response.headers.getSetCookie()) {
+            const [pair, ...attributes] = line.split(';').map(part => part.trim())
+            const separator = pair.indexOf('=')
+            const name = pair.slice(0, separator)
+            const value = pair.slice(separator + 1)
+            const pathAttribute = attributes.find(a => a.toLowerCase().startsWith('path='))
+            const path = pathAttribute ? pathAttribute.slice(5) : url.pathname.replace(/\/[^/]*$/, '') || '/'
+            const expired =
+                !value ||
+                attributes.some(a => /^max-age=(0|-)/i.test(a)) ||
+                attributes.some(a => /^expires=/i.test(a) && Date.parse(a.slice(8)) < Date.now())
+
+            if (expired) this.cookies.delete(`${name}|${path}`)
+            else this.cookies.set(`${name}|${path}`, { name, value, path })
+        }
+    }
+}
+
+class BrowserStopped extends Error {
+    constructor(
+        readonly url: URL,
+        readonly status: number,
+        readonly body: string
+    ) {
+        super(`The browser stopped at ${url.pathname}: ${status} ${body.slice(0, 200)}`)
+    }
+}
+
+const pathMatches = (requestPath: string, cookiePath: string) =>
+    requestPath === cookiePath ||
+    (requestPath.startsWith(cookiePath) && (cookiePath.endsWith('/') || requestPath[cookiePath.length] === '/'))
+
+const isLoginPage = (url: URL) => url.href.startsWith(`${LOGIN_URL}?`)
+
+const isRedirectUri = (url: URL, redirectUri: string) => {
+    const target = new URL(redirectUri)
+    return url.origin === target.origin && url.pathname === target.pathname
+}
+
+const unescapeHtml = (value: string) =>
+    value
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+
+// The engine's own auto-submitted forms: its logout step when a second account signs in
+function autoSubmitForm(html: string): { action: string; fields: Record<string, string> } | undefined {
+    const action = html.match(/<form method="post" action="([^"]+)"/)?.[1]
+    if (!action) return undefined
+
+    const fields: Record<string, string> = {}
+    for (const [, name, value] of html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)"\/>/g))
+        fields[name] = unescapeHtml(value)
+
+    return { action: unescapeHtml(action), fields }
+}
+
+// --- The app's login page, as calls the page would make ---
+
+type RequestDetails = {
+    requestId: string
+    clientName: string | null
+    clientHost: string | null
+    redirectHost: string | null
+    scopes: string[]
+    accountLabel: string | null
+    selectAccount: boolean
+    localhostRedirect: boolean
+}
+
+async function bridgeCall(app: TestApp, name: string, args: unknown, session?: string) {
+    const response = await fetch(`${app.publicUrl}/bridge/${name}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(session && { 'x-session': session }) },
+        body: JSON.stringify(args)
+    })
+    const text = await response.text()
+    let body: any = text
+    try {
+        body = JSON.parse(text)
+    } catch {
+        // plain-text error
+    }
+    return { status: response.status, body }
+}
+
+// Signs in as `user` and answers; returns the completion URL. Records what the page was shown.
+const shownRequests: RequestDetails[] = []
+
+async function answerAs(app: TestApp, requestId: string, user: string, approve = true): Promise<string> {
+    const details = await bridgeCall(app, 'oauth.request', { requestId }, user)
+    assert(details.status === 200, `oauth.request: ${details.status} ${JSON.stringify(details.body)}`)
+    shownRequests.push(details.body)
+
+    const decided = await bridgeCall(app, 'oauth.decide', { requestId, approve }, user)
+    assert(decided.status === 200, `oauth.decide: ${decided.status} ${JSON.stringify(decided.body)}`)
+    return decided.body.redirectTo
+}
+
+// --- A hand-rolled OAuth client, for the protocol details the SDK client always gets right ---
+
+type Registered = {
+    client_id: string
+    redirect_uris: string[]
+    grant_types: string[]
+    application_type?: string
+}
+
+async function register(app: TestApp, metadata: Record<string, unknown> = {}): Promise<Registered> {
+    const response = await fetch(app.metadata.registration_endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+            client_name: 'Test client',
+            redirect_uris: [CALLBACK],
+            token_endpoint_auth_method: 'none',
+            ...metadata
+        })
+    })
+    const body = await response.json()
+    assert(response.status === 201, `Registration failed: ${response.status} ${JSON.stringify(body)}`)
+    return body
+}
+
+function pkce() {
+    const verifier = randomBytes(32).toString('base64url')
+    return { verifier, challenge: createHash('sha256').update(verifier).digest('base64url') }
+}
+
+type AuthorizeOptions = {
+    resource?: string | null
+    scope?: string
+    redirectUri?: string
+    challenge?: string | null
+    method?: string
+}
+
+function authorizeUrl(app: TestApp, client: Registered, options: AuthorizeOptions = {}): URL {
+    const url = new URL(app.metadata.authorization_endpoint)
+    url.searchParams.set('client_id', client.client_id)
+    url.searchParams.set('redirect_uri', options.redirectUri ?? CALLBACK)
+    url.searchParams.set('response_type', 'code')
+    url.searchParams.set('scope', options.scope ?? 'mcp')
+    url.searchParams.set('state', randomBytes(8).toString('hex'))
+    if (options.challenge !== null) {
+        url.searchParams.set('code_challenge', options.challenge ?? pkce().challenge)
+        url.searchParams.set('code_challenge_method', options.method ?? 'S256')
+    }
+    if (options.resource !== null) url.searchParams.set('resource', options.resource ?? app.mcpUrl)
+    return url
+}
+
+type SignIn = { code: string; verifier: string; redirectUri: string; resource: string; params: URLSearchParams }
+
+async function signIn(
+    app: TestApp,
+    browser: Browser,
+    client: Registered,
+    user: string,
+    options: Omit<AuthorizeOptions, 'challenge'> = {}
+): Promise<SignIn> {
+    const { verifier, challenge } = pkce()
+    const redirectUri = options.redirectUri ?? CALLBACK
+    const resource = options.resource ?? app.mcpUrl
+    const params = await browser.authorize(
+        authorizeUrl(app, client, { ...options, challenge }),
+        redirectUri,
+        requestId => answerAs(app, requestId, user)
+    )
+    const code = params.get('code')
+    assert(code, `No code in the callback: ${params}`)
+    return { code: code!, verifier, redirectUri, resource, params }
+}
+
+async function tokenRequest(app: TestApp, form: Record<string, string>) {
+    const response = await fetch(app.metadata.token_endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(form).toString()
+    })
+    return { status: response.status, body: (await response.json()) as Record<string, any> }
+}
+
+const exchangeCode = (app: TestApp, client: Registered, signedIn: SignIn) =>
+    tokenRequest(app, {
+        grant_type: 'authorization_code',
+        code: signedIn.code,
+        redirect_uri: signedIn.redirectUri,
+        code_verifier: signedIn.verifier,
+        client_id: client.client_id,
+        resource: signedIn.resource
+    })
+
+const refresh = (app: TestApp, client: Registered, refreshToken: string, resource?: string) =>
+    tokenRequest(app, {
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: client.client_id,
+        ...(resource && { resource })
+    })
+
+async function revoke(app: TestApp, clientId: string, token: string) {
+    const response = await fetch(app.metadata.revocation_endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token, client_id: clientId }).toString()
+    })
+    assert(response.status === 200, `Revocation failed: ${response.status}`)
+}
+
+// One tools/call of account_whoami with a bearer token
+async function whoami(url: string, accessToken: string) {
+    seenAuth.length = 0
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: `Bearer ${accessToken}`
+        },
+        body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'account_whoami', arguments: {} }
+        })
+    })
+    await response.text()
+    return { status: response.status, auth: seenAuth.at(-1) }
+}
+
+// --- The SDK's own OAuth client ---
+
+class TestOAuthProvider {
+    storedClient: any
+    storedTokens: any
+    verifier = ''
+    discovery: any
+    callbackParams?: URLSearchParams
+
+    constructor(
+        private readonly app: TestApp,
+        private readonly browser: Browser,
+        private readonly user: string,
+        readonly clientMetadataUrl?: string
+    ) {}
+
+    get redirectUrl() {
+        return CALLBACK
+    }
+
+    get clientMetadata() {
+        return {
+            client_name: 'SDK test client',
+            redirect_uris: [CALLBACK],
+            grant_types: ['authorization_code', 'refresh_token'],
+            response_types: ['code'],
+            token_endpoint_auth_method: 'none'
+        }
+    }
+
+    clientInformation() {
+        return this.storedClient
+    }
+    saveClientInformation(info: unknown) {
+        this.storedClient = info
+    }
+    tokens() {
+        return this.storedTokens
+    }
+    saveTokens(tokens: unknown) {
+        this.storedTokens = tokens
+    }
+    saveCodeVerifier(verifier: string) {
+        this.verifier = verifier
+    }
+    codeVerifier() {
+        return this.verifier
+    }
+    saveDiscoveryState(state: unknown) {
+        this.discovery = state
+    }
+    discoveryState() {
+        return this.discovery
+    }
+
+    async redirectToAuthorization(authorizationUrl: URL) {
+        this.callbackParams = await this.browser.authorize(authorizationUrl, CALLBACK, requestId =>
+            answerAs(this.app, requestId, this.user)
+        )
+    }
+}
+
+// Connects once (401 → sign-in), finishes the sign-in, then calls account_whoami
+async function sdkSignIn(app: TestApp, provider: TestOAuthProvider, oauthRequests: string[]) {
+    const recordingFetch = async (url: string | URL | Request, init?: RequestInit) => {
+        const target = new URL(url instanceof Request ? url.url : String(url))
+        if (target.pathname.startsWith('/oauth/'))
+            oauthRequests.push(`${init?.method ?? 'GET'} ${target.pathname} ${String(init?.body ?? '')}`)
+        return fetch(url, init)
+    }
+    const options = { authProvider: provider as any, fetch: recordingFetch }
+
+    const first = new StreamableHTTPClientTransport(new URL(app.mcpUrl), options)
+    const connectError = await new Client({ name: 'sdk-test', version: '0.0.0' }).connect(first).then(
+        () => undefined,
+        (error: unknown) => error
+    )
+    assert(connectError instanceof UnauthorizedError, `Expected UnauthorizedError first, got ${String(connectError)}`)
+    assert(provider.callbackParams?.get('code'), `No code: ${provider.callbackParams}`)
+    await first.finishAuth(provider.callbackParams!)
+
+    const client = new Client({ name: 'sdk-test', version: '0.0.0' })
+    await client.connect(new StreamableHTTPClientTransport(new URL(app.mcpUrl), options))
+    const result = await client.callTool({ name: 'account_whoami', arguments: {} })
+    await client.close()
+
+    return result.structuredContent as { subject: string | null; label: string | null }
+}
+
+// --- Tests ---
+
+async function main() {
+    config.logs.request = false
+    config.logs.response = false
+
+    console.log('\n--- typed-bridge/oauth ---\n')
+
+    await test('the main entry never loads oidc-provider', () => {
+        const visited = new Set<string>()
+        const reached: string[] = []
+        const walk = (file: string) => {
+            if (visited.has(file)) return
+            visited.add(file)
+            const source = readFileSync(file, 'utf8')
+            for (const [, specifier] of source.matchAll(/(?:from|import\()\s*'([^']+)'/g)) {
+                if (specifier === 'oidc-provider') reached.push(file)
+                if (!specifier.startsWith('.')) continue
+                const base = resolve(dirname(file), specifier)
+                const target = [`${base}.ts`, join(base, 'index.ts')].find(path => {
+                    try {
+                        readFileSync(path)
+                        return true
+                    } catch {
+                        return false
+                    }
+                })
+                if (target) walk(target)
+            }
+        }
+        walk(resolve(__dirname, '../src/index.ts'))
+        assert(visited.size > 5, `The walk only reached ${visited.size} files`)
+        assert(![...visited].some(file => file.includes('/src/oauth/')), 'The main entry reaches src/oauth')
+        assert(reached.length === 0, `oidc-provider is imported by ${reached.join(', ')}`)
+    })
+
+    await test('mcpOAuth refuses a short secret, a publicUrl with a path and a relative loginUrl', () => {
+        const base = {
+            publicUrl: 'https://api.example.test',
+            secret: SECRET,
+            loginUrl: LOGIN_URL,
+            subject: () => 'x',
+            store: memoryStore()
+        }
+        for (const [override, expected] of [
+            [{ secret: 'short' }, 'secret must be at least 32 characters'],
+            [{ publicUrl: 'https://api.example.test/api' }, 'publicUrl must be an origin'],
+            [{ loginUrl: '/login' }, 'loginUrl must be an absolute URL']
+        ] as const) {
+            let message = ''
+            try {
+                mcpOAuth({ ...base, ...override })
+            } catch (error: unknown) {
+                message = (error as Error).message
+            }
+            assert(message.includes(expected), `Expected "${expected}", got "${message}"`)
+        }
+    })
+
+    await test('the metadata follows dcr and cimd', () => {
+        const flows = mcpOAuth({
+            publicUrl: 'https://api.example.test',
+            secret: SECRET,
+            loginUrl: LOGIN_URL,
+            subject: () => 'x',
+            store: memoryStore(),
+            dcr: false,
+            cimd: false
+        })
+        const metadata = flows.authorizationServer as Record<string, unknown>
+        assert(metadata.issuer === 'https://api.example.test/oauth', `issuer ${metadata.issuer}`)
+        assert(!('registration_endpoint' in metadata), 'A registration endpoint with DCR off')
+        assert(metadata.client_id_metadata_document_supported === false, 'CIMD advertised while off')
+    })
+
+    const app = await startApp()
+
+    try {
+        await test('authorization server metadata is served at both well-known paths', async () => {
+            for (const path of [
+                '/.well-known/oauth-authorization-server/oauth',
+                '/.well-known/oauth-authorization-server'
+            ]) {
+                const response = await fetch(`${app.publicUrl}${path}`)
+                const metadata = await response.json()
+                assert(response.status === 200, `${path}: ${response.status}`)
+                assert(metadata.issuer === app.issuer, `${path}: issuer ${metadata.issuer}`)
+                assert(
+                    JSON.stringify(metadata.code_challenge_methods_supported) === '["S256"]',
+                    `${path}: code_challenge_methods_supported`
+                )
+                assert(
+                    JSON.stringify(metadata.token_endpoint_auth_methods_supported) ===
+                        '["none","client_secret_post","client_secret_basic"]',
+                    `${path}: token_endpoint_auth_methods_supported`
+                )
+                assert(metadata.client_id_metadata_document_supported === true, `${path}: CIMD flag`)
+                assert(metadata.authorization_response_iss_parameter_supported === true, `${path}: iss flag`)
+                assert(
+                    JSON.stringify(metadata.scopes_supported) === '["mcp","offline_access"]',
+                    `${path}: scopes_supported ${JSON.stringify(metadata.scopes_supported)}`
+                )
+                assert(metadata.registration_endpoint === `${app.issuer}/reg`, `${path}: registration_endpoint`)
+                assert(metadata.revocation_endpoint?.startsWith(app.issuer), `${path}: revocation_endpoint`)
+            }
+        })
+
+        await test('full flow with the MCP client: 401 → metadata → DCR → sign-in → tools/call → refresh → revoke → 401', async () => {
+            const unauthenticated = await fetch(app.mcpUrl, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+            })
+            const challenge = unauthenticated.headers.get('www-authenticate') || ''
+            assert(unauthenticated.status === 401, `Expected 401, got ${unauthenticated.status}`)
+            const metadataUrl = challenge.match(/resource_metadata="([^"]+)"/)?.[1]
+            const resourceMetadata = await (await fetch(metadataUrl!)).json()
+            assert(
+                JSON.stringify(resourceMetadata.authorization_servers) === JSON.stringify([app.issuer]),
+                `authorization_servers: ${JSON.stringify(resourceMetadata.authorization_servers)}`
+            )
+
+            const oauthRequests: string[] = []
+            const provider = new TestOAuthProvider(app, new Browser(), 'alice')
+            const whoamiResult = await sdkSignIn(app, provider, oauthRequests)
+            assert(whoamiResult?.subject === 'alice', `Signed in as ${JSON.stringify(whoamiResult)}`)
+            assert(
+                oauthRequests.some(line => line.startsWith('POST /oauth/reg')),
+                `No DCR: ${oauthRequests.join(' | ')}`
+            )
+            const tokenCall = oauthRequests.find(line => line.startsWith('POST /oauth/token'))
+            assert(
+                tokenCall?.includes(`resource=${encodeURIComponent(app.mcpUrl)}`),
+                `The token request carried no resource: ${tokenCall}`
+            )
+            assert(provider.callbackParams?.get('iss') === app.issuer, 'No iss on the callback')
+
+            const clientId = provider.storedClient.client_id
+            const client = { client_id: clientId } as Registered
+            const refreshed = await refresh(app, client, provider.storedTokens.refresh_token, app.mcpUrl)
+            assert(refreshed.status === 200, `Refresh failed: ${JSON.stringify(refreshed.body)}`)
+            assert(
+                refreshed.body.refresh_token && refreshed.body.refresh_token !== provider.storedTokens.refresh_token,
+                'The refresh token did not rotate'
+            )
+            const afterRefresh = await whoami(app.mcpUrl, refreshed.body.access_token)
+            assert(afterRefresh.status === 200, `The refreshed token failed: ${afterRefresh.status}`)
+            assert(afterRefresh.auth?.via === 'oauth' && afterRefresh.auth?.clientId === clientId, 'Wrong identity')
+
+            await revoke(app, clientId, refreshed.body.refresh_token)
+            const afterRevoke = await whoami(app.mcpUrl, refreshed.body.access_token)
+            assert(afterRevoke.status === 401, `Expected 401 after revocation, got ${afterRevoke.status}`)
+        })
+
+        await test('no dev login: a POST to /oauth/interaction/x with a login field signs nobody in', async () => {
+            const browser = new Browser()
+            const response = await browser.request(new URL(`${app.issuer}/interaction/x`), {
+                method: 'POST',
+                headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                body: 'prompt=login&login=alice&password=x'
+            })
+            const cookies = response.headers.getSetCookie().join(' ')
+            assert(response.status === 404, `Expected 404, got ${response.status}`)
+            assert(!cookies.includes('_session='), `A session was started: ${cookies}`)
+
+            // A real sign-in's interaction URL goes to the app's page, never to a built-in form
+            const client = await register(app)
+            const atLogin = await new Browser().follow(authorizeUrl(app, client), isLoginPage)
+            assert(atLogin.href.startsWith(`${LOGIN_URL}?request=`), `Ended at ${atLogin.href}`)
+        })
+
+        await test('the engine signs with its own key, never the development keystore', async () => {
+            const devKeystore = readFileSync(require.resolve('oidc-provider/lib/consts/dev_keystore.js'), 'utf8')
+            const { keys } = await (await fetch(app.metadata.jwks_uri)).json()
+            assert(keys.length > 0, 'No signing keys published')
+            for (const key of keys) assert(!devKeystore.includes(key.n), `Key ${key.kid} is a development key`)
+        })
+
+        await test('oauth.decide with no app session → 401', async () => {
+            const client = await register(app)
+            const atLogin = await new Browser().follow(authorizeUrl(app, client), isLoginPage)
+            const requestId = atLogin.searchParams.get('request')
+
+            const refused = await bridgeCall(app, 'oauth.decide', { requestId, approve: true })
+            assert(refused.status === 401, `Expected 401, got ${refused.status} ${JSON.stringify(refused.body)}`)
+
+            // Refusing an anonymous caller must not spend the request
+            const allowed = await bridgeCall(app, 'oauth.decide', { requestId, approve: true }, 'alice')
+            assert(allowed.status === 200, `The request was spent: ${allowed.status}`)
+        })
+
+        await test('PKCE: plain and a missing challenge are refused, and the error redirect carries iss', async () => {
+            const client = await register(app)
+            const browser = new Browser()
+            const neverLogin = async () => {
+                throw new Error('Reached the login page')
+            }
+
+            const plain = await browser.authorize(
+                authorizeUrl(app, client, { challenge: 'a'.repeat(43), method: 'plain' }),
+                CALLBACK,
+                neverLogin
+            )
+            assert(plain.get('error') === 'invalid_request', `plain: ${plain}`)
+            assert(plain.get('iss') === app.issuer, `No iss on the error redirect: ${plain}`)
+
+            const missing = await browser.authorize(
+                authorizeUrl(app, client, { challenge: null }),
+                CALLBACK,
+                neverLogin
+            )
+            assert(missing.get('error') === 'invalid_request', `missing: ${missing}`)
+            assert(missing.get('iss') === app.issuer, `No iss on the error redirect: ${missing}`)
+
+            // The engine's default only forces PKCE on public clients; here every client needs it
+            const confidential = await register(app, { token_endpoint_auth_method: 'client_secret_post' })
+            const withSecret = await browser.authorize(
+                authorizeUrl(app, confidential, { challenge: null }),
+                CALLBACK,
+                neverLogin
+            )
+            assert(withSecret.get('error') === 'invalid_request', `confidential client: ${withSecret}`)
+        })
+
+        await test('a redirect URI that was not registered is refused', async () => {
+            const client = await register(app)
+            let stopped: BrowserStopped | undefined
+            try {
+                await new Browser().follow(
+                    authorizeUrl(app, client, { redirectUri: 'https://evil.example.test/callback' }),
+                    url => isLoginPage(url) || url.hostname === 'evil.example.test'
+                )
+            } catch (error: unknown) {
+                if (error instanceof BrowserStopped) stopped = error
+            }
+            assert(stopped?.status === 400, `Expected a 400 error page, got ${stopped?.status}`)
+            assert(stopped?.body.includes('redirect_uri'), 'The error page does not name redirect_uri')
+        })
+
+        await test('a loopback client is accepted on another port, and gets a refresh token without offline_access', async () => {
+            const client = await register(app, { redirect_uris: ['http://127.0.0.1:1111/callback'] })
+            assert(client.application_type === 'native', `application_type ${client.application_type}`)
+            assert(client.grant_types.includes('refresh_token'), `grant_types ${client.grant_types}`)
+
+            const signedIn = await signIn(app, new Browser(), client, 'alice', {
+                redirectUri: 'http://127.0.0.1:2222/callback',
+                scope: 'mcp'
+            })
+            assert(signedIn.params.get('iss') === app.issuer, `No iss on the success redirect: ${signedIn.params}`)
+
+            const tokens = await exchangeCode(app, client, signedIn)
+            assert(tokens.status === 200, `Token request failed: ${JSON.stringify(tokens.body)}`)
+            assert(tokens.body.refresh_token, 'No refresh token without offline_access')
+            assert(tokens.body.scope === 'mcp', `scope ${tokens.body.scope}`)
+        })
+
+        await test('a wrong resource → invalid_target', async () => {
+            const client = await register(app)
+            for (const resource of [
+                'https://evil.example.test/mcp',
+                `${app.mcpUrl}/Not_A_Label`,
+                `${app.publicUrl}/bridge`
+            ]) {
+                const params = await new Browser().authorize(
+                    authorizeUrl(app, client, { resource }),
+                    CALLBACK,
+                    async () => {
+                        throw new Error(`${resource} reached the login page`)
+                    }
+                )
+                assert(params.get('error') === 'invalid_target', `${resource}: ${params}`)
+            }
+        })
+
+        await test('a code is refused the second time', async () => {
+            const client = await register(app)
+            const signedIn = await signIn(app, new Browser(), client, 'alice')
+
+            const first = await exchangeCode(app, client, signedIn)
+            const second = await exchangeCode(app, client, signedIn)
+            assert(first.status === 200, `First exchange failed: ${JSON.stringify(first.body)}`)
+            assert(second.body.error === 'invalid_grant', `Replay was not refused: ${JSON.stringify(second.body)}`)
+
+            // A replayed code revokes what it minted
+            const afterReplay = await whoami(app.mcpUrl, first.body.access_token)
+            assert(afterReplay.status === 401, `Expected 401 after a replay, got ${afterReplay.status}`)
+        })
+
+        await test('two token requests racing on one code: exactly one wins, through setIfAbsent', async () => {
+            const client = await register(app)
+            const signedIn = await signIn(app, new Browser(), client, 'alice')
+
+            // Both requests read the code before either marks it used
+            app.store.latencyMs = 50
+            const results = await Promise.all([
+                exchangeCode(app, client, signedIn),
+                exchangeCode(app, client, signedIn)
+            ])
+            app.store.latencyMs = 0
+
+            const winners = results.filter(result => result.status === 200)
+            const losers = results.filter(result => result.body.error === 'invalid_grant')
+            assert(winners.length === 1 && losers.length === 1, `Got ${JSON.stringify(results.map(r => r.status))}`)
+
+            // The loser was stopped by consume, not by the replay check, which would have revoked
+            // the winner's grant
+            const winner = await whoami(app.mcpUrl, winners[0].body.access_token)
+            assert(winner.status === 200, `The winning token failed: ${winner.status}`)
+        })
+
+        await test('refresh rotates, and reusing an old refresh token revokes the grant', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+
+            const rotated = await refresh(app, client, tokens.body.refresh_token, app.mcpUrl)
+            assert(rotated.status === 200, `Refresh failed: ${JSON.stringify(rotated.body)}`)
+            assert(rotated.body.refresh_token !== tokens.body.refresh_token, 'No rotation')
+
+            const reused = await refresh(app, client, tokens.body.refresh_token, app.mcpUrl)
+            assert(reused.body.error === 'invalid_grant', `Reuse was not refused: ${JSON.stringify(reused.body)}`)
+
+            const newest = await refresh(app, client, rotated.body.refresh_token, app.mcpUrl)
+            assert(newest.body.error === 'invalid_grant', 'The grant survived a reused refresh token')
+            const access = await whoami(app.mcpUrl, rotated.body.access_token)
+            assert(access.status === 401, `Expected 401, got ${access.status}`)
+        })
+
+        await test("a refresh without resource keeps the label's aud", async () => {
+            const client = await register(app)
+            const workUrl = `${app.mcpUrl}/work`
+            const tokens = await exchangeCode(
+                app,
+                client,
+                await signIn(app, new Browser(), client, 'alice', { resource: workUrl })
+            )
+
+            const refreshed = await refresh(app, client, tokens.body.refresh_token)
+            assert(refreshed.status === 200, `Refresh failed: ${JSON.stringify(refreshed.body)}`)
+
+            const onWork = await whoami(workUrl, refreshed.body.access_token)
+            assert(onWork.status === 200, `Expected 200 on the label, got ${onWork.status}`)
+            assert(onWork.auth?.resource === workUrl && onWork.auth?.label === 'work', JSON.stringify(onWork.auth))
+            const onPlain = await whoami(app.mcpUrl, refreshed.body.access_token)
+            assert(onPlain.status === 401, `Expected 401 on the plain URL, got ${onPlain.status}`)
+        })
+
+        await test('the Grant and refresh token last refreshTokenTtl, counted from sign-in', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+
+            const accessToken = (await app.store.get(`oauth:AccessToken:${tokens.body.access_token}`)) as any
+            const grant = (await app.store.get(`oauth:Grant:${accessToken.grantId}`)) as any
+            const refreshToken = (await app.store.get(`oauth:RefreshToken:${tokens.body.refresh_token}`)) as any
+            assert(grant.exp - grant.iat === REFRESH_TOKEN_TTL, `Grant lasts ${grant.exp - grant.iat}s`)
+            assert(
+                refreshToken.exp - refreshToken.iat === REFRESH_TOKEN_TTL,
+                `Refresh token lasts ${refreshToken.exp - refreshToken.iat}s`
+            )
+            assert(
+                accessToken.exp - accessToken.iat === 3600,
+                `Access token lasts ${accessToken.exp - accessToken.iat}s`
+            )
+        })
+
+        await test('two accounts on two labels, in one browser: each token works only on its own URL', async () => {
+            const browser = new Browser()
+            const client = await register(app)
+            const workUrl = `${app.mcpUrl}/work`
+            const personalUrl = `${app.mcpUrl}/personal`
+
+            shownRequests.length = 0
+            const work = await exchangeCode(
+                app,
+                client,
+                await signIn(app, browser, client, 'alice', { resource: workUrl })
+            )
+            // The engine's session still holds alice, so it signs her out on its own form first
+            const personal = await exchangeCode(
+                app,
+                client,
+                await signIn(app, browser, client, 'bob', { resource: personalUrl })
+            )
+            assert(work.status === 200 && personal.status === 200, 'A sign-in failed')
+
+            assert(
+                shownRequests[0]?.accountLabel === 'work' && shownRequests[1]?.accountLabel === 'personal',
+                `Labels shown: ${shownRequests.map(r => r.accountLabel)}`
+            )
+            assert(
+                shownRequests.every(r => r.selectAccount === true),
+                'oauth.request did not ask for an account choice'
+            )
+            assert(
+                shownRequests.every(r => r.localhostRedirect === true),
+                'The loopback client was not flagged'
+            )
+
+            const checks: [string, string, number, string?][] = [
+                [workUrl, work.body.access_token, 200, 'alice'],
+                [personalUrl, personal.body.access_token, 200, 'bob'],
+                [personalUrl, work.body.access_token, 401],
+                [workUrl, personal.body.access_token, 401],
+                [app.mcpUrl, work.body.access_token, 401]
+            ]
+            for (const [url, token, status, subject] of checks) {
+                const result = await whoami(url, token)
+                assert(result.status === status, `${url}: expected ${status}, got ${result.status}`)
+                if (subject) assert(result.auth?.subject === subject, `${url}: signed in as ${result.auth?.subject}`)
+            }
+
+            await revoke(app, client.client_id, work.body.refresh_token)
+            assert((await whoami(workUrl, work.body.access_token)).status === 401, 'Revoked work still works')
+            assert(
+                (await whoami(personalUrl, personal.body.access_token)).status === 200,
+                'Revoking work broke personal'
+            )
+        })
+
+        await test("every sign-in goes through the app's page, even right after one in the same browser", async () => {
+            // A web client: the engine always asks a native (loopback) client again anyway
+            const webCallback = 'https://client.example.test/callback'
+            const browser = new Browser()
+            const client = await register(app, { redirect_uris: [webCallback] })
+            await signIn(app, browser, client, 'alice', { redirectUri: webCallback })
+
+            // The engine's default would reuse the session's grant and answer with a code at once
+            const again = await browser.follow(
+                authorizeUrl(app, client, { redirectUri: webCallback }),
+                url => isLoginPage(url) || isRedirectUri(url, webCallback)
+            )
+            assert(isLoginPage(again), `Signed in again without the app's page: ${again.href}`)
+        })
+
+        await test('a sign-in request can be answered only once', async () => {
+            const client = await register(app)
+            const atLogin = await new Browser().follow(authorizeUrl(app, client), isLoginPage)
+            const requestId = atLogin.searchParams.get('request')
+
+            const first = await bridgeCall(app, 'oauth.decide', { requestId, approve: true }, 'alice')
+            const second = await bridgeCall(app, 'oauth.decide', { requestId, approve: false }, 'mallory')
+            assert(first.status === 200, `First answer failed: ${first.status}`)
+            assert(second.status === 409, `Expected 409, got ${second.status}`)
+        })
+
+        await test('a denied sign-in returns access_denied to the client', async () => {
+            const client = await register(app)
+            const params = await new Browser().authorize(authorizeUrl(app, client), CALLBACK, requestId =>
+                answerAs(app, requestId, 'alice', false)
+            )
+            assert(params.get('error') === 'access_denied', `Got ${params}`)
+            assert(params.get('iss') === app.issuer, 'No iss on the denial')
+        })
+
+        // Starts a sign-in in `browser` and answers it as alice; returns the completion URL
+        const answered = async (browser: Browser) => {
+            const client = await register(app)
+            const atLogin = await browser.follow(authorizeUrl(app, client), isLoginPage)
+            const decided = await bridgeCall(
+                app,
+                'oauth.decide',
+                { requestId: atLogin.searchParams.get('request'), approve: true },
+                'alice'
+            )
+            return new URL(decided.body.redirectTo)
+        }
+
+        const completionStatus = async (browser: Browser, url: URL) => {
+            const response = await browser.request(url)
+            await response.text()
+            return { status: response.status, frameAncestors: response.headers.get('content-security-policy') }
+        }
+
+        await test('the completion URL fails without the engine cookie', async () => {
+            const completion = await answered(new Browser())
+            const result = await completionStatus(new Browser(), completion)
+            assert(result.status === 400, `Expected 400, got ${result.status}`)
+            assert(result.frameAncestors === "frame-ancestors 'none'", `CSP: ${result.frameAncestors}`)
+        })
+
+        await test('the completion URL fails without the nonce, and with another request’s nonce', async () => {
+            const victim = new Browser()
+            const completion = await answered(victim)
+
+            const withoutNonce = new URL(completion)
+            withoutNonce.searchParams.delete('nonce')
+            assert((await completionStatus(victim, withoutNonce)).status === 400, 'Passed without a nonce')
+
+            const attackers = await answered(new Browser())
+            const foreignNonce = new URL(completion)
+            foreignNonce.searchParams.set('nonce', attackers.searchParams.get('nonce')!)
+            assert((await completionStatus(victim, foreignNonce)).status === 400, "Passed with another request's nonce")
+
+            // A failed attempt doesn't spend the real link
+            const real = await completionStatus(victim, completion)
+            assert(real.status === 303, `The real link failed after the attempts: ${real.status}`)
+            assert((await completionStatus(victim, completion)).status === 400, 'The link worked twice')
+        })
+
+        await test('two requests for one completion URL at once: only one finishes', async () => {
+            const browser = new Browser()
+            const completion = await answered(browser)
+
+            app.store.latencyMs = 50
+            const results = await Promise.all([
+                completionStatus(browser, completion),
+                completionStatus(browser, completion)
+            ])
+            app.store.latencyMs = 0
+
+            const statuses = results.map(result => result.status).sort()
+            assert(JSON.stringify(statuses) === '[303,400]', `Got ${JSON.stringify(statuses)}`)
+        })
+
+        await test('the completion URL fails after its 5-minute TTL', async () => {
+            const browser = new Browser()
+            const completion = await answered(browser)
+
+            const realNow = Date.now
+            Date.now = () => realNow() + 6 * 60 * 1000
+            try {
+                assert((await completionStatus(browser, completion)).status === 400, 'Passed after its TTL')
+            } finally {
+                Date.now = realNow
+            }
+        })
+
+        await test('CIMD fetch safety: client IDs on loopback and link-local addresses are refused', async () => {
+            const port = await freePort()
+            for (const clientId of [
+                `https://localhost:${port}/client.json`,
+                `https://127.0.0.1:${port}/client.json`,
+                `https://[::1]:${port}/client.json`,
+                'https://169.254.169.254/',
+                'https://169.254.169.254/latest/client.json'
+            ]) {
+                const url = authorizeUrl(app, { client_id: clientId } as Registered)
+                let stopped: BrowserStopped | undefined
+                try {
+                    await new Browser().follow(url, isLoginPage)
+                } catch (error: unknown) {
+                    if (error instanceof BrowserStopped) stopped = error
+                }
+                assert(stopped?.status === 400, `${clientId}: expected a 400 error page, got ${stopped?.status}`)
+                assert(stopped?.body.includes('invalid_client'), `${clientId}: not invalid_client`)
+            }
+        })
+    } finally {
+        app.close()
+    }
+
+    // CIMD needs an https client ID on the public internet, so its document is served in
+    // process through the internal test hook
+    const CIMD_CLIENT_ID = 'https://client.example.test/oauth/client-metadata.json'
+    serveClientMetadataInProcess(
+        new Map([
+            [
+                CIMD_CLIENT_ID,
+                {
+                    client_id: CIMD_CLIENT_ID,
+                    client_name: 'CIMD test client',
+                    redirect_uris: ['http://127.0.0.1/callback'],
+                    grant_types: ['authorization_code'],
+                    response_types: ['code'],
+                    token_endpoint_auth_method: 'none'
+                }
+            ]
+        ])
+    )
+    const cimdApp = await startApp()
+    serveClientMetadataInProcess(undefined)
+
+    try {
+        await test('CIMD: the MCP client signs in with a client ID metadata document', async () => {
+            const oauthRequests: string[] = []
+            shownRequests.length = 0
+            const provider = new TestOAuthProvider(cimdApp, new Browser(), 'carol', CIMD_CLIENT_ID)
+            const result = await sdkSignIn(cimdApp, provider, oauthRequests)
+
+            assert(result?.subject === 'carol', `Signed in as ${JSON.stringify(result)}`)
+            assert(
+                !oauthRequests.some(line => line.startsWith('POST /oauth/reg')),
+                'The client registered instead of using its document'
+            )
+            assert(provider.storedClient?.client_id === CIMD_CLIENT_ID, `client_id ${provider.storedClient?.client_id}`)
+            assert(shownRequests[0]?.clientHost === 'client.example.test', `clientHost ${shownRequests[0]?.clientHost}`)
+            assert(shownRequests[0]?.clientName === 'CIMD test client', `clientName ${shownRequests[0]?.clientName}`)
+        })
+    } finally {
+        cimdApp.close()
+    }
+
+    console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
+    process.exit(failed > 0 ? 1 : 0)
+}
+
+main()
