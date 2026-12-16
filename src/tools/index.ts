@@ -899,16 +899,18 @@ export async function handleMetaToolCall(
     surface: ToolSurface = 'llm',
     caller: ToolCaller = {}
 ): Promise<unknown> {
+    // The model wrote these, and nothing has checked them against the listed schema
+    const args = toolCall.arguments ?? {}
+
     switch (toolCall.name) {
         case 'tool_search':
-            return toolSearch(entries, toolCall.arguments?.query as string | undefined, surface)
+            return toolSearch(entries, args.query == null ? undefined : stringArgument(toolCall, 'query'), surface)
 
         case 'tool_describe':
-            return toolDescribe(entries, toolCall.arguments?.name as string, surface)
+            return toolDescribe(entries, stringArgument(toolCall, 'name'), surface)
 
         case 'tool_use': {
-            const args = toolCall.arguments as { name: string; arguments?: Record<string, unknown> }
-            const { entryKey, entry } = visibleEntry(entries, args.name, surface)
+            const { entryKey, entry } = visibleEntry(entries, stringArgument(toolCall, 'name'), surface)
 
             return toolUse(bridge, entryKey, args.arguments || {}, context, caller, { entry, surface })
         }
@@ -918,7 +920,7 @@ export async function handleMetaToolCall(
             if (!config.script.enabled || !config.script.surfaces.includes(surface)) throw toolNotFound('tool_script')
 
             // The sandbox runs uncapped internally; only the final return value is limit-checked.
-            const value = await runScript(bridge, entries, toolCall.arguments?.code, { context, surface, caller })
+            const value = await runScript(bridge, entries, args.code, { context, surface, caller })
             enforceToolOutputLimit(value, { surface, fromScript: true })
 
             return value
@@ -927,6 +929,13 @@ export async function handleMetaToolCall(
         default:
             throw toolNotFound(toolCall.name)
     }
+}
+
+function stringArgument(toolCall: ToolCall, key: string): string {
+    const value = toolCall.arguments?.[key]
+    if (typeof value !== 'string') throw new BridgeError(`${toolCall.name}: "${key}" must be a string`, 400)
+
+    return value
 }
 
 // The meta-tool names are reserved; a tool call by any of these runs the discovery or
@@ -1009,11 +1018,16 @@ async function dispatchToolCall(
 
 // What a model sees when a call fails, on MCP and in an app's own LLM loop alike: the text of
 // a refusal or a validation failure, and a fixed message for anything else. The real error is
-// logged here, the one place every AI surface passes through.
+// logged here, the one place every AI surface passes through, and stays on `cause` for an app's
+// own LLM loop. `cause` is not enumerable, so serializing the error never shows it.
 export function toPublicToolError(name: string, error: unknown): BridgeError {
-    const publicError = toPublicError(error)
+    const { status, message, kind } = toPublicError(error)
 
-    if (publicError.kind === 'internal' && config.logs.error) console.error(`TOOL | ${name} ::`, error)
+    if (config.logs.error) {
+        if (kind === 'internal') console.error(`TOOL | ${name} ::`, error)
+        // The caller's mistake, not a fault: one line, as on HTTP
+        if (kind === 'validation') console.error(`REFUSED | ${name} :: ${status} ${message}`)
+    }
 
-    return error instanceof BridgeError ? error : new BridgeError(publicError.message, publicError.status)
+    return error instanceof BridgeError ? error : new BridgeError(message, status, { cause: error })
 }

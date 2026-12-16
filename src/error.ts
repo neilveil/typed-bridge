@@ -7,8 +7,9 @@
 export class BridgeError extends Error {
     readonly status: number
 
-    constructor(message: string, status = 400) {
-        super(message)
+    // `options.cause` keeps the error behind this one, for the app's own logs
+    constructor(message: string, status = 400, options?: ErrorOptions) {
+        super(message, options)
         this.name = 'BridgeError'
         // Anything but a 4xx or 5xx would answer a failed call as a success, or make Express throw
         this.status = statusOf({ status }) ?? 500

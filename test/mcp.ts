@@ -1416,7 +1416,16 @@ const paymentSchema = z.union([
 // What an app throws when a status comes from somewhere else: an upstream response, a config value
 const UNUSABLE_STATUSES: unknown[] = [0, 200, 404.5, 999, '404', null]
 
+// A driver error, with the kind of text that must never leave the server
+const DRIVER_ERROR = new Error('connect failed: postgres://app:secret@db')
+
 const errorEntries = {
+    'db.fail': defineEntry({
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => {
+            throw DRIVER_ERROR
+        }
+    }),
     'bulk.save': defineEntry({
         args: z.object({ rows: z.array(z.number()) }),
         res: z.object({ saved: z.number() }),
@@ -1523,6 +1532,55 @@ async function runErrorTests() {
                     `${status} on HTTP: got ${result.http.text.slice(0, 80)}`
                 )
                 assert(result.mcp.status === 500, `${status} on MCP: expected 500, got ${result.mcp.status}`)
+            }
+        })
+
+        await test('an LLM loop finds the original error in `cause`, and serializing never shows it', async () => {
+            const { result: error } = await captureErrors(() => callLLM('db.fail', {}))
+            assert(error.message === 'Internal server error', `Got "${error.message}"`)
+            assert(error.cause === DRIVER_ERROR, `Expected the driver's own error, got ${String(error.cause)}`)
+            assert(!JSON.stringify(error).includes('secret'), `Leaked: ${JSON.stringify(error)}`)
+
+            const { result: invalid } = await captureErrors(() => callLLM('bulk.save', { rows: 'x' }))
+            assert(invalid.cause instanceof z.ZodError, `Expected the ZodError, got ${String(invalid.cause)}`)
+        })
+
+        await test('a bad argument on a tool call leaves one log line, as on HTTP', async () => {
+            const { result, logs } = await captureErrors(() => callMCP('bulk.save', { rows: ['x'] }))
+
+            assert(!!result.error?.startsWith('rows/0: '), `Got "${result.error}"`)
+            assert(
+                isDeepStrictEqual(logs, [`REFUSED | bulk_save :: 400 ${result.error}`]),
+                `Logged ${JSON.stringify(logs)}`
+            )
+        })
+
+        await test('tool_search and tool_use name the argument that is not a string', async () => {
+            const callMeta = async (name: string, args: Record<string, unknown>) =>
+                (await rejectionOf(() =>
+                    handleToolCall(errorBridge, errorEntries, { name, arguments: args }, onDemand)
+                )) as BridgeError
+
+            const errors = [
+                [await callMeta('tool_search', { query: 5 }), 'tool_search: "query" must be a string'],
+                [await callMeta('tool_describe', {}), 'tool_describe: "name" must be a string'],
+                [await callMeta('tool_use', { name: ['x'] }), 'tool_use: "name" must be a string']
+            ] as const
+            for (const [error, message] of errors) {
+                assert(error.message === message, `Expected "${message}", got "${error.message}"`)
+                assert(error.status === 400, `Expected 400, got ${error.status}`)
+            }
+
+            // A model may send null for a field it leaves out
+            for (const args of [{}, { query: null }]) {
+                const found = await handleToolCall(
+                    errorBridge,
+                    errorEntries,
+                    { name: 'tool_search', arguments: args },
+                    onDemand
+                )
+                const total = Object.keys(errorEntries).length
+                assert(Array.isArray(found) && found.length === total, `Expected all ${total} tools`)
             }
         })
 
