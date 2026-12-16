@@ -29,6 +29,7 @@ import {
     metaToolDefs,
     ToolMode,
     ToolNotFoundError,
+    toPublicToolError,
     toToolInputSchema,
     toToolOutputSchema,
     toWireName,
@@ -200,13 +201,13 @@ function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOpt
                 { surface: 'mcp', req, auth, toolMode }
             )
 
-            return toCallToolResult(server, structuredEntryFor(entries, name), name, result)
+            return toCallToolResult(server, directOutputSchema(entries, name), result)
         } catch (error: unknown) {
             // Calling a tool that doesn't exist is a protocol error, not a failed tool run
             if (error instanceof ToolNotFoundError && error.toolName === name)
                 throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message)
 
-            return toolErrorResult(error)
+            return toolErrorResult(toPublicToolError(name, error))
         }
     })
 
@@ -282,55 +283,30 @@ const toMCPTool = (tool: MetaToolDef): Tool => ({
     annotations: tool.annotations
 })
 
-// The entry a direct call names, when its result is listed with an outputSchema. Meta-tools
-// return whatever they ran, so their results stay text.
-function structuredEntryFor(entries: BridgeEntries, name: string): BridgeEntry | undefined {
-    if (isMetaToolName(name)) return undefined
+// The outputSchema a direct call's result is listed with. Meta-tools return whatever they ran,
+// so their results stay text.
+const directOutputSchema = (entries: BridgeEntries, name: string): Tool['outputSchema'] =>
+    isMetaToolName(name) ? undefined : toToolOutputSchema(visibleEntry(entries, name, 'mcp').entry.res)
 
-    const { entry } = visibleEntry(entries, name, 'mcp')
+// A result with an outputSchema goes out as `structuredContent`, and as the same JSON in text
+// for clients that read only text. handleToolCall has already stripped it to what `res` declares.
+// The SDK projects it to whatever the negotiated protocol version expects.
+function toCallToolResult(server: Server, outputSchema: Tool['outputSchema'], result: unknown): CallToolResult {
+    const text = JSON.stringify(result) ?? ''
+    const content: CallToolResult['content'] = [{ type: 'text', text }]
+    if (!outputSchema) return { content }
 
-    return toToolOutputSchema(entry.res) ? entry : undefined
-}
-
-// A result with a declared object schema goes out as `structuredContent`, parsed with `res` so
-// it carries exactly the declared fields, and as the same JSON in text for clients that read
-// only text. The SDK projects it to whatever the negotiated protocol version expects.
-function toCallToolResult(
-    server: Server,
-    entry: BridgeEntry | undefined,
-    name: string,
-    result: unknown
-): CallToolResult {
-    if (!entry) return { content: [{ type: 'text', text: JSON.stringify(result) ?? '' }] }
-
-    const parsed = entry.res.safeParse(result)
-
-    // The handler broke its own contract; a client validating against outputSchema would
-    // reject the result anyway, so say so instead of sending it
-    if (!parsed.success) {
-        if (config.logs.error) console.error(`MCP | ${name} :: result did not match res ::`, parsed.error)
-        return toolErrorResult(new BridgeError('Result did not match the declared schema', 500))
-    }
-
-    // Through JSON once, so dates and other class instances arrive as the strings the
+    // Read back from the text, so dates and other class instances arrive as the strings the
     // outputSchema describes
-    const text = JSON.stringify(parsed.data) ?? '{}'
-    const structuredContent: Record<string, unknown> = JSON.parse(text)
-
-    return server.projectCallToolResult(
-        { content: [{ type: 'text', text }], structuredContent },
-        toToolOutputSchema(entry.res)
-    )
+    return server.projectCallToolResult({ content, structuredContent: JSON.parse(text) }, outputSchema)
 }
 
 // The error as JSON, so the model knows *why* a call was denied (e.g. an auth middleware's
-// message and status) instead of seeing an opaque stop. handleToolCall has already filtered
-// it down to what a caller may see.
-function toolErrorResult(error: unknown): CallToolResult {
-    const { message, status } = error instanceof BridgeError ? error : new BridgeError(String(error), 500)
-
-    return { content: [{ type: 'text', text: JSON.stringify({ error: message, status }) }], isError: true }
-}
+// message and status) instead of seeing an opaque stop
+const toolErrorResult = ({ message, status }: BridgeError): CallToolResult => ({
+    content: [{ type: 'text', text: JSON.stringify({ error: message, status }) }],
+    isError: true
+})
 
 const handleMCPBodyError = (error: unknown, _req: Request, res: Response, next: NextFunction): void => {
     const status = bodyErrorStatus(error)

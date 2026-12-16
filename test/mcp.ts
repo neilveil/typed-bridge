@@ -518,7 +518,9 @@ async function main() {
             )
             const message = (error as Error).message
             assert(!message.includes('tool_script'), `Pointed at tool_script: ${message}`)
-            assert(message.includes('Narrow the query'), `Expected "Narrow the query", got ${message}`)
+            // "Narrow the query" would have the model create the user again
+            assert(!message.includes('Narrow the query'), `Told the model to call again: ${message}`)
+            assert(message.includes('read it with a narrower query'), `Expected a way to the data, got ${message}`)
         } finally {
             config.maxToolOutputChars = original
             config.script.enabled = false
@@ -1094,6 +1096,7 @@ const profileEntries = {
     }),
     'profile.broken': defineEntry({
         description: 'Returns the wrong type',
+        annotations: { readOnlyHint: true },
         res: z.object({ id: z.number() }),
         handler: async () => JSON.parse('{"id":"not-a-number"}')
     })
@@ -1878,6 +1881,147 @@ async function runResultTests() {
         }
         assert(isDeepStrictEqual(schema, expected), `Got ${JSON.stringify(schema)}`)
     })
+
+    await runReturnedResultTests()
+}
+
+const accountSchema = z.object({ id: z.number() })
+
+// What a careless handler returns: a whole database row, not the declared shape
+const rowWithHash = (passwordHash: string): z.infer<typeof accountSchema> =>
+    JSON.parse(JSON.stringify({ id: 1, passwordHash }))
+
+const accountRow = rowWithHash('secret')
+const largeRow = rowWithHash('x'.repeat(config.maxToolOutputChars))
+
+const refuseToRun = () => {
+    throw DRIVER_ERROR
+}
+
+let writes = 0
+const write = async (result: unknown): Promise<any> => {
+    writes++
+    return result
+}
+
+const readOnly = { annotations: { readOnlyHint: true } }
+
+const accountEntries = {
+    'account.get': defineEntry({ ...readOnly, res: accountSchema, handler: async () => accountRow }),
+    'account.large': defineEntry({ ...readOnly, res: accountSchema, handler: async () => largeRow }),
+    'account.verify': defineEntry({
+        ...readOnly,
+        res: accountSchema.refine(async account => account.id === 1),
+        handler: async () => accountRow
+    }),
+    'account.check': defineEntry({
+        ...readOnly,
+        res: accountSchema.refine(refuseToRun),
+        handler: async () => accountRow
+    }),
+    'account.export': defineEntry({ ...readOnly, args: z.object({}), res: z.any(), handler: async () => largeRow }),
+    // Writes that succeed and then return something that can't be sent
+    'save.large': defineEntry({ args: z.object({}), res: z.any(), handler: () => write(largeRow) }),
+    'save.mismatch': defineEntry({ res: accountSchema, handler: () => write({ id: 'one' }) }),
+    'save.bigint': defineEntry({ res: z.any(), handler: () => write({ id: 1n }) }),
+    'save.check': defineEntry({ res: accountSchema.refine(refuseToRun), handler: () => write(accountRow) }),
+    // z.toJSONSchema reads a catch value by calling it, and this one needs a real failure
+    'save.unlisted': defineEntry({
+        res: z.object({ id: z.number().catch(ctx => ctx.issues[0].path.length) }),
+        handler: () => write(accountRow)
+    })
+}
+
+// The result as it leaves the server, through both ways an on_demand server runs an entry
+async function runReturnedResultTests() {
+    const accountBridge = defineBridge(accountEntries)
+    const { server, url } = await startMCPServer({ toolMode: 'on_demand' }, accountEntries)
+
+    const callBothWays = async (name: string) => {
+        const direct = await captureErrors(() => callTool(url, name))
+        const viaToolUse = await captureErrors(() => callTool(url, 'tool_use', { name }))
+
+        return [direct, viaToolUse].map(({ result, logs }) => ({
+            isError: result.body?.result?.isError === true,
+            json: JSON.parse(result.body?.result?.content?.[0]?.text || 'null'),
+            logs
+        }))
+    }
+
+    try {
+        await test('a field res does not declare is stripped, on a direct call and through tool_use', async () => {
+            for (const { json } of await callBothWays('account_get'))
+                assert(isDeepStrictEqual(json, { id: 1 }), `Got ${JSON.stringify(json)}`)
+        })
+
+        await test('a stripped field does not count towards the output cap', async () => {
+            for (const { json } of await callBothWays('account_large'))
+                assert(isDeepStrictEqual(json, { id: 1 }), `Got ${JSON.stringify(json).slice(0, 200)}`)
+        })
+
+        await test('an async refinement in res is awaited', async () => {
+            for (const { json } of await callBothWays('account_verify'))
+                assert(isDeepStrictEqual(json, { id: 1 }), `Got ${JSON.stringify(json).slice(0, 100)}`)
+        })
+
+        await test('a refinement that throws is "Internal server error", and logged', async () => {
+            for (const { json, logs } of await callBothWays('account_check')) {
+                assert(
+                    isDeepStrictEqual(json, { error: 'Internal server error', status: 500 }),
+                    `Got ${JSON.stringify(json).slice(0, 200)}`
+                )
+                assert(logs.length === 1 && logs[0].includes(DRIVER_ERROR.message), `Logged ${JSON.stringify(logs)}`)
+            }
+        })
+
+        // An agent retries what it reads as a failure, and so writes twice
+        await test('a write whose result cannot be returned says that it completed', async () => {
+            const completed = "The call completed and must not be retried, but its result can't be returned: "
+            const reasons: [string, number, string][] = [
+                ['save_large', 400, 'Result too large'],
+                ['save_mismatch', 500, 'Result did not match the declared schema'],
+                ['save_bigint', 500, 'Internal server error'],
+                ['save_check', 500, 'Internal server error']
+            ]
+
+            for (const [name, status, reason] of reasons) {
+                writes = 0
+                for (const { isError, json, logs } of await callBothWays(name)) {
+                    assert(isError, `${name}: expected a tool error`)
+                    assert(json.error.startsWith(completed + reason), `${name}: got "${json.error}"`)
+                    assert(json.status === status, `${name}: expected ${status}, got ${json.status}`)
+                    assert(logs.length === (status === 500 ? 1 : 0), `${name}: logged ${JSON.stringify(logs)}`)
+                }
+                assert(writes === 2, `${name}: expected one write per call, got ${writes} for 2`)
+            }
+
+            const { result: error } = await captureErrors(() =>
+                rejectionOf(() => handleToolCall(accountBridge, accountEntries, { name: 'save_bigint', arguments: {} }))
+            )
+            assert(error instanceof BridgeError && error.message.startsWith(completed), `LLM: got ${String(error)}`)
+            assert(error.cause instanceof TypeError, `LLM: expected the original error, got ${String(error.cause)}`)
+        })
+
+        await test('a read-only entry over the cap may be called again', async () => {
+            for (const { json } of await callBothWays('account_export'))
+                assert(
+                    /^Result too large .* Narrow the query with filters or pagination\.$/.test(json.error),
+                    `Got "${json.error}"`
+                )
+        })
+
+        await test('a res that cannot be converted fails the call before the handler writes', async () => {
+            writes = 0
+            for (const { json } of await callBothWays('save_unlisted'))
+                assert(
+                    isDeepStrictEqual(json, { error: 'Internal server error', status: 500 }),
+                    `Got ${JSON.stringify(json)}`
+                )
+            assert(writes === 0, `The handler ran ${writes} times`)
+        })
+    } finally {
+        server.close()
+    }
 }
 
 // The official SDK's client, connected to an attach_all server for `testEntries`

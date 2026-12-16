@@ -851,7 +851,11 @@ function describeRecourse(limitContext?: ToolOutputLimitContext): string {
     if (readOnly && config.script.enabled && config.script.surfaces.includes(surface))
         return 'Retry with tool_script: fetch this inside the sandbox, where results are uncapped, and return only the reduced value.'
 
-    if (limitContext?.entry?.args) return 'Narrow the query with filters or pagination.'
+    // The error for an entry that may write already says not to call it again
+    if (limitContext?.entry?.args)
+        return readOnly
+            ? 'Narrow the query with filters or pagination.'
+            : 'If you need the data, read it with a narrower query.'
 
     const operator = readOnly
         ? 'raise tbConfig.maxToolOutputChars or enable tool_script'
@@ -859,23 +863,35 @@ function describeRecourse(limitContext?: ToolOutputLimitContext): string {
     return `This tool takes no arguments and cannot be narrowed. Ask the operator to ${operator}.`
 }
 
-// The single execution boundary: runs the middleware chain, then the handler, and enforces
-// tbConfig.maxToolOutputChars on its result. Every path that actually executes an entry
-// (tool_use, direct call) goes through here, so middleware runs and output is capped exactly
-// once. Discovery (search/describe) never reaches here, so listing tools needs no auth.
+export type ToolUseOptions = {
+    // The entry being run and the surface it was called on. On 'mcp' its result is checked
+    // against `res` and stripped to it; elsewhere they only word the errors.
+    entry?: BridgeEntry
+    surface?: ToolSurface
+    // `false` skips the output cap for this call. Used by `tool_script`, where per-call results
+    // stay inside the sandbox and only the script's final return is capped.
+    enforceLimit?: boolean
+}
+
+// The single execution boundary: runs the middleware chain, then the handler, then checks its
+// result. Every path that actually executes an entry (tool_use, direct call) goes through here,
+// so middleware runs, `res` is applied and output is capped exactly once. Discovery
+// (search/describe) never reaches here, so listing tools needs no auth.
 export async function toolUse(
     bridge: Bridge,
     name: string,
     args: unknown,
     context?: unknown,
     caller: ToolCaller = {},
-    // `enforceLimit: false` skips the output cap for this call. Used by `tool_script`, where
-    // per-call results stay inside the sandbox and only the script's final return is capped.
-    // `entry` and `surface` are only read to word the cap error; they never gate execution.
-    options?: { enforceLimit?: boolean; entry?: BridgeEntry; surface?: ToolSurface }
+    options: ToolUseOptions = {}
 ) {
     const handler = getOwn(bridge, name)
     if (!handler) throw toolNotFound(name)
+
+    const { entry, surface, enforceLimit } = options
+
+    // A `res` that can't be converted throws here, before the handler has changed anything
+    const res = entry && surface === 'mcp' && toToolOutputSchema(entry.res) ? entry.res : undefined
 
     // Run the same pattern-matched middleware chain as HTTP. The caller-supplied context is
     // the base; middleware-derived context is merged on top (more authoritative), and it ends
@@ -885,10 +901,34 @@ export async function toolUse(
     const mergedContext = { ...base, ...middlewareContext }
 
     const result = await handler(args, mergedContext)
-    if (options?.enforceLimit !== false)
-        enforceToolOutputLimit(result, { entry: options?.entry, surface: options?.surface })
 
-    return result
+    try {
+        const data = res ? await parseResult(name, res, result) : result
+        if (enforceLimit !== false) enforceToolOutputLimit(data, { entry, surface })
+
+        return data
+    } catch (error: unknown) {
+        if (entry?.annotations?.readOnlyHint === true) throw error
+
+        // The handler ran, and it may have written something. A model that reads this as a
+        // failed call tries again and writes it twice.
+        const { message, status } = toPublicToolError(name, error)
+        throw new BridgeError(
+            `The call completed and must not be retried, but its result can't be returned: ${message}`,
+            status,
+            { cause: error }
+        )
+    }
+}
+
+// The result with exactly the fields `res` declares. A result that doesn't match means the
+// handler broke its own contract, and a client checking it against outputSchema would refuse it.
+async function parseResult(name: string, res: z.ZodType, result: unknown): Promise<unknown> {
+    const parsed = await res.safeParseAsync(result)
+    if (parsed.success) return parsed.data
+
+    if (config.logs.error) console.error(`MCP | ${name} :: result did not match res ::`, parsed.error)
+    throw new BridgeError('Result did not match the declared schema', 500, { cause: parsed.error })
 }
 
 export async function handleMetaToolCall(
@@ -1009,10 +1049,10 @@ async function dispatchToolCall(
     // Direct entry call, by its wire name or its entry key: respect per-surface visibility.
     const { entryKey, entry } = visibleEntry(entries, toolCall.name, surface)
 
-    // `toolUse` runs the middleware chain and enforces tbConfig.maxToolOutputChars on the
-    // executed result — the only place output is unbounded. Discovery results (tool_search /
-    // tool_describe) are deliberately left uncapped, and skip middleware, so a blanket search
-    // can never deadlock the model's own recovery path.
+    // `toolUse` runs the middleware chain, applies `res` on MCP, and caps the result at
+    // tbConfig.maxToolOutputChars, the only place output is unbounded. Discovery results
+    // (tool_search / tool_describe) are deliberately left uncapped, and skip middleware, so a
+    // blanket search can never deadlock the model's own recovery path.
     return toolUse(bridge, entryKey, toolCall.arguments || {}, context, caller, { entry, surface })
 }
 
