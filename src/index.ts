@@ -7,6 +7,7 @@ export { createMiddleware } from './middleware'
 export type { AuthIdentity, Middleware } from './middleware'
 export { mountMCP } from './mcp'
 export type { MCPOptions } from './mcp'
+export type { MCPAuth, MCPResource } from './mcp/auth'
 export { defineBridge, defineEntry, getTools, handleToolCall, isToolMode, TOOL_MODES } from './tools'
 export type {
     Bridge,

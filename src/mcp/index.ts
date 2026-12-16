@@ -19,6 +19,7 @@ import {
 import { config } from '../config'
 import { bodyErrorStatus, BridgeError } from '../error'
 import { AuthIdentity } from '../middleware'
+import { MCPAuth, mcpAuthGate, mountMCPAuthRoutes, resolveMCPResource } from './auth'
 import {
     Bridge,
     BridgeEntries,
@@ -60,6 +61,9 @@ export type MCPOptions = {
     // Origins allowed to call this server from a browser ('https://app.example.com'). Set, a
     // request from an unlisted Origin gets a 403; a request with no Origin still passes.
     allowedOrigins?: string[]
+    // Require a token: `mcpOAuth()` from 'typed-bridge/oauth', or any MCPAuth. Unset, the
+    // endpoint is open, as in 4.x.
+    auth?: MCPAuth
 }
 
 // JSON-RPC error codes for failures answered before any Server sees the request. -32000 is
@@ -90,7 +94,16 @@ const expressRequestStore = new AsyncLocalStorage<Request>()
  * reads the request itself, up to 4 MB.
  */
 export function mountMCP(app: Application, bridge: Bridge, entries: BridgeEntries, options: MCPOptions = {}): void {
-    mountMCPEndpoint(app, bridge, entries, options.path ?? '/mcp', options, DEFAULT_MCP_BODY_LIMIT_BYTES)
+    const mountPath = options.path ?? '/mcp'
+
+    if (options.auth) mountMCPAuth(app, mountPath, options)
+    mountMCPEndpoint(app, bridge, entries, mountPath, options, DEFAULT_MCP_BODY_LIMIT_BYTES)
+}
+
+// The routes `mcp.auth` brings besides the endpoint: protected-resource metadata and the
+// authorization server's own. `createBridge` calls this ahead of its CORS and body parsers.
+export function mountMCPAuth(app: Application, mountPath: string, options: MCPOptions): void {
+    if (options.auth) mountMCPAuthRoutes(app, options.auth, mountPath, options.title ?? options.name)
 }
 
 // The shared mount behind `mountMCP` and `createBridge`. `mountPath` is absolute, and
@@ -125,7 +138,17 @@ export function mountMCPEndpoint(
     // is all an MCP client can read.
     app.use(mountPath, handleMCPBodyError)
 
-    app.all(mountPath, ...requestGuards(options), serve)
+    const guards = requestGuards(options)
+
+    if (!options.auth) return void app.all(mountPath, ...guards, serve)
+
+    // Every request, `initialize` included, needs a token for the exact URL it is sent to. An
+    // account label is another URL for the same tools, so it is its own resource.
+    const resource = resolveMCPResource(options.auth, mountPath)
+    app.all(mountPath, ...guards, mcpAuthGate(options.auth, resource, false), serve)
+
+    if (resource.accountLabels)
+        app.all(`${mountPath}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
 }
 
 // DNS-rebinding and cross-site protection, each off until the app names what it trusts

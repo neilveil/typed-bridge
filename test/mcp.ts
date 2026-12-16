@@ -16,11 +16,13 @@ import { request as httpRequest, Server } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { AuthInfo, OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
 import { config } from '../src/config'
 import { BridgeError } from '../src/error'
 import { MCPOptions, mountMCP } from '../src/mcp'
+import { MCPAuth } from '../src/mcp/auth'
 import { createMiddleware } from '../src/middleware'
 import { defineBridge, defineEntry, getTools, handleToolCall, toolSearch, toToolInputSchema } from '../src/tools'
 import { entries } from '../src/demo/bridge'
@@ -67,6 +69,14 @@ const MODERN_ENVELOPE = {
     'io.modelcontextprotocol/protocolVersion': '2026-07-28',
     'io.modelcontextprotocol/clientInfo': { name: 'test', version: '0.0.0' },
     'io.modelcontextprotocol/clientCapabilities': {}
+}
+
+// A 2025-11-25 client's opening request
+const INITIALIZE = {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' } }
 }
 
 let passed = 0
@@ -596,6 +606,8 @@ async function main() {
     await runSafetyAndSchemaTests()
 
     await runIdentityTests()
+
+    await runResourceServerTests()
 
     // --- MCP transport: stateless, no sessions ---
 
@@ -1317,6 +1329,279 @@ async function runIdentityTests() {
         } finally {
             bridgeServer.close()
         }
+    })
+}
+
+// --- Phase 5: the 401 gate and account labels ---
+
+// Resource URLs come from publicUrl, never from the request, so the test server's own port
+// doesn't matter
+const PUBLIC_URL = 'https://mcp.example.test'
+const ISSUER = `${PUBLIC_URL}/oauth`
+const FAR_FUTURE = 4_000_000_000
+
+const stubToken = (resource: string, overrides: Partial<AuthInfo> = {}): AuthInfo => ({
+    token: 'opaque',
+    clientId: 'client-1',
+    scopes: ['mcp'],
+    expiresAt: FAR_FUTURE,
+    resource: new URL(resource),
+    extra: { subject: 'alice' },
+    ...overrides
+})
+
+// The access-token lookup phase 6's engine will supply, as a table
+const stubTokens: Record<string, AuthInfo> = {
+    plain: stubToken(`${PUBLIC_URL}/mcp`),
+    work: stubToken(`${PUBLIC_URL}/mcp/work`),
+    expired: stubToken(`${PUBLIC_URL}/mcp/work`, { expiresAt: 1_000_000 }),
+    unscoped: stubToken(`${PUBLIC_URL}/mcp/work`, { scopes: [] })
+}
+
+const stubAuth = (overrides: Partial<MCPAuth> = {}): MCPAuth => ({
+    publicUrl: PUBLIC_URL,
+    authorizationServer: {
+        issuer: ISSUER,
+        authorization_endpoint: `${ISSUER}/auth`,
+        token_endpoint: `${ISSUER}/token`,
+        response_types_supported: ['code']
+    },
+    scopes: ['mcp'],
+    accountLabels: true,
+    verifyAccessToken: async token => {
+        if (!Object.hasOwn(stubTokens, token)) throw new OAuthError(OAuthErrorCode.InvalidToken, 'Unknown token')
+        return stubTokens[token]
+    },
+    // hellodb-style API keys travel as a bearer token with their own prefix
+    verifyStaticToken: async req =>
+        req.headers.authorization === 'Bearer hdb_static' ? { subject: 'service-bot' } : null,
+    ...overrides
+})
+
+const metadataUrlOf = (resourcePath: string) => `${PUBLIC_URL}/.well-known/oauth-protected-resource${resourcePath}`
+
+async function runResourceServerTests() {
+    console.log('\n--- Resource server: 401 gate, labels, metadata ---\n')
+
+    const { server, url } = await startMCPServer({ toolMode: 'attach_all', auth: stubAuth() }, identityEntries)
+    const origin = new URL(url).origin
+    const listTools = (path: string, authorization: string) =>
+        mcpPost(`${origin}${path}`, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { authorization })
+    const whoami = async (path: string, authorization: string) => {
+        seenContexts.length = 0
+        const response = await mcpPost(
+            `${origin}${path}`,
+            { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'identity_whoami', arguments: {} } },
+            { authorization }
+        )
+        return { response, auth: seenContexts.at(-1)?.auth }
+    }
+
+    try {
+        await test('no token → 401 naming that URL\'s metadata and scope "mcp", on every method', async () => {
+            const requests: [string, Record<string, unknown>, Record<string, string>][] = [
+                ['/mcp', INITIALIZE, {}],
+                ['/mcp/work', INITIALIZE, {}],
+                ['/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, {}],
+                [
+                    '/mcp/work',
+                    { jsonrpc: '2.0', id: 1, method: 'server/discover', params: { _meta: MODERN_ENVELOPE } },
+                    { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'server/discover' }
+                ]
+            ]
+
+            for (const [path, payload, extraHeaders] of requests) {
+                const response = await fetch(`${origin}${path}`, {
+                    method: 'POST',
+                    headers: {
+                        'content-type': 'application/json',
+                        accept: 'application/json, text/event-stream',
+                        ...extraHeaders
+                    },
+                    body: JSON.stringify(payload)
+                })
+                const challenge = response.headers.get('www-authenticate') || ''
+                assert(response.status === 401, `${path} ${payload.method}: expected 401, got ${response.status}`)
+                assert(challenge.startsWith('Bearer '), `${path}: not a Bearer challenge: ${challenge}`)
+                assert(
+                    challenge.includes(`resource_metadata="${metadataUrlOf(path)}"`),
+                    `${path}: challenge names the wrong metadata: ${challenge}`
+                )
+                assert(challenge.includes('scope="mcp"'), `${path}: challenge has no scope: ${challenge}`)
+            }
+        })
+
+        await test('a token for /mcp/work works there, and gets 401 on /mcp/personal and on /mcp', async () => {
+            const ok = await listTools('/mcp/work', 'Bearer work')
+            assert(ok.status === 200, `Expected 200 on /mcp/work, got ${ok.status}`)
+
+            for (const path of ['/mcp/personal', '/mcp']) {
+                const refused = await listTools(path, 'Bearer work')
+                assert(refused.status === 401, `${path}: expected 401, got ${refused.status}`)
+            }
+
+            const plain = await listTools('/mcp', 'Bearer plain')
+            assert(plain.status === 200, `A token for /mcp should work there, got ${plain.status}`)
+        })
+
+        await test('an expired token → 401, an unknown one → 401', async () => {
+            for (const token of ['expired', 'nope']) {
+                const response = await listTools('/mcp/work', `Bearer ${token}`)
+                assert(response.status === 401, `${token}: expected 401, got ${response.status}`)
+            }
+        })
+
+        await test('a token without the scope → 403 insufficient_scope', async () => {
+            const response = await fetch(`${origin}/mcp/work`, {
+                method: 'POST',
+                headers: {
+                    'content-type': 'application/json',
+                    accept: 'application/json, text/event-stream',
+                    authorization: 'Bearer unscoped'
+                },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+            })
+            const challenge = response.headers.get('www-authenticate') || ''
+            assert(response.status === 403, `Expected 403, got ${response.status}`)
+            assert(challenge.includes('error="insufficient_scope"'), `Challenge: ${challenge}`)
+        })
+
+        await test('an OAuth token reaches context.auth with its label', async () => {
+            const { auth } = await whoami('/mcp/work', 'Bearer work')
+            assert(
+                isDeepStrictEqual(auth, {
+                    via: 'oauth',
+                    subject: 'alice',
+                    clientId: 'client-1',
+                    scopes: ['mcp'],
+                    expiresAt: FAR_FUTURE,
+                    resource: `${PUBLIC_URL}/mcp/work`,
+                    label: 'work'
+                }),
+                `Got ${JSON.stringify(auth)}`
+            )
+
+            const plain = await whoami('/mcp', 'Bearer plain')
+            assert(plain.auth?.label === undefined, `The plain URL has no label, got ${plain.auth?.label}`)
+        })
+
+        await test("a static key passes as via 'static', on a label too", async () => {
+            for (const [path, label] of [
+                ['/mcp', undefined],
+                ['/mcp/work', 'work'],
+                ['/mcp/personal', 'personal']
+            ]) {
+                const { response, auth } = await whoami(path as string, 'Bearer hdb_static')
+                assert(response.status === 200, `${path}: expected 200, got ${response.status}`)
+                assert(
+                    isDeepStrictEqual(auth, {
+                        via: 'static',
+                        subject: 'service-bot',
+                        scopes: ['mcp'],
+                        ...(label && { label })
+                    }),
+                    `${path}: got ${JSON.stringify(auth)}`
+                )
+            }
+        })
+
+        await test("each label's metadata names its own resource", async () => {
+            for (const path of ['/mcp', '/mcp/work', '/mcp/personal']) {
+                const response = await fetch(`${origin}/.well-known/oauth-protected-resource${path}`)
+                const document = await response.json()
+                assert(response.status === 200, `${path}: expected 200, got ${response.status}`)
+                assert(document.resource === `${PUBLIC_URL}${path}`, `${path}: resource is ${document.resource}`)
+                assert(
+                    isDeepStrictEqual(document.authorization_servers, [ISSUER]),
+                    `${path}: authorization_servers ${JSON.stringify(document.authorization_servers)}`
+                )
+                assert(isDeepStrictEqual(document.scopes_supported, ['mcp']), `${path}: scopes_supported`)
+                assert(response.headers.get('access-control-allow-origin') === '*', `${path}: no CORS header`)
+            }
+        })
+
+        await test('an invalid label → 404, on the endpoint and its metadata', async () => {
+            for (const label of ['Work!', 'UPPER', 'a'.repeat(33), 'under_score']) {
+                const response = await listTools(`/mcp/${encodeURIComponent(label)}`, 'Bearer hdb_static')
+                assert(response.status === 404, `${label}: expected 404, got ${response.status}`)
+
+                const metadata = await fetch(`${origin}/.well-known/oauth-protected-resource/mcp/${label}`)
+                assert(metadata.status === 404, `${label} metadata: expected 404, got ${metadata.status}`)
+            }
+        })
+    } finally {
+        server.close()
+    }
+
+    await test('with accountLabels off, a label URL is not served', async () => {
+        const { server: unlabelled, url: unlabelledUrl } = await startMCPServer(
+            { auth: stubAuth({ accountLabels: false }) },
+            identityEntries
+        )
+        try {
+            const response = await mcpPost(`${unlabelledUrl}/work`, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+            assert(response.status === 404, `Expected 404, got ${response.status}`)
+        } finally {
+            unlabelled.close()
+        }
+    })
+
+    await test('without mcp.auth, an unauthenticated initialize still returns 200', async () => {
+        const { server: open, url: openUrl } = await startMCPServer({}, identityEntries)
+        try {
+            const response = await fetch(openUrl, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+                body: JSON.stringify(INITIALIZE)
+            })
+            assert(response.status === 200, `Expected 200, got ${response.status}`)
+        } finally {
+            open.close()
+        }
+    })
+
+    await test('createBridge serves the metadata at the bridge path, ahead of its own routes', async () => {
+        config.logs.request = false
+        config.logs.response = false
+        const { server: bridgeServer } = createBridge(identityBridge, 0, '/bridge', {
+            entries: identityEntries,
+            mcp: { auth: stubAuth() }
+        })
+        if (!bridgeServer.listening) await new Promise<void>(resolve => bridgeServer.once('listening', () => resolve()))
+        const address = bridgeServer.address()
+        if (!address || typeof address === 'string') throw new Error('Expected an assigned TCP port')
+        const bridgeOrigin = `http://127.0.0.1:${address.port}`
+
+        try {
+            const refused = await fetch(`${bridgeOrigin}/bridge/mcp/work`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+                body: JSON.stringify(INITIALIZE)
+            })
+            const challenge = refused.headers.get('www-authenticate') || ''
+            assert(refused.status === 401, `Expected 401, got ${refused.status}`)
+            assert(
+                challenge.includes(`resource_metadata="${metadataUrlOf('/bridge/mcp/work')}"`),
+                `Challenge: ${challenge}`
+            )
+
+            const metadata = await fetch(`${bridgeOrigin}/.well-known/oauth-protected-resource/bridge/mcp/work`)
+            const document = await metadata.json()
+            assert(document.resource === `${PUBLIC_URL}/bridge/mcp/work`, `resource is ${document.resource}`)
+        } finally {
+            bridgeServer.close()
+        }
+    })
+
+    await test('a publicUrl with a path is refused at startup', () => {
+        const app = express()
+        let message = ''
+        try {
+            mountMCP(app, identityBridge, identityEntries, { auth: stubAuth({ publicUrl: `${PUBLIC_URL}/api` }) })
+        } catch (error: unknown) {
+            message = (error as Error).message
+        }
+        assert(message.includes('must be an origin'), `Expected a startup error, got "${message}"`)
     })
 }
 

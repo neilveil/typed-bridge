@@ -8,7 +8,7 @@ import { tbConfig } from '..'
 import { bodyErrorStatus, toPublicError } from '../error'
 import { getOwn, printStartLogs, printStopLogs } from '../helpers'
 import { runMiddlewares } from '../middleware'
-import { MCPOptions, mountMCPEndpoint } from '../mcp'
+import { MCPOptions, mountMCPAuth, mountMCPEndpoint } from '../mcp'
 import { Bridge, BridgeEntries, ToolMode } from '../tools'
 
 export type CreateBridgeOptions = {
@@ -47,6 +47,10 @@ export const createBridge = (
     const mcpMount = resolveMCPMount(path, options)
     const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT
     const bodyLimitBytes = toBytes(bodyLimit)
+
+    // MCP auth routes (resource metadata, the authorization server) go first: they answer their
+    // own preflights and read their own bodies
+    if (mcpMount) mountMCPAuth(app, mcpMount.path, mcpMount.options)
 
     // cors
     app.use(cors(withMCPExposedHeaders(options?.cors)))
