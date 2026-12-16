@@ -1,13 +1,13 @@
 /**
  * Tests of the package as an app installs it: `npm pack` is unpacked into a small app under
- * .tmp/, which type-checks against it and imports it. The app sits inside this repo, so the package
- * finds its dependencies without an install.
+ * .tmp/, which type-checks against it, imports it and generates a client with it. The app sits
+ * inside this repo, so the package finds its dependencies without an install.
  *
  * Run: `npm run test:package` (it builds dist/ first)
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { builtinModules } from 'node:module'
 import { dirname, join } from 'node:path'
 
@@ -101,6 +101,47 @@ async function main() {
         assert(output.trim() === 'function,function,function,function,function', output)
     })
 
+    console.log('\n--- The client generator ---\n')
+
+    for (const compilerOptions of [
+        {},
+        { target: 'es2022' },
+        { module: 'esnext' },
+        { module: 'commonjs' },
+        { module: 'nodenext' },
+        { module: 'esnext', moduleResolution: 'bundler' },
+        // TypeScript refuses the whole config over one option it doesn't know, such as one from a
+        // newer version than typed-bridge's
+        { module: 'nodenext', strict: true, optionFromTheFuture: true }
+    ])
+        await test(`the client has the real types with ${JSON.stringify(compilerOptions)}`, () => {
+            writeTsConfig(compilerOptions)
+            assertClientTypes(generateClient())
+        })
+
+    await test('an explicit strict: false is left alone', () => {
+        writeTsConfig({ module: 'commonjs', strict: false })
+        const client = generateClient()
+        assert(client.includes('Promise<{ id: number; name?: string; }>'), client)
+    })
+
+    // npm puts the app's TypeScript next to rollup-plugin-dts, and version 7 exports nothing but
+    // its version number
+    await test("it works next to the app's own TypeScript 7", () => {
+        mkdirSync(join(APP, 'node_modules/typescript'))
+        writeFileSync(
+            join(APP, 'node_modules/typescript/package.json'),
+            '{ "name": "typescript", "version": "7.0.2", "main": "./version.cjs" }'
+        )
+        writeFileSync(join(APP, 'node_modules/typescript/version.cjs'), "exports.version = '7.0.2'")
+        cpSync(packageFolder('rollup-plugin-dts'), join(APP, 'node_modules/rollup-plugin-dts'), { recursive: true })
+        mkdirSync(join(PACKAGE, 'node_modules'))
+        symlinkSync(packageFolder('typescript'), join(PACKAGE, 'node_modules/typescript'), 'junction')
+
+        writeTsConfig({ module: 'nodenext', strict: true })
+        assertClientTypes(generateClient())
+    })
+
     rmSync(APP, { recursive: true })
 
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
@@ -133,6 +174,24 @@ function writeTsConfig(compilerOptions: Record<string, unknown>) {
 function runNode(script: string, ...args: string[]): { status: number | null; output: string } {
     const { status, stdout, stderr } = spawnSync(process.execPath, [script, ...args], { cwd: APP, encoding: 'utf8' })
     return { status, output: stdout + stderr }
+}
+
+// The generated client's source on one line, so a test reads its types without the formatting
+function generateClient(): string {
+    const destination = join(APP, 'client.ts')
+    rmSync(destination, { force: true })
+
+    const cli = join(PACKAGE, 'dist/scripts/cli.js')
+    const { status, output } = runNode(cli, 'gen-typed-bridge-client', '--src', './bridge.ts', '--dest', './client.ts')
+    assert(status === 0, output)
+
+    const client = readFileSync(destination, 'utf8')
+    return client.slice(client.indexOf('type TypedBridge =')).split('type TypedBridgeConfig')[0].replace(/\s+/g, ' ')
+}
+
+function assertClientTypes(client: string) {
+    const expected = "'user.fetch': (args: { id: number; }) => Promise<{ id: number; name: string | null; }>"
+    assert(client.includes(expected), `Got ${client}`)
 }
 
 // Every package named by the type declarations an app can reach from the package's entry points
