@@ -169,9 +169,11 @@ function selfSignedCertificate(): { key: string; cert: string } {
 }
 
 // An https server on one port of 127.0.0.1 and ::1. It serves every path as a valid client
-// metadata document for its own URL, and records each request it gets.
+// metadata document for its own URL, and records each request it gets. `hosts` are the names it
+// answers on, without ::1 on a machine that has IPv6 switched off.
 async function startMetadataServer() {
     const requests: string[] = []
+    const hosts = ['localhost', '127.0.0.1']
     const certificate = selfSignedCertificate()
     const servers: Server[] = []
     let port = 0
@@ -183,12 +185,20 @@ async function startMetadataServer() {
             res.setHeader('content-type', 'application/json')
             res.end(JSON.stringify({ client_id: clientId, client_name: 'Internal', redirect_uris: [CALLBACK] }))
         })
-        await once(server.listen(port, address), 'listening')
+        try {
+            await once(server.listen(port, address), 'listening')
+        } catch (error: unknown) {
+            const code = (error as { code?: string }).code
+            if (address !== '::1' || (code !== 'EADDRNOTAVAIL' && code !== 'EAFNOSUPPORT')) throw error
+            console.log('  ⚠️  No IPv6 loopback on this machine: https://[::1] is not tested')
+            continue
+        }
         port = (server.address() as AddressInfo).port
         servers.push(server)
+        if (address === '::1') hosts.push('[::1]')
     }
 
-    return { port, requests, close: () => servers.forEach(stop) }
+    return { port, hosts, requests, close: () => servers.forEach(stop) }
 }
 
 // --- A browser: keeps cookies by path, follows redirects and the engine's auto-submit forms ---
@@ -924,6 +934,26 @@ async function main() {
             assert((await whoami(app.mcpUrl, refreshed.body.access_token)).status === 200, 'The token was refused')
         })
 
+        await test('with several scopes configured: none asked for grants them all, one asked for grants one', async () => {
+            const scopedApp = await startApp({ scopes: ['read', 'write'] })
+            try {
+                const client = await register(scopedApp)
+                for (const [scope, expected] of [
+                    [null, ['read', 'write']],
+                    ['read', ['read']]
+                ] as const) {
+                    shownRequests.length = 0
+                    const signedIn = await signIn(scopedApp, new Browser(), client, 'alice', { scope })
+                    const tokens = await exchangeCode(scopedApp, client, signedIn)
+                    const shown = shownRequests[0]?.scopes.join(' ')
+                    assert(shown === expected.join(' '), `Asked for ${scope}, shown ${shown}`)
+                    assert(tokens.body.scope === expected.join(' '), `Asked for ${scope}, got ${tokens.body.scope}`)
+                }
+            } finally {
+                scopedApp.close()
+            }
+        })
+
         await test('the page shows only the scopes that will be granted', async () => {
             const client = await register(app)
             shownRequests.length = 0
@@ -1196,7 +1226,8 @@ async function main() {
             const client = await register(app, {
                 client_name: 'Claude',
                 client_uri: 'https://claude.ai',
-                redirect_uris: [redirectUri]
+                // Registered, but not where this sign-in goes
+                redirect_uris: ['https://claude.ai/callback', redirectUri]
             })
             const atLogin = await new Browser().follow(authorizeUrl(app, client, { redirectUri }), isLoginPage)
             const requestId = atLogin.searchParams.get('request')
@@ -1345,7 +1376,7 @@ async function main() {
                 assert((await (await fetch(direct)).json()).client_id === direct, 'The server does not answer')
                 server.requests.length = 0
 
-                for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+                for (const host of server.hosts) {
                     const clientId = `https://${host}:${server.port}/client.json`
                     const ended = await openClientId(clientId)
                     assert(server.requests.length === 0, `The engine fetched ${server.requests}`)
