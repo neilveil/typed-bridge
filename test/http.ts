@@ -1,5 +1,5 @@
 /**
- * Tests for the HTTP bridge: error logs, results, the body limit and /health.
+ * Tests for the HTTP bridge: error logs, results, the body limit, /health, startup and shutdown.
  * Each one starts its own server on a port the OS assigns, so unlike `test:bridge` it needs no
  * demo server.
  *
@@ -7,9 +7,11 @@
  */
 
 import express from 'express'
+import { ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { request as httpRequest, Server as HttpServer } from 'node:http'
-import { Server } from 'node:net'
+import { createServer, Server } from 'node:net'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { gzipSync } from 'node:zlib'
 import { createBridge, createMiddleware, defineBridge, defineEntry, mountMCP, notFound, tbConfig, z } from '../src'
@@ -252,6 +254,86 @@ async function main() {
 
     stop(server)
 
+    console.log('\n--- A taken port ---\n')
+
+    const blocker = createServer().listen(0)
+    const takenPort = await portOf(blocker)
+
+    await test('the process fails with EADDRINUSE instead of reporting a start', async () => {
+        const child = startServerProcess({ PORT: String(takenPort) })
+        const exitCode = await exitOf(child, 10_000)
+
+        assert(exitCode !== 0 && exitCode !== null, `Expected a failing exit code, got ${exitCode}`)
+        assert(child.output().includes('EADDRINUSE'), `Got ${child.output()}`)
+        assert(!child.output().includes('Server started'), `Printed the start banner: ${child.output()}`)
+    })
+
+    await test("the app's own error listener takes over", async () => {
+        const child = startServerProcess({ PORT: String(takenPort), APP_ERROR_LISTENER: '1' })
+        await until(() => child.output().includes('APP LISTENER GOT EADDRINUSE'), 'the listener to get the error')
+        await sleep(200)
+        const exitCode = child.process.exitCode
+        child.process.kill('SIGKILL')
+
+        assert(exitCode === null, `The process exited with ${exitCode}`)
+        assert(!child.output().includes('Server started'), `Printed the start banner: ${child.output()}`)
+    })
+
+    blocker.close()
+
+    console.log('\n--- Shutdown ---\n')
+
+    // These wait on real time, so they run side by side
+    await Promise.all([
+        test('SIGTERM lets a running call finish, then runs onShutdown', async () => {
+            const child = startServerProcess()
+            const url = `http://127.0.0.1:${await listeningPortOf(child)}/bridge/call.slow`
+            const slow = post(url, '{}')
+            await sleep(100)
+            child.process.kill('SIGTERM')
+
+            assert((await slow).text === '"done"', `Got ${(await slow).text}`)
+            assert((await exitOf(child, 7000)) === 0, `Exit code ${child.process.exitCode}`)
+            assert(child.output().includes('ON SHUTDOWN RAN'), `Got ${child.output()}`)
+        }),
+
+        // Docker kills a container 10 seconds after asking it to stop
+        test('a call that never ends holds up shutdown for less than 10 seconds', async () => {
+            const child = startServerProcess()
+            hangingCall(`http://127.0.0.1:${await listeningPortOf(child)}/bridge/call.hang`)
+            await sleep(100)
+            child.process.kill('SIGTERM')
+
+            assert((await exitOf(child, 10_000)) === 0, `Exit code ${child.process.exitCode}`)
+            assert(child.output().includes('ON SHUTDOWN RAN'), `Got ${child.output()}`)
+        }),
+
+        test('a second signal ends the process at once', async () => {
+            const child = startServerProcess()
+            hangingCall(`http://127.0.0.1:${await listeningPortOf(child)}/bridge/call.hang`)
+            await sleep(100)
+            child.process.kill('SIGINT')
+            await sleep(1500)
+            child.process.kill('SIGINT')
+
+            assert((await exitOf(child, 2000)) === 1, `Exit code ${child.process.exitCode}`)
+        }),
+
+        // Under `npm start`, one Ctrl-C reaches the server twice: from the terminal and from npm
+        test('the same Ctrl-C arriving twice still shuts down cleanly', async () => {
+            const child = startServerProcess()
+            const slow = post(`http://127.0.0.1:${await listeningPortOf(child)}/bridge/call.slow`, '{}')
+            await sleep(100)
+            child.process.kill('SIGINT')
+            await sleep(20)
+            child.process.kill('SIGINT')
+
+            assert((await slow).text === '"done"', `Got ${(await slow).text}`)
+            assert((await exitOf(child, 7000)) === 0, `Exit code ${child.process.exitCode}`)
+            assert(child.output().includes('ON SHUTDOWN RAN'), `Got ${child.output()}`)
+        })
+    ])
+
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
     process.exit(failed > 0 ? 1 : 0)
 }
@@ -348,6 +430,37 @@ async function until(condition: () => Promise<boolean> | boolean, what: string):
         if (Date.now() > deadline) throw new Error(`Waited 5 seconds for ${what}`)
         await sleep(25)
     }
+}
+
+type ServerProcess = { process: ChildProcess; output: () => string }
+
+function startServerProcess(env: Record<string, string> = {}): ServerProcess {
+    const child = spawn(process.execPath, ['--import', 'tsx', join(__dirname, 'server.ts')], {
+        env: { ...process.env, ...env },
+        stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let output = ''
+    child.stdout.on('data', chunk => (output += chunk))
+    child.stderr.on('data', chunk => (output += chunk))
+
+    return { process: child, output: () => output }
+}
+
+async function listeningPortOf(child: ServerProcess): Promise<number> {
+    await until(() => /PORT \d+/.test(child.output()), 'the server process to listen')
+    return Number(/PORT (\d+)/.exec(child.output())?.[1])
+}
+
+// The exit code, or a failure if the process is still up after `timeoutMs`
+async function exitOf(child: ServerProcess, timeoutMs: number): Promise<number | null> {
+    if (child.process.exitCode !== null) return child.process.exitCode
+
+    const timer = setTimeout(() => child.process.kill('SIGKILL'), timeoutMs)
+    const [exitCode, signal] = await once(child.process, 'close')
+    clearTimeout(timer)
+
+    if (signal === 'SIGKILL') throw new Error(`Still running after ${timeoutMs} ms`)
+    return exitCode
 }
 
 main()

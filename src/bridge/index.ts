@@ -32,6 +32,12 @@ const DEFAULT_BODY_LIMIT = '256kb'
 
 const MCP_EXPOSED_HEADERS = ['WWW-Authenticate', 'Mcp-Protocol-Version']
 
+// Docker kills a container 10 seconds after asking it to stop; this leaves the app's shutdown
+// handler time to run
+const SHUTDOWN_GRACE_MS = 8000
+
+const REPEATED_SIGNAL_MS = 500
+
 let shutdownCallback = () => {}
 
 export const onShutdown = (fn: () => void) => (shutdownCallback = fn)
@@ -139,18 +145,32 @@ export const createBridge = (
 
     app.use(path, bridgeHandler(bridge))
 
-    const server = app.listen(port, () => printStartLogs(port))
+    const server = app.listen(port, error => {
+        if (!error) return printStartLogs(port)
 
-    let shuttingDown = false
+        // Express passes a listen error (a taken port) here, which hides it from Node. Keep Node's
+        // own rule: it ends the process unless the app listens for it.
+        if (!server.listenerCount('error')) throw error
+    })
+
+    let shutdownStartedAt = 0
     const shutdown = () => {
-        if (shuttingDown) return
-        shuttingDown = true
+        // A second signal means "don't wait". One that follows at once is the same Ctrl-C: npm
+        // passes it on to a server that already got it from the terminal.
+        if (shutdownStartedAt) {
+            if (Date.now() - shutdownStartedAt > REPEATED_SIGNAL_MS) process.exit(1)
+            return
+        }
+        shutdownStartedAt = Date.now()
 
         // Server.close waits for all active connections to be completed & stops accepting new connections
         server.close(() => {
             printStopLogs()
             shutdownCallback()
         })
+
+        // One call that never ends would hold that up forever, so cut off what is still open
+        setTimeout(() => server.closeAllConnections(), SHUTDOWN_GRACE_MS).unref()
     }
 
     process.on('SIGINT', () => shutdown())
