@@ -12,12 +12,14 @@ import { Server } from 'node:http'
 import { createServer as createTlsServer } from 'node:https'
 import { AddressInfo, createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
+import { format } from 'node:util'
 import { Client, StreamableHTTPClientTransport, UnauthorizedError } from '@modelcontextprotocol/client'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
 import { config } from '../src/config'
 import { createMiddleware } from '../src/middleware'
 import { MCPOAuthOptions, mcpOAuth, memoryStore, OAuthStore } from '../src/oauth'
+import { storeAdapter } from '../src/oauth/adapter'
 import { serveClientMetadataInProcess } from '../src/oauth/test-fetch'
 import { defineBridge, defineEntry } from '../src/tools'
 
@@ -68,27 +70,79 @@ createMiddleware('oauth.*', async req => {
     return user ? { context: { userId: user } } : {}
 })
 
-// Wraps the store so one test can slow it down and make two requests overlap
-type TestStore = OAuthStore & { latencyMs: number }
+type StoreCall = { operation: keyof OAuthStore; key: string; value?: unknown; ttlSeconds?: number }
 
-function slowableStore(): TestStore {
+// Wraps the store so a test can slow it down to make two requests overlap, see every call it
+// gets, and make one fail
+type TestStore = OAuthStore & {
+    latencyMs: number
+    calls: StoreCall[]
+    failWhen?: (call: StoreCall) => boolean
+}
+
+const STORE_ERROR = 'connect ECONNREFUSED db.internal:5432'
+
+function testStore(): TestStore {
     const inner = memoryStore()
-    const pause = () => new Promise(done => setTimeout(done, store.latencyMs))
+    const record = (call: StoreCall) => {
+        store.calls.push(call)
+        if (store.failWhen?.(call)) throw new Error(STORE_ERROR)
+    }
     const store: TestStore = {
         latencyMs: 0,
+        calls: [],
         get: async key => {
+            record({ operation: 'get', key })
             const value = await inner.get(key)
-            if (store.latencyMs) await pause()
+            if (store.latencyMs) await new Promise(done => setTimeout(done, store.latencyMs))
             return value
         },
-        set: (key, value, ttl) => inner.set(key, value, ttl),
-        delete: key => inner.delete(key),
-        setIfAbsent: (key, value, ttl) => inner.setIfAbsent(key, value, ttl)
+        set: async (key, value, ttlSeconds) => {
+            record({ operation: 'set', key, value, ttlSeconds })
+            await inner.set(key, value, ttlSeconds)
+        },
+        delete: async key => {
+            record({ operation: 'delete', key })
+            await inner.delete(key)
+        },
+        setIfAbsent: async (key, value, ttlSeconds) => {
+            record({ operation: 'setIfAbsent', key, value, ttlSeconds })
+            return inner.setIfAbsent(key, value, ttlSeconds)
+        }
     }
     return store
 }
 
+// The key a token or code is stored under: its hash, never the token itself
+const credentialKey = (model: string, value: string) =>
+    `oauth:${model}:${createHash('sha256').update(value).digest('base64url')}`
+
+// Runs `fn` with the clock moved forward, for everything in this process
+async function later<T>(seconds: number, fn: () => Promise<T>): Promise<T> {
+    const realNow = Date.now
+    Date.now = () => realNow() + seconds * 1000
+    try {
+        return await fn()
+    } finally {
+        Date.now = realNow
+    }
+}
+
+// Runs `fn` with console.error captured, for an error the test causes on purpose. Returns what it
+// logged through `logged`.
+async function quietly<T>(fn: () => Promise<T>, logged: string[] = []): Promise<T> {
+    const realError = console.error
+    console.error = (...values: unknown[]) => void logged.push(format(...values))
+    try {
+        return await fn()
+    } finally {
+        console.error = realError
+    }
+}
+
 type TestApp = {
+    // Where this instance listens. Not the public URL behind a proxy, or on a second instance.
+    listenUrl: string
     publicUrl: string
     issuer: string
     mcpUrl: string
@@ -105,28 +159,37 @@ async function freePort(): Promise<number> {
     return port
 }
 
-async function startApp(overrides: Partial<MCPOAuthOptions> = {}): Promise<TestApp> {
+async function startApp(overrides: Partial<MCPOAuthOptions> & { store?: TestStore } = {}): Promise<TestApp> {
     const port = await freePort()
-    const publicUrl = `http://127.0.0.1:${port}`
-    const store = slowableStore()
+    const listenUrl = `http://127.0.0.1:${port}`
+    const publicUrl = overrides.publicUrl ?? listenUrl
+    const store = overrides.store ?? testStore()
 
     const oauth = mcpOAuth({
         publicUrl,
         secret: SECRET,
         loginUrl: LOGIN_URL,
         subject: context => context.userId,
-        store,
         refreshTokenTtl: REFRESH_TOKEN_TTL,
-        ...overrides
+        ...overrides,
+        store
     })
     const entries = { ...appEntries, ...oauth.entries }
     const { server } = createBridge(defineBridge(entries), port, '/bridge', { entries, mcp: { auth: oauth } })
     if (!server.listening) await once(server, 'listening')
 
     const issuer = `${publicUrl}/oauth`
-    const metadata = await (await fetch(`${publicUrl}/.well-known/oauth-authorization-server/oauth`)).json()
+    const metadata = await (await fetch(`${listenUrl}/.well-known/oauth-authorization-server/oauth`)).json()
 
-    return { publicUrl, issuer, mcpUrl: `${publicUrl}/bridge/mcp`, store, metadata, close: () => stop(server) }
+    return {
+        listenUrl,
+        publicUrl,
+        issuer,
+        mcpUrl: `${publicUrl}/bridge/mcp`,
+        store,
+        metadata,
+        close: () => stop(server)
+    }
 }
 
 function stop(server: Server) {
@@ -1047,7 +1110,7 @@ async function main() {
             assert(winner.status === 200, `The winning token failed: ${winner.status}`)
         })
 
-        await test('refresh rotates, and reusing an old refresh token revokes the grant', async () => {
+        await test('refresh rotates, and reusing an old refresh token after 30 seconds revokes the grant', async () => {
             const client = await register(app)
             const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
 
@@ -1055,13 +1118,142 @@ async function main() {
             assert(rotated.status === 200, `Refresh failed: ${JSON.stringify(rotated.body)}`)
             assert(rotated.body.refresh_token !== tokens.body.refresh_token, 'No rotation')
 
-            const reused = await refresh(app, client, tokens.body.refresh_token, app.mcpUrl)
+            const reused = await later(31, () => refresh(app, client, tokens.body.refresh_token, app.mcpUrl))
             assert(reused.body.error === 'invalid_grant', `Reuse was not refused: ${JSON.stringify(reused.body)}`)
 
             const newest = await refresh(app, client, rotated.body.refresh_token, app.mcpUrl)
             assert(newest.body.error === 'invalid_grant', 'The grant survived a reused refresh token')
             const access = await whoami(app.mcpUrl, rotated.body.access_token)
             assert(access.status === 401, `Expected 401, got ${access.status}`)
+        })
+
+        // Agents send several calls at once, so when a token expires several refreshes carry the same
+        // refresh token, and behind a load balancer they reach different instances
+        await test('parallel refreshes with one refresh token all work, also on two instances', async () => {
+            const second = await startApp({ store: app.store, publicUrl: app.publicUrl })
+            try {
+                const client = await register(app)
+                const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+                const onSecond = {
+                    ...app,
+                    metadata: { ...app.metadata, token_endpoint: `${second.listenUrl}/oauth/token` }
+                }
+
+                // Each one reads the token before any of them marks it used
+                app.store.latencyMs = 50
+                const refreshed = await Promise.all(
+                    [app, onSecond, app].map(instance => refresh(instance, client, tokens.body.refresh_token))
+                )
+                app.store.latencyMs = 0
+                // A client whose answer was lost on the way tries again a little later
+                refreshed.push(await later(29, () => refresh(onSecond, client, tokens.body.refresh_token)))
+
+                for (const { status, body } of refreshed) {
+                    assert(status === 200, `A refresh failed: ${JSON.stringify(refreshed.map(r => r.body.error))}`)
+                    const access = await whoami(app.mcpUrl, body.access_token)
+                    assert(access.status === 200, `A refreshed token failed: ${access.status}`)
+                    const next = await refresh(app, client, body.refresh_token)
+                    assert(next.status === 200, `A new refresh token failed: ${JSON.stringify(next.body)}`)
+                }
+            } finally {
+                app.store.latencyMs = 0
+                second.close()
+            }
+        })
+
+        await test('a spent refresh token cannot bring back a revoked sign-in', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+            const rotated = await refresh(app, client, tokens.body.refresh_token)
+            await revoke(app, client.client_id, rotated.body.refresh_token)
+
+            const reused = await refresh(app, client, tokens.body.refresh_token)
+            assert(reused.body.error === 'invalid_grant', `Got ${reused.status} ${JSON.stringify(reused.body)}`)
+            const access = await whoami(app.mcpUrl, rotated.body.access_token)
+            assert(access.status === 401, `Expected 401, got ${access.status}`)
+        })
+
+        await test('tokens and codes reach the store only as hashes', async () => {
+            app.store.calls.length = 0
+            const client = await register(app)
+            const signedIn = await signIn(app, new Browser(), client, 'alice')
+            const tokens = await exchangeCode(app, client, signedIn)
+            const refreshed = await refresh(app, client, tokens.body.refresh_token)
+            await whoami(app.mcpUrl, refreshed.body.access_token)
+            await exchangeCode(app, client, signedIn)
+
+            const credentials = {
+                code: signedIn.code,
+                'access token': tokens.body.access_token,
+                'refresh token': tokens.body.refresh_token,
+                'refreshed access token': refreshed.body.access_token,
+                'refreshed refresh token': refreshed.body.refresh_token
+            }
+            assert(app.store.calls.length > 20, `The store got only ${app.store.calls.length} calls`)
+            const seen = JSON.stringify(app.store.calls)
+            const leaked = Object.entries(credentials).filter(([, value]) => seen.includes(value))
+            assert(leaked.length === 0, `In clear text: ${leaked.map(([name]) => name)}`)
+        })
+
+        await test('a revocation that failed halfway works when the client repeats it', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+
+            app.store.failWhen = call => call.operation === 'delete' && call.key.startsWith('oauth:Grant:')
+            const failedRevocation = await quietly(() =>
+                fetch(app.metadata.revocation_endpoint, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                    body: new URLSearchParams({
+                        token: tokens.body.refresh_token,
+                        client_id: client.client_id
+                    }).toString()
+                })
+            )
+            app.store.failWhen = undefined
+            assert(failedRevocation.status === 500, `Expected a 500 first, got ${failedRevocation.status}`)
+
+            await revoke(app, client.client_id, tokens.body.refresh_token)
+            const access = await whoami(app.mcpUrl, tokens.body.access_token)
+            assert(access.status === 401, `The sign-in is still alive: ${access.status}`)
+        })
+
+        await test('one tools/call reads the store twice: its token and its grant', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+
+            app.store.calls.length = 0
+            assert((await whoami(app.mcpUrl, tokens.body.access_token)).status === 200, 'The call failed')
+            const calls = app.store.calls.map(call => `${call.operation} ${call.key.split(':')[1]}`)
+            assert(calls.join() === 'get AccessToken,get Grant', `Got ${calls}`)
+        })
+
+        // A store expires keys by its own clock. If the mark went first, the token would look unused.
+        await test('the mark on a spent code or refresh token outlives the token itself', async () => {
+            app.store.calls.length = 0
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+            await refresh(app, client, tokens.body.refresh_token)
+
+            for (const model of ['AuthorizationCode', 'RefreshToken']) {
+                const token = app.store.calls.find(call => call.key.startsWith(`oauth:${model}:`) && call.ttlSeconds)
+                const mark = app.store.calls.find(
+                    call => call.key.startsWith(`oauth:consumed:${model}:`) && call.ttlSeconds
+                )
+                assert(
+                    mark!.ttlSeconds! >= token!.ttlSeconds! + 30,
+                    `${model}: token ${token?.ttlSeconds}s, mark ${mark?.ttlSeconds}s`
+                )
+            }
+        })
+
+        await test('a code that expires between the check and its use is refused', async () => {
+            const codes = new (storeAdapter(memoryStore()))('AuthorizationCode')
+            const outcome = await codes.consume('an-expired-code').then(
+                () => 'accepted',
+                (error: unknown) => (error as { error?: string }).error
+            )
+            assert(outcome === 'invalid_grant', `Got ${outcome}`)
         })
 
         await test("a refresh without resource keeps the label's aud", async () => {
@@ -1087,9 +1279,9 @@ async function main() {
             const client = await register(app)
             const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
 
-            const accessToken = (await app.store.get(`oauth:AccessToken:${tokens.body.access_token}`)) as any
+            const accessToken = (await app.store.get(credentialKey('AccessToken', tokens.body.access_token))) as any
             const grant = (await app.store.get(`oauth:Grant:${accessToken.grantId}`)) as any
-            const refreshToken = (await app.store.get(`oauth:RefreshToken:${tokens.body.refresh_token}`)) as any
+            const refreshToken = (await app.store.get(credentialKey('RefreshToken', tokens.body.refresh_token))) as any
             assert(grant.exp - grant.iat === REFRESH_TOKEN_TTL, `Grant lasts ${grant.exp - grant.iat}s`)
             assert(
                 refreshToken.exp - refreshToken.iat === REFRESH_TOKEN_TTL,
@@ -1122,7 +1314,7 @@ async function main() {
             assert((await whoami(app.mcpUrl, tokens.body.access_token)).status === 200, 'The token never worked')
 
             // As stored by an engine with DPoP on
-            const key = `oauth:AccessToken:${tokens.body.access_token}`
+            const key = credentialKey('AccessToken', tokens.body.access_token)
             await app.store.set(key, { ...((await app.store.get(key)) as object), jkt: 'a-key-thumbprint' }, 3600)
             const bound = await whoami(app.mcpUrl, tokens.body.access_token)
             assert(bound.status === 401, `Expected 401, got ${bound.status}`)
@@ -1343,13 +1535,8 @@ async function main() {
             const browser = new Browser()
             const completion = await answered(browser)
 
-            const realNow = Date.now
-            Date.now = () => realNow() + 6 * 60 * 1000
-            try {
-                assert((await completionStatus(browser, completion)).status === 400, 'Passed after its TTL')
-            } finally {
-                Date.now = realNow
-            }
+            const result = await later(6 * 60, () => completionStatus(browser, completion))
+            assert(result.status === 400, 'Passed after its TTL')
         })
 
         // Where the browser ends up when a client ID is opened at the authorization endpoint
