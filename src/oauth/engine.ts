@@ -150,7 +150,41 @@ export function createEngine(settings: EngineSettings): Provider {
         if (config.logs.error) console.error('OAUTH | server error ::', error)
     })
 
+    // The engine answers invalid_client when it can't download a client's metadata document, and a
+    // client that is told so deletes its tokens: one network failure would end the sign-in. The
+    // engine has set its answer by the time it emits these events, so this one replaces it.
+    for (const event of ['grant.error', 'revocation.error'])
+        provider.on(event, (ctx: { status: number; body: unknown }, error: EngineError) => {
+            if (error.error_description !== DOCUMENT_FETCH_FAILED) return
+            logFailedDocument(error)
+
+            // Downloaded, but not JSON. Trying again won't help, so the engine's answer stands.
+            if (error.cause instanceof SyntaxError) return
+            ctx.status = 503
+            ctx.body = { error: 'temporarily_unavailable', error_description: DOCUMENT_FETCH_FAILED }
+        })
+
+    provider.on('authorization.error', (_ctx: unknown, error: EngineError) => {
+        if (error.error_description === DOCUMENT_FETCH_FAILED) logFailedDocument(error)
+    })
+
     return provider
+}
+
+// What the engine's errors carry. A failed download keeps the reason in `cause.cause`.
+type EngineError = Error & {
+    error_description?: string
+    error_detail?: string
+    cause?: { cause?: { message?: string } }
+}
+
+const DOCUMENT_FETCH_FAILED = 'client_id metadata document fetch failed'
+
+function logFailedDocument(error: EngineError): void {
+    if (!config.logs.error) return
+
+    const reason = error.cause?.cause?.message ?? error.error_detail
+    console.error('OAUTH | client metadata document fetch failed ::', reason)
 }
 
 /**

@@ -197,6 +197,10 @@ function stop(server: Server) {
     server.close()
 }
 
+// What fetch rejects with when a host can't be reached
+const networkError = () =>
+    new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND client.example.test') })
+
 // --- A loopback web server for the CIMD fetch safety test ---
 
 // A throwaway self-signed certificate, built by hand because Node can't issue one: X.509 v1, no
@@ -581,12 +585,15 @@ function dpopProof(tokenEndpoint: string): string {
     return `${input}.${signature.toString('base64url')}`
 }
 
-async function revoke(app: TestApp, clientId: string, token: string) {
-    const response = await fetch(app.metadata.revocation_endpoint, {
+const requestRevocation = (app: TestApp, clientId: string, token: string) =>
+    fetch(app.metadata.revocation_endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ token, client_id: clientId }).toString()
     })
+
+async function revoke(app: TestApp, clientId: string, token: string) {
+    const response = await requestRevocation(app, clientId, token)
     assert(response.status === 200, `Revocation failed: ${response.status}`)
 }
 
@@ -1210,14 +1217,7 @@ async function main() {
 
             app.store.failWhen = call => call.operation === 'delete' && call.key.startsWith('oauth:Grant:')
             const failedRevocation = await quietly(() =>
-                fetch(app.metadata.revocation_endpoint, {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({
-                        token: tokens.body.refresh_token,
-                        client_id: client.client_id
-                    }).toString()
-                })
+                requestRevocation(app, client.client_id, tokens.body.refresh_token)
             )
             app.store.failWhen = undefined
             assert(failedRevocation.status === 500, `Expected a 500 first, got ${failedRevocation.status}`)
@@ -1726,6 +1726,67 @@ async function main() {
                 statuses.every(status => status === 400),
                 `Got ${statuses}`
             )
+        })
+
+        // The engine answers invalid_client, which makes Claude Code delete its tokens
+        await test('CIMD: a failed document download during a refresh is temporary, and is logged', async () => {
+            const document = { ...cimdDocument, client_id: 'https://client.example.test/flaky.json' }
+            const client = document as unknown as Registered
+            const redirectUri = document.redirect_uris[0]
+            served.set(document.client_id, document)
+            const signedIn = await signIn(cimdApp, new Browser(), client, 'carol', { redirectUri })
+            const tokens = await exchangeCode(cimdApp, client, signedIn)
+
+            // The engine keeps a copy of the document for the 60 seconds its answer allows. The refresh
+            // token is spent once, so every attempt below has to leave it unspent.
+            const refreshAt = async (seconds: number) => {
+                const logged: string[] = []
+                const result = await quietly(
+                    () => later(seconds, () => refresh(cimdApp, client, tokens.body.refresh_token)),
+                    logged
+                )
+                return { ...result, logged: logged.join('\n') }
+            }
+
+            for (const [name, answer] of [
+                ['ENOTFOUND client.example.test', () => Promise.reject(networkError())],
+                ['unexpected response status 502', () => new Response('Bad gateway', { status: 502 })]
+            ] as const) {
+                served.set(document.client_id, answer)
+                const { status, body, logged } = await refreshAt(120)
+                assert(status === 503, `${name}: ${status} ${JSON.stringify(body)}`)
+                assert(body.error === 'temporarily_unavailable', `${name}: ${JSON.stringify(body)}`)
+                assert(logged.includes('client metadata document fetch failed') && logged.includes(name), logged)
+            }
+
+            // 503 is also how a client learns that its token was not revoked (RFC 7009 section 2.2.1)
+            const revocation = await quietly(() =>
+                later(120, () => requestRevocation(cimdApp, document.client_id, tokens.body.refresh_token))
+            )
+            assert(revocation.status === 503, `Revocation: ${revocation.status}`)
+
+            // The document is there but broken, which only its owner can fix
+            served.set(document.client_id, () => new Response('{"client_id": '))
+            const malformed = await refreshAt(120)
+            assert(malformed.body.error === 'invalid_client', `Malformed: ${JSON.stringify(malformed.body)}`)
+            assert(malformed.logged.includes('client metadata document fetch failed'), `Log: ${malformed.logged}`)
+
+            served.set(document.client_id, document)
+            const restored = await refreshAt(120)
+            assert(restored.status === 200, `The sign-in was lost: ${JSON.stringify(restored.body)}`)
+        })
+
+        await test('CIMD: a failed document download when a sign-in starts is logged', async () => {
+            const clientId = 'https://client.example.test/unreachable.json'
+            served.set(clientId, () => Promise.reject(networkError()))
+            const logged: string[] = []
+            const ended = await quietly(
+                () => new Browser().follow(authorizeUrl(cimdApp, { client_id: clientId } as Registered), isLoginPage),
+                logged
+            ).catch((error: unknown) => error)
+
+            assert(ended instanceof BrowserStopped && ended.status === 400, `Ended at ${String(ended)}`)
+            assert(logged.join().includes('ENOTFOUND client.example.test'), `Log: ${logged}`)
         })
 
         // The engine would download it with no size limit, once per registration or CIMD request
