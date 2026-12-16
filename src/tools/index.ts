@@ -351,18 +351,31 @@ function mergeObjects(schemas: ObjectSchema[], combine: 'allOf' | 'anyOf'): Obje
     }
 }
 
+// One schema inside an entry's `args` or `res`, next to the JSON Schema generated for it
+type SchemaNode = { zodSchema: z.core.$ZodTypes; jsonSchema: z.core.JSONSchema.BaseSchema }
+
 // `io` picks which side of a transform the schema describes: 'input' for what a caller sends
-// (args), 'output' for what a handler returns (res).
-export function schemaToJSONSchema(schema: z.ZodType, io: 'input' | 'output' = 'output') {
+// (args), 'output' for what a handler returns (res). `adjust` may change each node in place.
+export function schemaToJSONSchema(
+    schema: z.ZodType,
+    io: 'input' | 'output' = 'output',
+    adjust?: (node: SchemaNode) => void
+) {
     const jsonSchema: any = z.toJSONSchema(schema, {
         io,
         unrepresentable: 'any',
-        override: (ctx: any) => {
+        override: node => {
             // z.date() is unrepresentable in JSON Schema — emit ISO 8601 string
-            if (ctx.zodSchema?._zod?.def?.type === 'date') {
-                ctx.jsonSchema.type = 'string'
-                ctx.jsonSchema.format = 'date-time'
+            if (node.zodSchema._zod.def.type === 'date') {
+                node.jsonSchema.type = 'string'
+                node.jsonSchema.format = 'date-time'
             }
+
+            // Zod copies `.meta({ id })` here after naming the definition by it. Ajv refuses to
+            // compile a schema with that keyword, and a client may then show no tool at all.
+            delete node.jsonSchema.id
+
+            adjust?.(node)
         }
     })
 
@@ -371,12 +384,98 @@ export function schemaToJSONSchema(schema: z.ZodType, io: 'input' | 'output' = '
     return jsonSchema
 }
 
-// What an MCP client may validate a result against. Only an object root qualifies: MCP's
-// `structuredContent` must be an object, so arrays and unions are returned as text alone.
-export function toToolOutputSchema(res: z.ZodType): ObjectSchema | undefined {
-    const jsonSchema = schemaToJSONSchema(res, 'output')
+// Read on every structured call, and an entry's `res` never changes
+const outputSchemas = new WeakMap<z.ZodType, { schema: ObjectSchema | undefined }>()
 
-    return jsonSchema?.type === 'object' ? jsonSchema : undefined
+/**
+ * What an MCP client may validate a result against, or undefined when the result goes out as
+ * text alone. MCP's `structuredContent` must be an object, so an array, a union or a `res` that
+ * accepts `undefined` doesn't qualify. Neither does a `res` with a transform: the handler
+ * returns the transformed value, and parsing that with `res` would transform it twice.
+ */
+export function toToolOutputSchema(res: z.ZodType): ObjectSchema | undefined {
+    const known = outputSchemas.get(res)
+    if (known) return known.schema
+
+    let hasTransform = false
+    const jsonSchema: JSONSchema = schemaToJSONSchema(res, 'output', node => {
+        const { type } = node.zodSchema._zod.def
+        if (type === 'pipe' || type === 'transform') hasTransform = true
+
+        keepSharedRules(node)
+    })
+
+    const schema = isObjectSchema(jsonSchema) && !hasTransform && !acceptsUndefined(res) ? jsonSchema : undefined
+    outputSchemas.set(res, { schema })
+
+    return schema
+}
+
+// Clients check a result again with their own JSON Schema validator, which reads some rules
+// differently from Zod. It would refuse a result Zod accepted, and one regex it can't compile
+// hides every tool. So outputSchema lists only the rules both sides read the same way; `res`
+// itself is still checked in full on the server.
+function keepSharedRules({ zodSchema, jsonSchema }: SchemaNode): void {
+    const { def } = zodSchema._zod
+
+    switch (def.type) {
+        case 'string':
+        case 'template_literal':
+            // Regex flags are lost, formats differ, and an emoji is two characters to Zod but one
+            // to a validator, so only `maxLength` is safe
+            delete jsonSchema.pattern
+            delete jsonSchema.allOf
+            delete jsonSchema.format
+            delete jsonSchema.minLength
+            break
+
+        case 'number':
+            // In floating point 19.99 is no multiple of 0.01. Zod allows for that.
+            delete jsonSchema.multipleOf
+            break
+
+        case 'object':
+            // JSON has no `undefined`: a key that may hold one can be missing
+            jsonSchema.required = jsonSchema.required?.filter(key => !acceptsUndefined(def.shape[key]))
+            if (!jsonSchema.required?.length) delete jsonSchema.required
+
+            // Each side of an intersection would refuse the other side's fields
+            if (jsonSchema.additionalProperties === false) delete jsonSchema.additionalProperties
+            break
+
+        case 'record':
+            // Keys are always strings in JSON, also where Zod takes them as numbers
+            delete jsonSchema.propertyNames
+            delete jsonSchema.patternProperties
+            if (acceptsUndefined(def.valueType)) delete jsonSchema.required
+            break
+
+        case 'array':
+            // JSON writes an undefined item as null
+            if (acceptsUndefined(def.element)) delete jsonSchema.items
+            break
+
+        case 'tuple':
+            // `items` means every item in older drafts, and only the rest in newer ones
+            delete jsonSchema.prefixItems
+            delete jsonSchema.items
+            break
+
+        case 'union':
+            // Variants told apart by a rule dropped above would both match, and `oneOf` allows one
+            if (jsonSchema.oneOf) jsonSchema.anyOf = jsonSchema.oneOf
+            delete jsonSchema.oneOf
+            break
+    }
+}
+
+function acceptsUndefined(schema: z.core.$ZodType): boolean {
+    try {
+        return z.core.safeParse(schema, undefined).success
+    } catch {
+        // An async or throwing refinement got as far as running, so nothing is sure: promise less
+        return true
+    }
 }
 
 // --- Wire names ---

@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { format, isDeepStrictEqual } from 'node:util'
 import { gzipSync } from 'node:zlib'
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { AuthInfo, OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
@@ -25,7 +26,15 @@ import { BridgeError } from '../src/error'
 import { MCPOptions, mountMCP } from '../src/mcp'
 import { MCPAuth } from '../src/mcp/auth'
 import { createMiddleware } from '../src/middleware'
-import { defineBridge, defineEntry, getTools, handleToolCall, toolSearch, toToolInputSchema } from '../src/tools'
+import {
+    defineBridge,
+    defineEntry,
+    getTools,
+    handleToolCall,
+    toolSearch,
+    toToolInputSchema,
+    toToolOutputSchema
+} from '../src/tools'
 import { entries } from '../src/demo/bridge'
 // Side-effect import: registers the demo's auth middleware (user.* / product.* / order.*),
 // which now runs on tool calls — mirrors how the real server wires it in demo/index.ts.
@@ -639,6 +648,8 @@ async function main() {
     await runErrorTests()
 
     await runDenialTests()
+
+    await runResultTests()
 
     await runIdentityTests()
 
@@ -1611,6 +1622,169 @@ async function runDenialTests() {
         }
         assert(handlerRuns === 0, `The handler ran ${handlerRuns} times`)
     })
+}
+
+// --- Results: what outputSchema promises, and what leaves the server ---
+
+type ResultCase = { res: z.ZodType; value: unknown }
+
+// Results Zod accepts and a client's own JSON Schema validator (Ajv, in the official SDK) would
+// refuse, or whose schema it can't even compile, if outputSchema said everything Zod knows
+const STRUCTURED_CASES: Record<string, ResultCase> = {
+    'an escape Ajv cannot compile': { res: z.string().regex(new RegExp('^\\d{3}\\-\\d{4}$')), value: '555-1234' },
+    'two patterns': {
+        res: z.string().regex(new RegExp('^\\w+\\-\\w+$')).regex(/a/),
+        value: 'a-b'
+    },
+    'a case-insensitive pattern': { res: z.string().regex(/^[a-z]+$/i), value: 'ABC' },
+    'a template literal': { res: z.templateLiteral([z.string().regex(new RegExp('a\\-')), z.number()]), value: 'a-1' },
+    'a URL with a space': { res: z.url(), value: 'https://example.com/a b.png' },
+    'a local date-time': { res: z.iso.datetime({ local: true }), value: '2026-01-01T10:00:00' },
+    'an emoji as two characters': { res: z.string().min(2), value: '\u{1F600}' },
+    'a decimal step': { res: z.number().multipleOf(0.01), value: 19.99 },
+    'a tuple holding undefined': { res: z.tuple([z.string(), z.string().optional()]), value: ['a', undefined] },
+    'an any that is undefined': { res: z.any(), value: undefined },
+    'a list holding undefined': { res: z.array(z.string().optional()), value: ['a', undefined] },
+    'an enum-keyed record with a key missing': {
+        res: z.record(z.enum(['a', 'b']), z.number().optional()),
+        value: { a: 1 }
+    },
+    'a number-keyed record': { res: z.record(z.number(), z.string()), value: { 1: 'one' } },
+    'a pattern-keyed record': {
+        res: z.looseRecord(z.string().regex(new RegExp('^x\\-')), z.number()),
+        value: { 'x-1': 1 }
+    },
+    'an intersection': {
+        res: z.object({ a: z.string() }).and(z.object({ b: z.string() })),
+        value: { a: '1', b: '2' }
+    },
+    'an exclusive union of two strings': { res: z.xor([z.email(), z.uuid()]), value: 'a@example.com' },
+    'a schema with an id': { res: z.object({ id: z.number() }).meta({ id: 'TestOwner' }), value: { id: 1 } },
+    'a nullable date': { res: z.date().nullable(), value: new Date('2026-01-02T03:04:05Z') }
+}
+
+// Results no outputSchema can describe: a transform has already run in the handler, so checking
+// its result against `res` would run it twice
+const TEXT_CASES: Record<string, ResultCase> = {
+    'a transform to a string': {
+        res: z.object({ at: z.date().transform(date => date.toISOString()) }),
+        value: { at: '2026-01-01T00:00:00.000Z' }
+    },
+    'a transform to a number': { res: z.object({ count: z.string().transform(Number) }), value: { count: 4 } },
+    'a codec': {
+        res: z.object({
+            at: z.codec(z.iso.datetime(), z.date(), {
+                decode: text => new Date(text),
+                encode: date => date.toISOString()
+            })
+        }),
+        value: { at: new Date(0) }
+    },
+    'a transform that can run twice': {
+        res: z.object({ cents: z.number().transform(dollars => dollars * 100) }),
+        value: { cents: 500 }
+    },
+    'a transform of the whole result': {
+        res: z.object({ id: z.number() }).transform(({ id }) => ({ id, big: id > 10 })),
+        value: { id: 1, big: false }
+    },
+    'an optional result': { res: z.object({ id: z.number() }).optional(), value: undefined }
+}
+
+async function runResultTests() {
+    console.log('\n--- Results on MCP ---\n')
+
+    const toEntries = (cases: Record<string, ResultCase>, wrap: (resultCase: ResultCase) => ResultCase) =>
+        Object.fromEntries(
+            Object.values(cases).map((resultCase, index) => {
+                const { res, value } = wrap(resultCase)
+                return [`case.${index}`, defineEntry({ res, handler: async () => value })]
+            })
+        )
+
+    // Every case is a field, so its entry has the object root outputSchema needs
+    const structuredEntries = toEntries(STRUCTURED_CASES, ({ res, value }) => ({
+        res: z.object({ field: res }),
+        value: { field: value }
+    }))
+    const textEntries = toEntries(TEXT_CASES, resultCase => resultCase)
+
+    await withMCPClient(structuredEntries, async client => {
+        const { tools } = await client.listTools()
+
+        for (const [index, [name, { value }]] of Object.entries(STRUCTURED_CASES).entries())
+            await test(`the official client accepts ${name} in a result`, async () => {
+                const toolName = `case_${index}`
+                const tool = tools.find(listed => listed.name === toolName)
+                assert(tool?.outputSchema?.type === 'object', 'Expected an outputSchema')
+
+                // Throws when the result doesn't match the outputSchema the client was given
+                const result = await client.callTool({ name: toolName, arguments: {} })
+                const expected = JSON.parse(JSON.stringify({ field: value }))
+                assert(!result.isError, `Got an error: ${JSON.stringify(result.content)}`)
+                assert(
+                    isDeepStrictEqual(result.structuredContent, expected),
+                    `Got ${JSON.stringify(result.structuredContent)}`
+                )
+            })
+    })
+
+    await withMCPClient(textEntries, async client => {
+        const { tools } = await client.listTools()
+
+        for (const [index, [name, { value }]] of Object.entries(TEXT_CASES).entries())
+            await test(`${name} arrives as the handler returned it, as text`, async () => {
+                const toolName = `case_${index}`
+                const tool = tools.find(listed => listed.name === toolName)
+                assert(!!tool && !tool.outputSchema, `Listed with outputSchema ${JSON.stringify(tool?.outputSchema)}`)
+
+                const result = await client.callTool({ name: toolName, arguments: {} })
+                assert(!result.isError, `Got an error: ${JSON.stringify(result.content)}`)
+                assert(
+                    isDeepStrictEqual(result.content, [{ type: 'text', text: JSON.stringify(value) ?? '' }]),
+                    `Got ${JSON.stringify(result.content)}`
+                )
+            })
+    })
+
+    await test('outputSchema still tells the model the fields, their types and their limits', () => {
+        const schema = toToolOutputSchema(
+            z.object({
+                email: z.email().max(100).describe('Primary email'),
+                age: z.int().min(0),
+                joinedAt: z.date().optional(),
+                tags: z.array(z.string())
+            })
+        )
+        const expected = {
+            type: 'object',
+            properties: {
+                email: { type: 'string', maxLength: 100, description: 'Primary email' },
+                age: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+                joinedAt: { type: 'string', format: 'date-time' },
+                tags: { type: 'array', items: { type: 'string' } }
+            },
+            required: ['email', 'age', 'tags']
+        }
+        assert(isDeepStrictEqual(schema, expected), `Got ${JSON.stringify(schema)}`)
+    })
+}
+
+// The official SDK's client, connected to an attach_all server for `testEntries`
+async function withMCPClient(
+    testEntries: Parameters<typeof defineBridge>[0],
+    run: (client: Client) => Promise<void>
+): Promise<void> {
+    const { server, url } = await startMCPServer({ toolMode: 'attach_all' }, testEntries)
+    const client = new Client({ name: 'test', version: '0.0.0' })
+
+    try {
+        await client.connect(new StreamableHTTPClientTransport(new URL(url)))
+        await run(client)
+    } finally {
+        await client.close()
+        server.close()
+    }
 }
 
 // --- Phase 4: one identity on MCP and tool_script ---
