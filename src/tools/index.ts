@@ -175,42 +175,50 @@ function parseArgs(schema: z.ZodType, input: unknown): unknown {
 const ISO_DATE_STRING = z.union([z.iso.datetime({ offset: true, local: true }), z.iso.date()])
 
 function convertDateStrings(input: unknown, issues: readonly z.core.$ZodIssue[]): unknown {
-    let converted = input
+    // Holds the input, so a date that is the whole input is replaced like one inside it
+    const root = { input }
 
-    for (const issue of issues) {
-        if (issue.code !== 'invalid_type' || issue.expected !== 'date') continue
-
-        const value = valueAt(converted, issue.path)
-        if (!ISO_DATE_STRING.safeParse(value).success) continue
-
-        converted = withValueAt(converted, issue.path, new Date(String(value)))
+    // Every container on the way to a date is copied the first time it is met: the caller's own
+    // args never change, and an array of 50,000 dates is copied once rather than 50,000 times
+    const copies = new Map<object, object>()
+    const copyOf = (container: object): object => {
+        const copy = copies.get(container) ?? (Array.isArray(container) ? [...container] : { ...container })
+        copies.set(container, copy)
+        return copy
     }
 
-    return converted
+    for (const path of datePathsOf(issues, ['input'])) {
+        const value = valueAt(root, path)
+        if (!ISO_DATE_STRING.safeParse(value).success) continue
+
+        let source: object = root
+        let copy = copyOf(root)
+        for (const key of path.slice(0, -1)) {
+            source = Reflect.get(source, key)
+            Reflect.set(copy, key, copyOf(source))
+            copy = copyOf(source)
+        }
+        Reflect.set(copy, path[path.length - 1], new Date(String(value)))
+    }
+
+    return copies.size ? Reflect.get(copyOf(root), 'input') : input
 }
+
+// Where Zod wanted a date. A failed union keeps each variant's issues to itself, relative to the
+// union's own path.
+const datePathsOf = (issues: readonly z.core.$ZodIssue[], parentPath: readonly PropertyKey[]): PropertyKey[][] =>
+    issues.flatMap(issue => {
+        const path = [...parentPath, ...issue.path]
+
+        if (issue.code === 'invalid_union') return issue.errors.flatMap(variant => datePathsOf(variant, path))
+        return issue.code === 'invalid_type' && issue.expected === 'date' ? [path] : []
+    })
 
 const isIndexable = (value: unknown): value is Record<PropertyKey, unknown> =>
     typeof value === 'object' && value !== null
 
 const valueAt = (input: unknown, path: readonly PropertyKey[]): unknown =>
     path.reduce<unknown>((value, key) => (isIndexable(value) ? Reflect.get(value, key) : undefined), input)
-
-// Copies along the path, so the caller's own args object is never mutated
-function withValueAt(input: unknown, path: readonly PropertyKey[], value: unknown): unknown {
-    if (!path.length) return value
-
-    const [key, ...rest] = path
-
-    if (Array.isArray(input)) {
-        const copy = [...input]
-        copy[Number(key)] = withValueAt(input[Number(key)], rest, value)
-        return copy
-    }
-
-    if (isIndexable(input)) return { ...input, [key]: withValueAt(Reflect.get(input, key), rest, value) }
-
-    return input
-}
 
 /**
  * Bundle an entry's schema and handler into a single, self-contained object.

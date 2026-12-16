@@ -1108,6 +1108,59 @@ async function runSafetyAndSchemaTests() {
         assert(result.reminderCount === 2, `Expected 2 reminders, got ${result.reminderCount}`)
     })
 
+    await test('a z.date() arg accepts an ISO string inside a union', async () => {
+        const unionEntries = {
+            'event.move': defineEntry({
+                args: z.object({
+                    to: z.union([z.date(), z.number()]),
+                    change: z.union([
+                        z.object({ kind: z.literal('once'), at: z.date() }),
+                        z.object({ kind: z.literal('weekly'), from: z.date(), days: z.array(z.date()) })
+                    ])
+                }),
+                res: z.object({ years: z.array(z.number()) }),
+                handler: async ({ to, change }) => {
+                    const dates = change.kind === 'weekly' ? [change.from, ...change.days] : [change.at]
+                    return { years: [new Date(to).getUTCFullYear(), ...dates.map(date => date.getUTCFullYear())] }
+                }
+            })
+        }
+        const result = await handleToolCall(defineBridge(unionEntries), unionEntries, {
+            name: 'event_move',
+            arguments: {
+                to: '2026-03-01T10:00:00Z',
+                change: { kind: 'weekly', from: '2027-01-01', days: ['2028-01-01', '2029-01-01'] }
+            }
+        })
+        assert(isDeepStrictEqual(result, { years: [2026, 2027, 2028, 2029] }), `Got ${JSON.stringify(result)}`)
+    })
+
+    // Each date used to copy the whole array it sits in: 50,000 of them blocked the server for a minute
+    await test('50,000 ISO dates parse in under a second, and the caller keeps its own args', async () => {
+        const bulkBridge = defineBridge({
+            'event.import': defineEntry({
+                args: z.object({ events: z.array(z.object({ at: z.date() })), skip: z.array(z.date()) }),
+                res: z.number(),
+                handler: async ({ events, skip }) =>
+                    events.filter(event => event.at instanceof Date).length +
+                    skip.filter(date => date instanceof Date).length
+            })
+        })
+        const args = {
+            events: Array.from({ length: 25_000 }, () => ({ at: '2026-01-01' })),
+            skip: Array(25_000).fill('2026-01-02T00:00:00Z')
+        }
+        const before = structuredClone(args)
+        const startTime = Date.now()
+        // Typed for a caller in TypeScript, who passes dates; JSON can only carry strings
+        const converted = await bulkBridge['event.import'](args as never, {})
+        const elapsed = Date.now() - startTime
+
+        assert(converted === 50_000, `Expected 50,000 dates, got ${converted}`)
+        assert(elapsed < 1000, `Took ${elapsed} ms`)
+        assert(isDeepStrictEqual(args, before), 'The caller args were changed')
+    })
+
     await test('a z.date() arg still rejects a string that is not an ISO date', async () => {
         await expectReject(
             () =>
