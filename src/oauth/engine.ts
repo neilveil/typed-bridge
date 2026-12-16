@@ -57,6 +57,9 @@ export function createEngine(settings: EngineSettings): Provider {
         features: {
             // On by default, and its built-in form signs anyone in as any account
             devInteractions: { enabled: false },
+            // On by default too. The MCP endpoint takes plain Bearer tokens and checks no proof, so a
+            // token bound to a key would be accepted from anyone holding it.
+            dPoP: { enabled: false },
             revocation: { enabled: true },
             registration: { enabled: settings.dcr },
             clientIdMetadataDocument: {

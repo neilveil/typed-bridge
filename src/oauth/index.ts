@@ -105,6 +105,11 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
             const accessToken = await provider.AccessToken.find(token)
             if (!accessToken) throw new OAuthError(OAuthErrorCode.InvalidToken, 'Unknown or expired access token')
 
+            // DPoP is off, so no token should be bound to a key. One that is was never meant to
+            // work without its proof, which nothing here checks.
+            if (accessToken.jkt)
+                throw new OAuthError(OAuthErrorCode.InvalidToken, 'This access token needs a DPoP proof')
+
             const grant = await provider.Grant.find(accessToken.grantId)
             if (!grant) throw new OAuthError(OAuthErrorCode.InvalidToken, 'The sign-in was revoked or has expired')
 

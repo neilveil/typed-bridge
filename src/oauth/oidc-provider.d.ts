@@ -51,6 +51,8 @@ declare module 'oidc-provider' {
         scope?: string
         exp: number
         aud?: string | string[]
+        // The key a DPoP token is bound to
+        jkt?: string
     }
 
     export interface GrantInstance {

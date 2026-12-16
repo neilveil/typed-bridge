@@ -5,7 +5,7 @@
  *
  * Run: npm run test:oauth
  */
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { Server } from 'node:http'
@@ -381,24 +381,28 @@ async function signIn(
     return { code: code!, verifier, redirectUri, resource, params }
 }
 
-async function tokenRequest(app: TestApp, form: Record<string, string>) {
+async function tokenRequest(app: TestApp, form: Record<string, string>, headers: Record<string, string> = {}) {
     const response = await fetch(app.metadata.token_endpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
         body: new URLSearchParams(form).toString()
     })
     return { status: response.status, body: (await response.json()) as Record<string, any> }
 }
 
-const exchangeCode = (app: TestApp, client: Registered, signedIn: SignIn) =>
-    tokenRequest(app, {
-        grant_type: 'authorization_code',
-        code: signedIn.code,
-        redirect_uri: signedIn.redirectUri,
-        code_verifier: signedIn.verifier,
-        client_id: client.client_id,
-        resource: signedIn.resource
-    })
+const exchangeCode = (app: TestApp, client: Registered, signedIn: SignIn, headers?: Record<string, string>) =>
+    tokenRequest(
+        app,
+        {
+            grant_type: 'authorization_code',
+            code: signedIn.code,
+            redirect_uri: signedIn.redirectUri,
+            code_verifier: signedIn.verifier,
+            client_id: client.client_id,
+            resource: signedIn.resource
+        },
+        headers
+    )
 
 const refresh = (app: TestApp, client: Registered, refreshToken: string, resource?: string) =>
     tokenRequest(app, {
@@ -407,6 +411,17 @@ const refresh = (app: TestApp, client: Registered, refreshToken: string, resourc
         client_id: client.client_id,
         ...(resource && { resource })
     })
+
+// A valid DPoP proof (RFC 9449) for one token request, signed with a key made for it
+function dpopProof(tokenEndpoint: string): string {
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+    const header = { typ: 'dpop+jwt', alg: 'ES256', jwk: publicKey.export({ format: 'jwk' }) }
+    const claims = { jti: randomUUID(), htm: 'POST', htu: tokenEndpoint, iat: Math.floor(Date.now() / 1000) }
+    const input = `${encode(header)}.${encode(claims)}`
+    const signature = sign('sha256', Buffer.from(input), { key: privateKey, dsaEncoding: 'ieee-p1363' })
+    return `${input}.${signature.toString('base64url')}`
+}
 
 async function revoke(app: TestApp, clientId: string, token: string) {
     const response = await fetch(app.metadata.revocation_endpoint, {
@@ -889,6 +904,33 @@ async function main() {
                 accessToken.exp - accessToken.iat === 3600,
                 `Access token lasts ${accessToken.exp - accessToken.iat}s`
             )
+        })
+
+        await test('DPoP is off: a token request with a DPoP proof gets a plain Bearer token', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'), {
+                DPoP: dpopProof(app.metadata.token_endpoint)
+            })
+            assert(tokens.status === 200, `Token request failed: ${JSON.stringify(tokens.body)}`)
+            assert(tokens.body.token_type === 'Bearer', `token_type ${tokens.body.token_type}`)
+        })
+
+        await test("the engine's own discovery document does not offer DPoP", async () => {
+            const discovery = await (await fetch(`${app.issuer}/.well-known/openid-configuration`)).json()
+            assert(discovery.issuer === app.issuer, `Not the engine's metadata: ${JSON.stringify(discovery)}`)
+            assert(!('dpop_signing_alg_values_supported' in discovery), 'The engine advertises DPoP')
+        })
+
+        await test('a token bound to a DPoP key is refused as a plain Bearer token', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+            assert((await whoami(app.mcpUrl, tokens.body.access_token)).status === 200, 'The token never worked')
+
+            // As stored by an engine with DPoP on
+            const key = `oauth:AccessToken:${tokens.body.access_token}`
+            await app.store.set(key, { ...((await app.store.get(key)) as object), jkt: 'a-key-thumbprint' }, 3600)
+            const bound = await whoami(app.mcpUrl, tokens.body.access_token)
+            assert(bound.status === 401, `Expected 401, got ${bound.status}`)
         })
 
         await test('two accounts on two labels, in one browser: each token works only on its own URL', async () => {
