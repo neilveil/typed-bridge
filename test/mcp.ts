@@ -1133,6 +1133,58 @@ async function runSafetyAndSchemaTests() {
         assert(Object.getPrototypeOf(bridge) === null, 'The bridge should be built on Object.create(null)')
     })
 
+    // An HTTP-only entry is never a tool, so tool names can't clash with it
+    await test('an entry hidden from both surfaces may use any name, also a reserved or taken one', async () => {
+        const hidden = (value: string) =>
+            defineEntry({ mcp: false, llm: false, res: z.string(), handler: async () => value })
+        const visible = (value: string) => defineEntry({ res: z.string(), handler: async () => value })
+
+        const nameEntries = {
+            'tool.search': hidden('http-only'),
+            tool_use: hidden('http-only'),
+            badge_fetch: hidden('http-only'),
+            'badge.fetch': visible('visible'),
+            'team.fetch': visible('visible'),
+            team_fetch: hidden('http-only'),
+            'plan.fetch': hidden('http-only'),
+            plan_fetch: hidden('http-only')
+        }
+        const nameBridge = defineBridge(nameEntries)
+
+        // A hidden entry never stands in front of a visible one listed by the same name
+        for (const name of ['badge_fetch', 'badge.fetch', 'team_fetch', 'team.fetch']) {
+            const direct = await handleToolCall(nameBridge, nameEntries, { name, arguments: {} })
+            assert(direct === 'visible', `${name}: the direct call ran the ${direct} entry`)
+
+            const used = await handleToolCall(
+                nameBridge,
+                nameEntries,
+                { name: 'tool_use', arguments: { name } },
+                onDemand
+            )
+            assert(used === 'visible', `${name}: tool_use ran the ${used} entry`)
+        }
+
+        await expectReject(
+            () => handleToolCall(nameBridge, nameEntries, { name: 'plan_fetch', arguments: {} }),
+            'Tool not found: plan_fetch'
+        )
+    })
+
+    await test('a name that two entries on one surface share, or a reserved one, still stops startup', () => {
+        const visible = defineEntry({ llm: false, res: z.string(), handler: async () => '' })
+
+        for (const names of [['badge.fetch', 'badge_fetch'], ['tool.search']]) {
+            let message = ''
+            try {
+                defineBridge(Object.fromEntries(names.map(name => [name, visible])))
+            } catch (error: unknown) {
+                message = String(error)
+            }
+            assert(message.includes(names[0]), `Expected an error naming ${names[0]}, got "${message}"`)
+        }
+    })
+
     await test('a .default() field is optional in the listed schema', () => {
         const tools = getTools(entries, { toolMode: 'attach_all', format: 'json-schema' }) as {
             name: string

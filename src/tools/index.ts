@@ -68,13 +68,10 @@ export type ToolSurface = 'llm' | 'mcp'
 // An entry is exposed to a surface unless it explicitly opts out via its flag. Anything that
 // isn't shaped like an entry (an inherited Object.prototype member reached by name) is not
 // an entry at all, so it is never visible.
-export function isEntryVisible(entry: BridgeEntry | undefined, surface: ToolSurface): boolean {
+export function isEntryVisible(entry: BridgeEntry | undefined, surface: ToolSurface): entry is BridgeEntry {
     if (typeof entry?.handler !== 'function') return false
     return surface === 'mcp' ? entry.mcp !== false : entry.llm !== false
 }
-
-// The entry registered under `name`, never an inherited member
-export const getEntry = (entries: BridgeEntries, name: string): BridgeEntry | undefined => getOwn(entries, name)
 
 // Names the tool that was asked for, so a surface can tell a call to a tool that doesn't
 // exist (a protocol error on MCP) from a missing tool named inside tool_use or a script
@@ -133,19 +130,24 @@ export function defineBridge<T extends BridgeEntries>(entries: T): ExtractHandle
     const wireNameOwners = new Map<string, string>()
 
     for (const [key, entry] of Object.entries(entries)) {
-        const wireName = toWireName(key)
+        // An entry hidden from both surfaces is never a tool, so it can use any name
+        if (isEntryVisible(entry, 'mcp') || isEntryVisible(entry, 'llm')) {
+            const wireName = toWireName(key)
 
-        // Reserved: these names drive the on_demand discovery flow. An entry using one
-        // would be shadowed by the meta-tool in handleToolCall and never reachable by name.
-        if (isMetaToolName(wireName))
-            throw new Error(`Entry name "${key}" is reserved for a meta-tool — rename the entry.`)
+            // Reserved: these names drive the on_demand discovery flow. An entry using one
+            // would be shadowed by the meta-tool in handleToolCall and never reachable by name.
+            if (isMetaToolName(wireName))
+                throw new Error(`Entry name "${key}" is reserved for a meta-tool — rename the entry.`)
 
-        // 'user.fetch' and 'user_fetch' would both be listed as user_fetch, and only one of
-        // them could ever be called
-        const owner = wireNameOwners.get(wireName)
-        if (owner)
-            throw new Error(`Entries "${owner}" and "${key}" are both listed as the tool "${wireName}" — rename one.`)
-        wireNameOwners.set(wireName, key)
+            // 'user.fetch' and 'user_fetch' would both be listed as user_fetch, and only one of
+            // them could ever be called
+            const owner = wireNameOwners.get(wireName)
+            if (owner)
+                throw new Error(
+                    `Entries "${owner}" and "${key}" are both listed as the tool "${wireName}" — rename one.`
+                )
+            wireNameOwners.set(wireName, key)
+        }
 
         bridge[key] = async (...handlerArgs: any[]) => {
             if (entry.args) handlerArgs[0] = parseArgs(entry.args, handlerArgs[0])
@@ -485,13 +487,30 @@ function acceptsUndefined(schema: z.core.$ZodType): boolean {
 // as 'user_fetch'. HTTP routes and middleware patterns keep the dotted entry key.
 export const toWireName = (entryKey: string): string => entryKey.replace(/\./g, '_')
 
-// The entry key a tool call names, in either form. An exact key wins, so an app that never
-// used dots keeps working unchanged.
-export function resolveEntryKey(entries: BridgeEntries, name: string): string | undefined {
-    if (getEntry(entries, name)) return name
+/**
+ * The entry a tool call on `surface` names, by its wire name or its entry key, or a "Tool not
+ * found" error. An exact key wins, so an app that never used dots keeps working unchanged. Only
+ * the surface's own entries are searched: a hidden one can't stand in front of a visible one.
+ */
+export function visibleEntry(
+    entries: BridgeEntries,
+    name: string,
+    surface: ToolSurface
+): { entryKey: string; entry: BridgeEntry } {
+    const exact = getOwn(entries, name)
+    if (isEntryVisible(exact, surface)) return { entryKey: name, entry: exact }
 
-    return Object.keys(entries).find(key => toWireName(key) === name)
+    for (const [entryKey, entry] of Object.entries(entries))
+        if (toWireName(entryKey) === name && isEntryVisible(entry, surface)) return { entryKey, entry }
+
+    throw toolNotFound(name)
 }
+
+// Both are `visibleEntry` in pieces, without the visibility check. Only script.ts still uses them.
+export const getEntry = (entries: BridgeEntries, name: string): BridgeEntry | undefined => getOwn(entries, name)
+
+export const resolveEntryKey = (entries: BridgeEntries, name: string): string | undefined =>
+    getEntry(entries, name) ? name : Object.keys(entries).find(key => toWireName(key) === name)
 
 // --- Direct tool generation (attach all tools to LLM) ---
 
@@ -772,9 +791,7 @@ export function toolSearch(entries: BridgeEntries, query?: string, surface: Tool
 }
 
 export function toolDescribe(entries: BridgeEntries, name: string, surface: ToolSurface = 'llm') {
-    const entryKey = resolveEntryKey(entries, name)
-    const entry = entryKey ? getEntry(entries, entryKey) : undefined
-    if (!entryKey || !entry || !isEntryVisible(entry, surface)) throw toolNotFound(name)
+    const { entryKey, entry } = visibleEntry(entries, name, surface)
 
     return {
         name: toWireName(entryKey),
@@ -891,10 +908,7 @@ export async function handleMetaToolCall(
 
         case 'tool_use': {
             const args = toolCall.arguments as { name: string; arguments?: Record<string, unknown> }
-
-            const entryKey = resolveEntryKey(entries, args.name)
-            const entry = entryKey ? getEntry(entries, entryKey) : undefined
-            if (!entryKey || !entry || !isEntryVisible(entry, surface)) throw toolNotFound(args.name)
+            const { entryKey, entry } = visibleEntry(entries, args.name, surface)
 
             return toolUse(bridge, entryKey, args.arguments || {}, context, caller, { entry, surface })
         }
@@ -984,9 +998,7 @@ async function dispatchToolCall(
     }
 
     // Direct entry call, by its wire name or its entry key: respect per-surface visibility.
-    const entryKey = resolveEntryKey(entries, toolCall.name)
-    const entry = entryKey ? getEntry(entries, entryKey) : undefined
-    if (!entryKey || !entry || !isEntryVisible(entry, surface)) throw toolNotFound(toolCall.name)
+    const { entryKey, entry } = visibleEntry(entries, toolCall.name, surface)
 
     // `toolUse` runs the middleware chain and enforces tbConfig.maxToolOutputChars on the
     // executed result — the only place output is unbounded. Discovery results (tool_search /

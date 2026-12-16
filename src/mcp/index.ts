@@ -22,18 +22,17 @@ import {
     Bridge,
     BridgeEntries,
     BridgeEntry,
-    getEntry,
     handleToolCall,
     isEntryVisible,
     isMetaToolName,
     MetaToolDef,
     metaToolDefs,
-    resolveEntryKey,
     ToolMode,
     ToolNotFoundError,
     toToolInputSchema,
     toToolOutputSchema,
-    toWireName
+    toWireName,
+    visibleEntry
 } from '../tools'
 
 /**
@@ -288,10 +287,9 @@ const toMCPTool = (tool: MetaToolDef): Tool => ({
 function structuredEntryFor(entries: BridgeEntries, name: string): BridgeEntry | undefined {
     if (isMetaToolName(name)) return undefined
 
-    const entryKey = resolveEntryKey(entries, name)
-    const entry = entryKey ? getEntry(entries, entryKey) : undefined
+    const { entry } = visibleEntry(entries, name, 'mcp')
 
-    return entry && toToolOutputSchema(entry.res) ? entry : undefined
+    return toToolOutputSchema(entry.res) ? entry : undefined
 }
 
 // A result with a declared object schema goes out as `structuredContent`, parsed with `res` so
