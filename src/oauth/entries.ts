@@ -7,8 +7,14 @@ const requestArgs = z.object({ requestId: z.string().min(1).max(256) })
 
 const requestDetails = z.object({
     requestId: z.string(),
+    // What the client calls itself. Anyone can register any name.
     clientName: z.string().nullable(),
+    // The host that publishes the client's metadata document, or null for a client that
+    // registered itself
     clientHost: z.string().nullable(),
+    // Whether `clientHost` is proven. False means nothing about who the client is was checked.
+    clientVerified: z.boolean(),
+    // Where the sign-in goes once approved. Null for an app's own URL scheme.
     redirectHost: z.string().nullable(),
     scopes: z.array(z.string()),
     accountLabel: z.string().nullable(),

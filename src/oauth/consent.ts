@@ -100,10 +100,16 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
             const resources = requestedResources(interaction, settings)
             const resource = settings.resource()
 
+            // A CIMD client's ID is the https URL the engine fetched its metadata from, so that
+            // host is proven. A DCR client's ID is random, and all it says about itself,
+            // `client_uri` included, is its own claim.
+            const clientHost = client ? hostOf(clientId) : null
+
             return {
                 requestId: interaction.uid,
                 clientName: client?.clientName ?? null,
-                clientHost: hostOf(clientId) ?? hostOf(client?.clientUri),
+                clientHost,
+                clientVerified: clientHost !== null,
                 redirectHost: hostOf(params.redirect_uri),
                 scopes: requestedScopes(interaction),
                 accountLabel: (resource && labelOfResource(resource, resources[0])) ?? null,

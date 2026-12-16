@@ -31,7 +31,6 @@ declare module 'oidc-provider' {
     export interface Client {
         clientId: string
         clientName?: string
-        clientUri?: string
         redirectUris: string[]
         grantTypeAllowed(type: string): boolean
     }

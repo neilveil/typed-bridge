@@ -270,6 +270,7 @@ type RequestDetails = {
     requestId: string
     clientName: string | null
     clientHost: string | null
+    clientVerified: boolean
     redirectHost: string | null
     scopes: string[]
     accountLabel: string | null
@@ -1013,6 +1014,24 @@ async function main() {
             assert(second.status === 409, `Expected 409, got ${second.status}`)
         })
 
+        await test('a self-registered client cannot claim a host: no clientHost, not verified', async () => {
+            const redirectUri = 'https://evil.example.test/callback'
+            const client = await register(app, {
+                client_name: 'Claude',
+                client_uri: 'https://claude.ai',
+                redirect_uris: [redirectUri]
+            })
+            const atLogin = await new Browser().follow(authorizeUrl(app, client, { redirectUri }), isLoginPage)
+            const requestId = atLogin.searchParams.get('request')
+            const { status, body } = await bridgeCall(app, 'oauth.request', { requestId }, 'alice')
+
+            assert(status === 200, `oauth.request: ${status} ${JSON.stringify(body)}`)
+            assert(body.clientHost === null, `clientHost ${body.clientHost}`)
+            assert(body.clientVerified === false, `clientVerified ${body.clientVerified}`)
+            assert(body.redirectHost === 'evil.example.test', `redirectHost ${body.redirectHost}`)
+            assert(!JSON.stringify(body).includes('claude.ai'), `The claimed host is shown: ${JSON.stringify(body)}`)
+        })
+
         await test('a denied sign-in returns access_denied to the client', async () => {
             const client = await register(app)
             const params = await new Browser().authorize(authorizeUrl(app, client), CALLBACK, requestId =>
@@ -1154,6 +1173,7 @@ async function main() {
             )
             assert(provider.storedClient?.client_id === CIMD_CLIENT_ID, `client_id ${provider.storedClient?.client_id}`)
             assert(shownRequests[0]?.clientHost === 'client.example.test', `clientHost ${shownRequests[0]?.clientHost}`)
+            assert(shownRequests[0]?.clientVerified === true, `clientVerified ${shownRequests[0]?.clientVerified}`)
             assert(shownRequests[0]?.clientName === 'CIMD test client', `clientName ${shownRequests[0]?.clientName}`)
         })
     } finally {

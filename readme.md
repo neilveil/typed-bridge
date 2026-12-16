@@ -364,14 +364,25 @@ const requestId = new URLSearchParams(location.search).get('request') ?? ''
 typedBridgeConfig.headers.Authorization = `Bearer ${await signIn({ selectAccount: true })}`
 
 const request = await bridge['oauth.request']({ requestId })
-// Show request.clientName, request.clientHost, request.redirectHost and request.accountLabel.
-// request.localhostRedirect means the token goes to an app on this computer, such as an IDE
-// or a CLI: say so, since any local app can start a sign-in.
 
-const approve = await askUser(request)
+// Any client can register any name, so never show the name alone
+const clientName = request.clientName ?? 'An unnamed app'
+
+const approve = await askUser({
+    client: `${clientName} (${request.clientVerified ? request.clientHost : 'unverified'})`,
+    // Where the sign-in goes once approved
+    sendsTo: request.redirectHost ?? 'an app on this device',
+    // True for an app on this computer, such as an IDE or a CLI. Say so: any local app can ask.
+    onThisComputer: request.localhostRedirect,
+    scopes: request.scopes,
+    account: request.accountLabel
+})
+
 const { redirectTo } = await bridge['oauth.decide']({ requestId, approve })
 location.assign(redirectTo)
 ```
+
+**Show who is asking, and what was checked.** `clientName` is the client's own claim. `clientHost` is the host that publishes the client's details, and it's proven: `clientVerified` is `true` only then. A client that registered itself (DCR) has `clientHost: null` and `clientVerified: false`, so mark its name as unverified. Always show `redirectHost`, because that is where the sign-in really goes. It is `null` when the client is an app with its own URL scheme.
 
 Open `redirectTo` with a full-page navigation, never `fetch`. It lands on Typed Bridge, which checks a cookie it set in this browser when the sign-in started, so a leaked request ID can't finish someone else's sign-in. Each request can be answered once.
 
