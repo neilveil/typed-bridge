@@ -1,4 +1,4 @@
-import { Application, Request, Response } from 'express'
+import { Application, Request, RequestHandler, Response } from 'express'
 import { AuthInfo, OAuthError, OAuthErrorCode, OAuthMetadata } from '@modelcontextprotocol/server'
 import { MCPAuth, MCPResource } from '../mcp/auth'
 import { consentEntries, mountConsentRoutes } from './consent'
@@ -37,8 +37,6 @@ export type MCPOAuthOptions = {
     cimd?: boolean
     // Serve '<mcp path>/:label', each label its own resource and sign-in. Default true.
     accountLabels?: boolean
-    // Set behind a TLS-terminating proxy, so the engine reads X-Forwarded-Proto. Default false.
-    trustProxy?: boolean
     // Checked before the bearer check on every MCP request. A hit lets the request in as
     // `via: 'static'`, so existing API keys keep working.
     verifyStaticToken?: (req: Request) => Promise<{ subject: string; scopes?: string[] } | null>
@@ -78,7 +76,6 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
         jwks: options.jwks,
         dcr: options.dcr ?? true,
         cimd: options.cimd ?? true,
-        trustProxy: options.trustProxy ?? false,
         resource: currentResource
     }
 
@@ -133,6 +130,7 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
             resource = mcpResource
 
             mountAuthorizationServerMetadata(app, metadata)
+            app.use('/oauth', forwardedFrom(publicUrl))
             mountConsentRoutes(app, provider, consent)
             app.use('/oauth', provider.callback())
         },
@@ -153,6 +151,18 @@ function mountAuthorizationServerMetadata(app: Application, metadata: OAuthMetad
     app.get(paths, (_req: Request, res: Response) => {
         res.set('Access-Control-Allow-Origin', '*').json(metadata)
     })
+}
+
+// The engine takes its host and scheme from these two headers. Behind a proxy the request itself
+// says neither, and a client can send anything, so they always come from publicUrl.
+function forwardedFrom(publicUrl: string): RequestHandler {
+    const { host, protocol } = new URL(publicUrl)
+
+    return (req, _res, next) => {
+        req.headers['x-forwarded-host'] = host
+        req.headers['x-forwarded-proto'] = protocol.slice(0, -1)
+        next()
+    }
 }
 
 // Fails at startup on anything that would only break on a user's first sign-in. Returns the

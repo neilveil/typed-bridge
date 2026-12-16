@@ -30,7 +30,6 @@ export type EngineSettings = {
     jwks?: { keys: object[] }
     dcr: boolean
     cimd: boolean
-    trustProxy: boolean
     // The MCP endpoint as a resource, known once it is mounted
     resource: () => MCPResource | undefined
 }
@@ -143,7 +142,9 @@ export function createEngine(settings: EngineSettings): Provider {
         ...(testFetch && { fetch: testFetch })
     })
 
-    provider.proxy = settings.trustProxy
+    // The engine builds its URLs, and decides whether a cookie is Secure, from X-Forwarded-Host
+    // and -Proto. `mcpOAuth` sets both from publicUrl on every request, over anything sent.
+    provider.proxy = true
 
     provider.on('server_error', (_ctx: unknown, error: unknown) => {
         if (config.logs.error) console.error('OAUTH | server error ::', error)

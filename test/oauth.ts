@@ -8,7 +8,7 @@
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { Server } from 'node:http'
+import { IncomingMessage, OutgoingHttpHeaders, request as httpRequest, Server } from 'node:http'
 import { createServer as createTlsServer } from 'node:https'
 import { AddressInfo, createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
@@ -394,6 +394,15 @@ function autoSubmitForm(html: string): { action: string; fields: Record<string, 
         fields[name] = unescapeHtml(value)
 
     return { action: unescapeHtml(action), fields }
+}
+
+// A GET that can send its own Host header, which fetch doesn't allow
+async function httpGet(url: URL, headers: OutgoingHttpHeaders) {
+    const request = httpRequest(url, { headers }).end()
+    const [response] = (await once(request, 'response')) as [IncomingMessage]
+    let body = ''
+    for await (const chunk of response) body += chunk
+    return { status: response.statusCode, headers: response.headers, body }
 }
 
 // --- The app's login page, as calls the page would make ---
@@ -1584,6 +1593,63 @@ async function main() {
     } finally {
         app.close()
     }
+
+    // Behind a proxy that terminates TLS, the request carries the proxy's own Host and scheme, or
+    // whatever the client put in X-Forwarded-*
+    await test('behind a TLS proxy every URL and cookie follows publicUrl, whatever the headers say', async () => {
+        const proxied = await startApp({ publicUrl: 'https://api.example.test' })
+        const client = await register({
+            ...proxied,
+            metadata: { registration_endpoint: `${proxied.listenUrl}/oauth/reg` }
+        } as TestApp)
+
+        try {
+            for (const spoofed of [
+                {},
+                { 'x-forwarded-host': 'evil.example.test', 'x-forwarded-proto': 'http' },
+                { host: '127.0.0.1:1' }
+            ]) {
+                const cookies: string[] = []
+                // Opens a public URL the way the proxy does: over plain http, at the app's own port
+                const open = async (url: URL) => {
+                    const { status, headers, body } = await httpGet(
+                        new URL(url.pathname + url.search, proxied.listenUrl),
+                        {
+                            ...spoofed,
+                            cookie: cookies.map(line => line.split(';')[0]).join('; ')
+                        }
+                    )
+                    cookies.push(...(headers['set-cookie'] ?? []))
+                    return { status, location: headers.location ?? '', body }
+                }
+
+                const authorized = await open(authorizeUrl(proxied, client))
+                const atLogin = await open(new URL(authorized.location, proxied.issuer))
+                const requestId = new URL(atLogin.location).searchParams.get('request')!
+                const completionUrl = await answerAs({ ...proxied, publicUrl: proxied.listenUrl }, requestId, 'alice')
+                const completed = await open(new URL(completionUrl))
+                assert(
+                    completed.location.startsWith('https://api.example.test/oauth/auth/'),
+                    `${JSON.stringify(spoofed)}: sent to ${completed.location} (${completed.status})`
+                )
+                const finished = await open(new URL(completed.location))
+                assert(finished.location.startsWith(CALLBACK), `Finished at ${finished.location} (${finished.status})`)
+                assert(cookies.length > 4, `Only ${cookies.length} cookies were set`)
+                const insecure = cookies.filter(line => !/; secure/i.test(line))
+                assert(insecure.length === 0, `Without Secure: ${insecure}`)
+
+                const discovery = JSON.parse(
+                    (await open(new URL(`${proxied.issuer}/.well-known/openid-configuration`))).body
+                )
+                assert(
+                    discovery.token_endpoint === 'https://api.example.test/oauth/token',
+                    `Engine discovery: ${discovery.token_endpoint}`
+                )
+            }
+        } finally {
+            proxied.close()
+        }
+    })
 
     // CIMD needs an https client ID on the public internet, so its document is served in
     // process through the internal test hook
