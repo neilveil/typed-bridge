@@ -40,6 +40,7 @@
         "test:server": "tsx --watch src/demo/index.ts",
         "test:cli": "tsx src/scripts/cli.ts gen-typed-bridge-client --src ./src/demo/bridge/index.ts --dest ./test/bridge.ts",
         "test:bridge": "tsx test/index.ts",
+        "test:http": "tsx test/http.ts",
         "test:mcp": "tsx test/mcp.ts",
         "test:script": "tsx test/script.ts",
         "test:oauth": "tsx test/oauth.ts",

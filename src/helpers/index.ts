@@ -1,5 +1,6 @@
 import chalk from 'chalk'
 import os from 'os'
+import { inspect } from 'util'
 
 const getLocalIPList = () => {
     const interfaces = os.networkInterfaces()
@@ -37,6 +38,32 @@ export const printStopLogs = () => {
     console.log(seperator)
     console.log(chalk.red(`Server stopped at: ` + new Date().toISOString()))
     console.log(seperator)
+}
+
+const MAX_LOG_VALUE_CHARS = 10_000
+
+// A call's args or context as one bounded log line. Never throws: it runs while an error is being
+// handled, and a throw here would hide that error and break its answer.
+export const formatForLog = (value: unknown): string => {
+    const text = toLogText(value)
+    const hiddenChars = text.length - MAX_LOG_VALUE_CHARS
+
+    return hiddenChars > 0 ? `${text.slice(0, MAX_LOG_VALUE_CHARS)}… ${hiddenChars} more characters` : text
+}
+
+const toLogText = (value: unknown): string => {
+    // No indentation: it grows with depth, so a small nested body would log megabytes
+    try {
+        return JSON.stringify(value) ?? String(value)
+    } catch {
+        // A cycle or a BigInt, such as a socket or an ORM row in the context
+    }
+
+    try {
+        return inspect(value, { depth: 4, maxArrayLength: 50, maxStringLength: 1000, breakLength: Infinity })
+    } catch {
+        return '[unprintable value]'
+    }
 }
 
 // Entry tables are plain objects keyed by caller-supplied names. A bare `record[name]` also

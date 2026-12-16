@@ -6,7 +6,7 @@ import { Server } from 'http'
 import _path from 'path'
 import { tbConfig } from '..'
 import { bodyErrorStatus, toPublicError } from '../error'
-import { getOwn, printStartLogs, printStopLogs } from '../helpers'
+import { formatForLog, getOwn, printStartLogs, printStopLogs } from '../helpers'
 import { runMiddlewares } from '../middleware'
 import { MCPOptions, mountMCPAuth, mountMCPEndpoint } from '../mcp'
 import { Bridge, BridgeEntries, ToolMode } from '../tools'
@@ -187,23 +187,19 @@ const bridgeHandler =
             res.json((await serverFunction(args, context)) || {})
         } catch (error: any) {
             const id = (req as any).bind?.id
-
-            if (tbConfig.logs.argsOnError) console.error(`ARGS | ${id} ::`, JSON.stringify(args, null, 2))
-            if (tbConfig.logs.contextOnError) console.error(`CONTEXT | ${id} ::`, JSON.stringify(context, null, 2))
-
             const publicError = toPublicError(error)
 
-            // A real fault: logged in full here, and the caller sees only the fixed message
-            if (publicError.kind === 'internal') {
-                if (tbConfig.logs.error) console.error(`ERROR | ${id} ::`, error)
-
-                return res.status(publicError.status).json({ error: publicError.message })
+            // A real fault is logged in full, because the caller sees only the fixed message. A
+            // refusal the handler chose — not found, forbidden, invalid — or a validation failure
+            // is one line rather than a stack trace: it is expected behaviour, and burying real
+            // faults under it is how error logs stop being read.
+            if (tbConfig.logs.error) {
+                if (publicError.kind === 'internal') console.error(`ERROR | ${id} ::`, error)
+                else console.error(`REFUSED | ${id} :: ${publicError.status} ${publicError.message}`)
             }
 
-            // A refusal the handler chose — not found, forbidden, invalid — or a validation
-            // failure. Logged as one line rather than a stack trace: it is expected
-            // behaviour, and burying real faults under it is how error logs stop being read.
-            if (tbConfig.logs.error) console.error(`REFUSED | ${id} :: ${publicError.status} ${publicError.message}`)
+            if (tbConfig.logs.argsOnError) console.error(`ARGS | ${id} ::`, formatForLog(args))
+            if (tbConfig.logs.contextOnError) console.error(`CONTEXT | ${id} ::`, formatForLog(context))
 
             // Validation failures stay plain text, as they always have on HTTP
             if (publicError.kind === 'validation') return res.status(400).send(publicError.message)
