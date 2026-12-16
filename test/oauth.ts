@@ -355,7 +355,7 @@ function pkce() {
 
 type AuthorizeOptions = {
     resource?: string | null
-    scope?: string
+    scope?: string | null
     redirectUri?: string
     challenge?: string | null
     method?: string
@@ -366,7 +366,7 @@ function authorizeUrl(app: TestApp, client: Registered, options: AuthorizeOption
     url.searchParams.set('client_id', client.client_id)
     url.searchParams.set('redirect_uri', options.redirectUri ?? CALLBACK)
     url.searchParams.set('response_type', 'code')
-    url.searchParams.set('scope', options.scope ?? 'mcp')
+    if (options.scope !== null) url.searchParams.set('scope', options.scope ?? 'mcp')
     url.searchParams.set('state', randomBytes(8).toString('hex'))
     if (options.challenge !== null) {
         url.searchParams.set('code_challenge', options.challenge ?? pkce().challenge)
@@ -833,6 +833,29 @@ async function main() {
             assert(tokens.status === 200, `Token request failed: ${JSON.stringify(tokens.body)}`)
             assert(tokens.body.refresh_token, 'No refresh token without offline_access')
             assert(tokens.body.scope === 'mcp', `scope ${tokens.body.scope}`)
+        })
+
+        await test('a client that leaves out scope gets the configured scopes, and the page shows them', async () => {
+            const client = await register(app)
+            shownRequests.length = 0
+            const signedIn = await signIn(app, new Browser(), client, 'alice', { scope: null })
+            assert(JSON.stringify(shownRequests[0]?.scopes) === '["mcp"]', `Shown ${shownRequests[0]?.scopes}`)
+
+            const tokens = await exchangeCode(app, client, signedIn)
+            assert(tokens.body.scope === 'mcp', `Token: ${tokens.status} ${JSON.stringify(tokens.body)}`)
+            const refreshed = await refresh(app, client, tokens.body.refresh_token)
+            assert(refreshed.body.scope === 'mcp', `Refresh: ${refreshed.status} ${JSON.stringify(refreshed.body)}`)
+            assert((await whoami(app.mcpUrl, refreshed.body.access_token)).status === 200, 'The token was refused')
+        })
+
+        await test('the page shows only the scopes that will be granted', async () => {
+            const client = await register(app)
+            shownRequests.length = 0
+            const signedIn = await signIn(app, new Browser(), client, 'alice', { scope: 'mcp admin' })
+            const tokens = await exchangeCode(app, client, signedIn)
+
+            assert(JSON.stringify(shownRequests[0]?.scopes) === '["mcp"]', `Shown ${shownRequests[0]?.scopes}`)
+            assert(tokens.body.scope === 'mcp', `Granted ${tokens.body.scope}`)
         })
 
         await test('a wrong resource → invalid_target', async () => {

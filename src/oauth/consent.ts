@@ -120,7 +120,7 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
                 clientHost,
                 clientVerified: clientHost !== null,
                 redirectHost: hostOf(params.redirect_uri),
-                scopes: requestedScopes(interaction),
+                scopes: grantableScopes(interaction, settings),
                 accountLabel: (resource && requested && labelOfResource(resource, requested)) ?? null,
                 selectAccount: true,
                 localhostRedirect: Boolean(client?.redirectUris.length && client.redirectUris.every(isLoopbackHttp))
@@ -173,7 +173,7 @@ async function saveGrant(
     settings: ConsentSettings
 ): Promise<string> {
     const grant = new provider.Grant({ accountId: subject, clientId: String(interaction.params.client_id) })
-    const scopes = requestedScopes(interaction)
+    const scopes = grantableScopes(interaction, settings)
 
     const engineScopes = scopes.filter(scope => ENGINE_SCOPES.includes(scope))
     if (engineScopes.length) grant.addOIDCScope(engineScopes.join(' '))
@@ -185,10 +185,12 @@ async function saveGrant(
     return grant.save()
 }
 
-const requestedScopes = (interaction: Interaction): string[] =>
+// The requested scopes an approval grants. Both the page and the grant use this, so the user sees
+// exactly what they approve; a scope this server doesn't know is never granted.
+const grantableScopes = (interaction: Interaction, settings: ConsentSettings): string[] =>
     String(interaction.params.scope ?? '')
         .split(' ')
-        .filter(Boolean)
+        .filter(scope => settings.scopes.includes(scope) || ENGINE_SCOPES.includes(scope))
 
 // The resource the client asked for, or the plain MCP URL the engine defaults to. The engine
 // refuses a request that names more than one before it gets here.

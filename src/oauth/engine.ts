@@ -94,6 +94,15 @@ export function createEngine(settings: EngineSettings): Provider {
             }
         },
 
+        // A client may leave `scope` out, and the engine only grants scopes a request names: it would
+        // refuse the sign-in after the user approved it. The engine runs this on every request,
+        // with or without the parameter, and it is the documented place to fill in a default.
+        extraParams: {
+            scope: async (ctx: KoaContextWithOIDC) => {
+                if (ctx.oidc.params) ctx.oidc.params.scope ||= settings.scopes.join(' ')
+            }
+        },
+
         extraClientMetadata: {
             properties: [CLIENT_POLICY_PROPERTY],
             validator: applyClientPolicy

@@ -70,7 +70,7 @@ declare module 'oidc-provider' {
     // The parts typed-bridge reads of the context the engine passes its configuration callbacks
     export type KoaContextWithOIDC = {
         oidc: {
-            params?: { resource?: string | string[] }
+            params?: { resource?: string | string[]; scope?: string }
             result?: { consent?: { grantId?: string } }
         }
     }
