@@ -1,4 +1,8 @@
-export { Application, default as express, Express, NextFunction, Request, Response, Router } from 'express'
+import express from 'express'
+
+// Not re-exported as `default as express`: Node can't see that name from an ES module
+export { express }
+export { Application, Express, NextFunction, Request, Response, Router } from 'express'
 export { createBridge, onShutdown } from './bridge'
 export type { CreateBridgeOptions } from './bridge'
 export { config as tbConfig } from './config'
@@ -13,6 +17,7 @@ export type {
     Bridge,
     BridgeEntries,
     BridgeEntry,
+    ExtractHandlers,
     GetToolsOptions,
     HandleToolCallOptions,
     LLMToolFormat,

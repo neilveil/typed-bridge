@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import compression from 'compression'
-import cors, { CorsOptions } from 'cors'
+import cors from 'cors'
 import express, { Application, NextFunction, Request, Response } from 'express'
 import { Server } from 'http'
 import _path from 'path'
@@ -25,8 +25,25 @@ export type CreateBridgeOptions = {
     bodyLimit?: string | number
     // Passed to cors(). WWW-Authenticate and Mcp-Protocol-Version are always exposed, so a
     // browser-based MCP client can read the auth challenge and the negotiated version.
-    cors?: CorsOptions
+    cors?: CORSOptions
 }
+
+// What cors() takes. Spelled out because `cors` ships no types: importing them here would make the
+// option `any` in every app without @types/cors.
+type CORSOptions = {
+    origin?: CORSOrigin | ((requestOrigin: string | undefined, callback: CORSOriginCallback) => void)
+    methods?: string | string[]
+    allowedHeaders?: string | string[]
+    exposedHeaders?: string | string[]
+    credentials?: boolean
+    maxAge?: number
+    preflightContinue?: boolean
+    optionsSuccessStatus?: number
+}
+
+type CORSOrigin = boolean | string | RegExp | (boolean | string | RegExp)[]
+
+type CORSOriginCallback = (error: Error | null, origin?: CORSOrigin) => void
 
 const DEFAULT_BODY_LIMIT = '256kb'
 
@@ -264,7 +281,7 @@ function resolveMCPMount(bridgePath: string, options?: CreateBridgeOptions): MCP
     }
 }
 
-const withMCPExposedHeaders = (corsOptions: CorsOptions = {}): CorsOptions => {
+const withMCPExposedHeaders = (corsOptions: CORSOptions = {}): CORSOptions => {
     const appHeaders = corsOptions.exposedHeaders ?? []
 
     return {

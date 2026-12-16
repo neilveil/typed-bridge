@@ -44,6 +44,7 @@
         "test:mcp": "tsx test/mcp.ts",
         "test:script": "tsx test/script.ts",
         "test:oauth": "tsx test/oauth.ts",
+        "test:package": "npm run dist && tsx test/package.ts",
         "test:llm": "tsx test/llm.ts",
         "lint": "eslint",
         "prepublishOnly": "npm run dist"
