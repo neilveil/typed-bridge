@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { gzipSync } from 'node:zlib'
 import { createBridge, createMiddleware, defineBridge, defineEntry, mountMCP, notFound, tbConfig, z } from '../src'
+import { formatForLog } from '../src/helpers'
 
 const entries = {
     'log.notFound': defineEntry({
@@ -135,6 +136,16 @@ async function main() {
         assert(JSON.parse(result.text).error === 'Internal server error', `Got ${result.text.slice(0, 200)}`)
         assert(logs[0]?.startsWith('ERROR') && logs[0].includes('connection refused by db-1'), `Got "${logs[0]}"`)
         assert(!!logs[1]?.startsWith('ARGS') && !!logs[2]?.startsWith('CONTEXT'), `Got ${logs.join('\n')}`)
+    })
+
+    await test('a value that refuses to be printed still gets a log line', () => {
+        const value = {
+            balance: 10n,
+            get [Symbol.toStringTag]() {
+                throw new Error('this getter always fails')
+            }
+        }
+        assert(formatForLog(value) === '[unprintable value]', `Got ${formatForLog(value)}`)
     })
 
     console.log('\n--- Results ---\n')
