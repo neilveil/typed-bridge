@@ -794,6 +794,53 @@ async function main() {
         }
     })
 
+    // The engine signs ID tokens with RS256 unless a client says otherwise. With no such key it
+    // refuses every client, long after startup.
+    await test('jwks without a private RS256 key is refused at startup, and one with it registers clients', async () => {
+        const jwk = (type: 'rsa' | 'ec', extra: object = {}) => {
+            const { privateKey } =
+                type === 'rsa'
+                    ? generateKeyPairSync('rsa', { modulusLength: 2048 })
+                    : generateKeyPairSync('ec', { namedCurve: 'P-256' })
+            return { ...privateKey.export({ format: 'jwk' }), ...extra }
+        }
+        const { d: _d, p: _p, q: _q, dp: _dp, dq: _dq, qi: _qi, ...publicOnly } = jwk('rsa') as Record<string, unknown>
+
+        const refused: [string, unknown][] = [
+            ['ES256', { keys: [jwk('ec', { alg: 'ES256' })] }],
+            ['RS512', { keys: [jwk('rsa', { alg: 'RS512' })] }],
+            ['an encryption key', { keys: [jwk('rsa', { use: 'enc' })] }],
+            ['a public key', { keys: [publicOnly] }],
+            ['no keys', { keys: [] }],
+            ['a bare key', jwk('rsa')]
+        ]
+        for (const [name, jwks] of refused) {
+            let message = 'accepted'
+            try {
+                mcpOAuth({
+                    publicUrl: 'https://api.example.test',
+                    secret: SECRET,
+                    loginUrl: LOGIN_URL,
+                    subject: () => 'x',
+                    store: memoryStore(),
+                    jwks: jwks as MCPOAuthOptions['jwks']
+                })
+            } catch (error: unknown) {
+                message = (error as Error).message
+            }
+            assert(message.startsWith('mcpOAuth: jwks needs'), `${name}: ${message}`)
+        }
+
+        for (const keys of [[jwk('rsa')], [jwk('ec', { alg: 'ES256' }), jwk('rsa', { alg: 'RS256', use: 'sig' })]]) {
+            const keyedApp = await startApp({ jwks: { keys } })
+            try {
+                await register(keyedApp)
+            } finally {
+                keyedApp.close()
+            }
+        }
+    })
+
     await test('the metadata follows dcr and cimd', () => {
         const flows = mcpOAuth({
             publicUrl: 'https://api.example.test',

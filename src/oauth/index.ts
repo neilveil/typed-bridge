@@ -29,8 +29,8 @@ export type MCPOAuthOptions = {
     // Seconds. How long one sign-in lasts, counted from sign-in: refresh tokens rotate on every
     // use, but don't extend it. Default 90 days.
     refreshTokenTtl?: number
-    // Signing keys. Only ID tokens use them, and MCP clients don't ask for those. Unset, one
-    // RS256 key is generated per instance at startup.
+    // Signing keys, at least one of them a private RS256 key. Only ID tokens use them, and MCP
+    // clients don't ask for those. Unset, one RS256 key is generated per instance at startup.
     jwks?: { keys: object[] }
     // Dynamic Client Registration. Default true; Cursor and claude.ai's fallback need it.
     dcr?: boolean
@@ -183,6 +183,9 @@ function checkOptions(options: MCPOAuthOptions): string {
 
     if (typeof options.subject !== 'function') throw new Error('mcpOAuth: subject must be a function')
 
+    if (options.jwks && !(Array.isArray(options.jwks.keys) && options.jwks.keys.some(canSignRS256)))
+        throw new Error('mcpOAuth: jwks needs a private RSA key for RS256, the algorithm ID tokens are signed with')
+
     const store = options.store as Partial<OAuthStore> | undefined
     if (
         !store ||
@@ -197,4 +200,9 @@ function checkOptions(options: MCPOAuthOptions): string {
     }
 
     return publicUrl.origin
+}
+
+// The engine's default algorithm for ID tokens. Without a key for it, it refuses every client.
+function canSignRS256(key: { kty?: string; d?: string; alg?: string; use?: string }): boolean {
+    return key.kty === 'RSA' && Boolean(key.d) && (key.alg ?? 'RS256') === 'RS256' && key.use !== 'enc'
 }
