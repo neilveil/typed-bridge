@@ -18,9 +18,9 @@ export type MCPOAuthOptions = {
     secret: string
     // The app's page that signs the user in and asks for consent. Gets '?request=<id>'.
     loginUrl: string
-    // Maps the app's middleware context to a stable user ID. Return nothing when nobody is
-    // signed in.
-    subject: (context: any) => string
+    // Maps the app's middleware context to a stable user ID, as a non-empty string. Return nothing
+    // when nobody is signed in.
+    subject: (context: any) => string | null | undefined | Promise<string | null | undefined>
     store: OAuthStore
     // The scopes an MCP token carries. Default ['mcp'].
     scopes?: string[]

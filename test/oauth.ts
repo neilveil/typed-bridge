@@ -14,6 +14,7 @@ import { AddressInfo, createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { format } from 'node:util'
 import { Client, StreamableHTTPClientTransport, UnauthorizedError } from '@modelcontextprotocol/client'
+import ts from 'typescript'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
 import { config } from '../src/config'
@@ -738,6 +739,25 @@ async function sdkSignIn(app: TestApp, provider: TestOAuthProvider, oauthRequest
     return result.structuredContent as { subject: string | null; label: string | null }
 }
 
+// Type-checks a module as if it sat in this folder, and returns its errors
+function checkTypes(source: string): string[] {
+    const file = join(__dirname, 'type-check.ts')
+    const { options } = ts.parseJsonConfigFileContent(
+        ts.readConfigFile(resolve(__dirname, '../tsconfig.json'), ts.sys.readFile).config,
+        ts.sys,
+        resolve(__dirname, '..')
+    )
+    const host = ts.createCompilerHost({ ...options, noEmit: true, rootDir: undefined })
+    const readSource = host.getSourceFile.bind(host)
+    host.getSourceFile = (name, ...rest) =>
+        name === file ? ts.createSourceFile(name, source, ts.ScriptTarget.ESNext) : readSource(name, ...rest)
+
+    const program = ts.createProgram([file], { ...options, noEmit: true, rootDir: undefined }, host)
+    return program
+        .getSemanticDiagnostics(program.getSourceFile(file))
+        .map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, ' '))
+}
+
 // --- Tests ---
 
 async function main() {
@@ -842,6 +862,18 @@ async function main() {
                 keyedApp.close()
             }
         }
+    })
+
+    await test('the subject option accepts what its docs describe: nobody signed in, and an async lookup', () => {
+        const types = checkTypes(`
+            import { MCPOAuthOptions } from '../src/oauth'
+            export const nobody: MCPOAuthOptions['subject'] = context => context.userId as string | undefined
+            export const noRow: MCPOAuthOptions['subject'] = () => null
+            export const lookup: MCPOAuthOptions['subject'] = async context => context.userId as string | undefined
+            // @ts-expect-error a number is not an ID the sign-in can carry
+            export const wrong: MCPOAuthOptions['subject'] = () => 5
+        `)
+        assert(types.length === 0, types.join(' | '))
     })
 
     await test('the metadata follows dcr and cimd', () => {
@@ -2154,6 +2186,27 @@ async function main() {
 
             assert(ended instanceof BrowserStopped && ended.status === 400, `Ended at ${String(ended)}`)
             assert(logged.join().includes('ENOTFOUND client.example.test'), `Log: ${logged}`)
+        })
+
+        await test("CIMD: oauth.request says so when the client's document is gone mid sign-in", async () => {
+            const document = { ...cimdDocument, client_id: 'https://client.example.test/vanishing.json' }
+            served.set(document.client_id, document)
+            const opened = authorizeUrl(cimdApp, document as unknown as Registered)
+            const atLogin = await new Browser().follow(opened, isLoginPage)
+            const requestId = atLogin.searchParams.get('request')
+
+            served.set(document.client_id, () => new Response('Not found', { status: 404 }))
+            const gone = await quietly(() =>
+                later(120, () => bridgeCall(cimdApp, 'oauth.request', { requestId }, 'carol'))
+            )
+            assert(gone.status === 400, `Expected 400, got ${gone.status} ${JSON.stringify(gone.body)}`)
+            assert(String(gone.body.error).includes('Start again from your app'), `Told ${JSON.stringify(gone.body)}`)
+
+            // A store that is down is ours, and stays a 500
+            cimdApp.store.failWhen = call => call.key.startsWith('oauth:Client:')
+            const broken = await quietly(() => bridgeCall(cimdApp, 'oauth.request', { requestId }, 'carol'))
+            cimdApp.store.failWhen = undefined
+            assert(broken.status === 500, `With the store down: ${broken.status} ${JSON.stringify(broken.body)}`)
         })
 
         // The engine would download it with no size limit, once per registration or CIMD request

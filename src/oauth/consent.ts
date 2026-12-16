@@ -1,11 +1,12 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { Application, Request, Response } from 'express'
-import Provider, { Interaction } from 'oidc-provider'
+import Provider, { Client, errors, Interaction } from 'oidc-provider'
 import { config } from '../config'
 import { BridgeError } from '../error'
 import { labelOfResource, MCPResource } from '../mcp/auth'
 import { ENGINE_SCOPES, interactionPath, isLoopbackHttp } from './engine'
 import { OAuthEntries, oauthEntries } from './entries'
+import type { MCPOAuthOptions } from '.'
 import { OAuthStore, storeKeys } from './store'
 
 // How long the completion URL `oauth.decide` returns stays usable
@@ -14,7 +15,7 @@ const COMPLETION_TTL_SECONDS = 300
 export type ConsentSettings = {
     publicUrl: string
     loginUrl: string
-    subject: (context: any) => string
+    subject: MCPOAuthOptions['subject']
     store: OAuthStore
     scopes: string[]
     resource: () => MCPResource | undefined
@@ -107,18 +108,18 @@ export function consentEntries(provider: Provider, settings: ConsentSettings): O
             const interaction = await findInteraction(provider, requestId)
             const params = interaction.params
             const clientId = String(params.client_id ?? '')
-            const client = await provider.Client.find(clientId)
+            const client = await findClient(provider, clientId)
             const resource = settings.resource()
             const requested = requestedResource(interaction, settings)
 
             // A CIMD client's ID is the https URL the engine fetched its metadata from, so that
             // host is proven. A DCR client's ID is random, and all it says about itself,
             // `client_uri` included, is its own claim.
-            const clientHost = client ? hostOf(clientId) : null
+            const clientHost = hostOf(clientId)
 
             return {
                 requestId: interaction.uid,
-                clientName: client?.clientName ?? null,
+                clientName: client.clientName ?? null,
                 clientHost,
                 clientVerified: clientHost !== null,
                 redirectHost: hostOf(params.redirect_uri),
@@ -166,6 +167,23 @@ async function findInteraction(provider: Provider, requestId: string): Promise<I
     const interaction = await provider.Interaction.find(requestId)
     if (!interaction) throw new BridgeError(NOT_FOUND, 404)
     return interaction
+}
+
+// A registered client, or one described by the document its ID points at. The engine keeps a copy
+// of that document only for a while, so it can be gone before the user answers; the sign-in could
+// not finish then either.
+async function findClient(provider: Provider, clientId: string): Promise<Client> {
+    let client: Client | undefined
+    try {
+        client = await provider.Client.find(clientId)
+    } catch (error: unknown) {
+        // The engine's word for a document it can't get or use. Any other error is ours.
+        if (!(error instanceof errors.InvalidClient)) throw error
+    }
+
+    if (!client)
+        throw new BridgeError('The app asking for this sign-in could not be checked. Start again from your app.')
+    return client
 }
 
 // The grant the user approved: the resource scopes they were asked for, on the one resource

@@ -98,6 +98,7 @@ declare module 'oidc-provider' {
     type OAuthErrorClass = new (description?: string) => Error
 
     export const errors: {
+        InvalidClient: OAuthErrorClass
         InvalidGrant: OAuthErrorClass
         InvalidTarget: OAuthErrorClass
         InvalidClientMetadata: OAuthErrorClass
