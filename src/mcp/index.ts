@@ -1,6 +1,4 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { Application, NextFunction, Request, RequestHandler, Response } from 'express'
 import { hostHeaderValidation, originValidation } from '@modelcontextprotocol/express'
 import { toNodeHandler } from '@modelcontextprotocol/node'
@@ -78,11 +76,11 @@ const TOOLS_LIST_CACHE_HINT: CacheHint = { ttlMs: 300_000, cacheScope: 'private'
 // createBridge's own default, for an app that mounts the endpoint itself
 export const DEFAULT_MCP_BODY_LIMIT_BYTES = 256 * 1024
 
-// The package's own version, shown to MCP clients in the initialize handshake. Resolved relative
-// to this file so the same path works from src (tsx) and from the published dist build.
-const { version: packageVersion } = JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf8')) as {
-    version: string
-}
+// The package's own version, shown to MCP clients in the initialize handshake. The same path works
+// from src (tsx) and from the published dist build, and a bundler inlines a `require`, where it
+// would leave a file read looking for a package.json that isn't deployed.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { version: packageVersion } = require('../../package.json') as { version: string }
 
 // The Express request being served, for the duration of its MCP call. The SDK hands tool
 // handlers a web-standard Request it built itself; the middleware chain needs the real one.
