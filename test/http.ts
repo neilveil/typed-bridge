@@ -1,5 +1,5 @@
 /**
- * Tests for the HTTP bridge: error logs.
+ * Tests for the HTTP bridge: error logs and results.
  * Each one starts its own server on a port the OS assigns, so unlike `test:bridge` it needs no
  * demo server.
  *
@@ -30,7 +30,12 @@ const entries = {
         args: z.object({ id: z.number() }),
         res: z.any(),
         handler: async args => args
-    })
+    }),
+    'result.false': defineEntry({ res: z.boolean(), handler: async () => false }),
+    'result.zero': defineEntry({ res: z.number(), handler: async () => 0 }),
+    'result.emptyText': defineEntry({ res: z.string(), handler: async () => '' }),
+    'result.null': defineEntry({ res: z.null(), handler: async () => null }),
+    'result.undefined': defineEntry({ res: z.void(), handler: async () => undefined })
 }
 
 // What an app that puts a database row or a socket in its context ends up with: a value
@@ -116,6 +121,22 @@ async function main() {
         assert(logs[0]?.startsWith('ERROR') && logs[0].includes('connection refused by db-1'), `Got "${logs[0]}"`)
         assert(!!logs[1]?.startsWith('ARGS') && !!logs[2]?.startsWith('CONTEXT'), `Got ${logs.join('\n')}`)
     })
+
+    console.log('\n--- Results ---\n')
+
+    for (const [entry, expected] of [
+        ['result.false', 'false'],
+        ['result.zero', '0'],
+        ['result.emptyText', '""'],
+        ['result.null', 'null'],
+        // Nothing to send, and `response.json()` in the client fails on an empty body
+        ['result.undefined', '{}']
+    ])
+        await test(`${entry} arrives as ${expected}`, async () => {
+            const { status, text } = await call(entry, {})
+            assert(status === 200, `Expected 200, got ${status}`)
+            assert(text === expected, `Expected ${expected}, got ${text}`)
+        })
 
     stop(server)
 

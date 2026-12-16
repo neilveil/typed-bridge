@@ -184,7 +184,10 @@ const bridgeHandler =
 
             context = middlewareContext
 
-            res.json((await serverFunction(args, context)) || {})
+            const result = await serverFunction(args, context)
+
+            // `undefined` has no JSON form, and the client can't parse an empty body
+            res.json(result === undefined ? {} : result)
         } catch (error: any) {
             const id = (req as any).bind?.id
             const publicError = toPublicError(error)
