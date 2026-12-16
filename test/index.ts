@@ -327,8 +327,8 @@ const main = async () => {
         assert(response.status === 200, `Expected 200, got ${response.status}`)
     })
 
-    await test('a body over the 4 MB default gets 413', async () => {
-        const response = await callRaw('order.primitives', JSON.stringify({ key: 'x'.repeat(5 * 1024 * 1024) }))
+    await test('a body over the 256 KB default gets 413', async () => {
+        const response = await callRaw('order.primitives', JSON.stringify({ key: 'x'.repeat(300 * 1024) }))
         assert(response.status === 413, `Expected 413, got ${response.status}`)
     })
 
@@ -347,7 +347,7 @@ const main = async () => {
         const response = await globalThis.fetch('http://localhost:8080/bridge/mcp', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { pad: 'x'.repeat(5 * 1024 * 1024) } })
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { pad: 'x'.repeat(300 * 1024) } })
         })
         const body = (await response.json()) as { jsonrpc?: string; error?: { code: number } }
         assert(response.status === 413, `Expected 413, got ${response.status}`)

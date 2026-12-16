@@ -75,8 +75,8 @@ const BODY_TOO_LARGE = -32000
 // it is fetched with the caller's own credentials, so no shared cache should keep it.
 const TOOLS_LIST_CACHE_HINT: CacheHint = { ttlMs: 300_000, cacheScope: 'private' }
 
-// The SDK's own default ceiling, used when the app sets no body limit of its own
-export const DEFAULT_MCP_BODY_LIMIT_BYTES = 4 * 1024 * 1024
+// createBridge's own default, for an app that mounts the endpoint itself
+export const DEFAULT_MCP_BODY_LIMIT_BYTES = 256 * 1024
 
 // The package's own version, shown to MCP clients in the initialize handshake. Resolved relative
 // to this file so the same path works from src (tsx) and from the published dist build.
@@ -90,8 +90,8 @@ const expressRequestStore = new AsyncLocalStorage<Request>()
 
 /**
  * Mount an MCP endpoint on an existing Express app. `options.path` is mounted as given
- * (default '/mcp'). Bodies the app's parser already read are reused; otherwise the endpoint
- * reads the request itself, up to 4 MB.
+ * (default '/mcp'). Bodies the app's parser already read are reused, so `express.json({ limit })`
+ * ahead of this call sets the limit; otherwise the endpoint reads the request itself, up to 256 KB.
  */
 export function mountMCP(app: Application, bridge: Bridge, entries: BridgeEntries, options: MCPOptions = {}): void {
     const mountPath = options.path ?? '/mcp'

@@ -1,15 +1,17 @@
 /**
- * Tests for the HTTP bridge: error logs and results.
+ * Tests for the HTTP bridge: error logs, results and the body limit.
  * Each one starts its own server on a port the OS assigns, so unlike `test:bridge` it needs no
  * demo server.
  *
  * Run: `npm run test:http`
  */
 
+import express from 'express'
 import { once } from 'node:events'
 import { Server as HttpServer } from 'node:http'
 import { Server } from 'node:net'
-import { createBridge, createMiddleware, defineBridge, defineEntry, notFound, tbConfig, z } from '../src'
+import { gzipSync } from 'node:zlib'
+import { createBridge, createMiddleware, defineBridge, defineEntry, mountMCP, notFound, tbConfig, z } from '../src'
 
 const entries = {
     'log.notFound': defineEntry({
@@ -35,7 +37,12 @@ const entries = {
     'result.zero': defineEntry({ res: z.number(), handler: async () => 0 }),
     'result.emptyText': defineEntry({ res: z.string(), handler: async () => '' }),
     'result.null': defineEntry({ res: z.null(), handler: async () => null }),
-    'result.undefined': defineEntry({ res: z.void(), handler: async () => undefined })
+    'result.undefined': defineEntry({ res: z.void(), handler: async () => undefined }),
+    'body.length': defineEntry({
+        args: z.object({ text: z.string() }),
+        res: z.number(),
+        handler: async args => args.text.length
+    })
 }
 
 // What an app that puts a database row or a socket in its context ends up with: a value
@@ -138,6 +145,64 @@ async function main() {
             assert(text === expected, `Expected ${expected}, got ${text}`)
         })
 
+    console.log('\n--- Body limit ---\n')
+
+    await test('the default takes a 200 KB body and refuses a 300 KB one with a 413', async () => {
+        const accepted = await call('body.length', { text: 'x'.repeat(200 * 1024) })
+        const refused = await call('body.length', { text: 'x'.repeat(300 * 1024) })
+
+        assert(accepted.status === 200, `Expected 200 for 200 KB, got ${accepted.status}`)
+        assert(refused.status === 413, `Expected 413 for 300 KB, got ${refused.status}`)
+    })
+
+    await test('the limit counts the unzipped size', async () => {
+        const body = gzipSync(JSON.stringify({ text: 'x'.repeat(300 * 1024) }))
+        const { status } = await post(`${origin}/bridge/body.length`, body, { 'content-encoding': 'gzip' })
+        assert(status === 413, `Expected 413 for ${body.length} bytes of gzip, got ${status}`)
+    })
+
+    await test('the MCP endpoint has the same default', async () => {
+        const accepted = await callMCPTool(`${origin}/bridge/mcp`, 200 * 1024)
+        const refused = await callMCPTool(`${origin}/bridge/mcp`, 300 * 1024)
+
+        assert(accepted.status === 200, `Expected 200 for 200 KB, got ${accepted.status}`)
+        assert(refused.status === 413, `Expected 413 for 300 KB, got ${refused.status}`)
+    })
+
+    await test('mountMCP on an app without a body parser has the same default', async () => {
+        const app = express()
+        mountMCP(app, defineBridge(entries), entries)
+        const standalone = app.listen(0, '127.0.0.1')
+        const url = `http://127.0.0.1:${await portOf(standalone)}/mcp`
+
+        const accepted = await callMCPTool(url, 200 * 1024)
+        const refused = await callMCPTool(url, 300 * 1024)
+        stop(standalone)
+
+        assert(accepted.status === 200, `Expected 200 for 200 KB, got ${accepted.status}`)
+        assert(refused.status === 413, `Expected 413 for 300 KB, got ${refused.status}`)
+    })
+
+    await test("an app's own parser ahead of mountMCP raises it", async () => {
+        const app = express()
+        app.use(express.json({ limit: '1mb' }))
+        mountMCP(app, defineBridge(entries), entries)
+        const standalone = app.listen(0, '127.0.0.1')
+        const { status } = await callMCPTool(`http://127.0.0.1:${await portOf(standalone)}/mcp`, 300 * 1024)
+        stop(standalone)
+
+        assert(status === 200, `Expected 200, got ${status}`)
+    })
+
+    await test('bodyLimit raises it on HTTP and MCP', async () => {
+        const larger = await startBridge({ bodyLimit: '1mb' })
+        const http = await post(`${larger.origin}/bridge/body.length`, JSON.stringify({ text: 'x'.repeat(300 * 1024) }))
+        const mcp = await callMCPTool(`${larger.origin}/bridge/mcp`, 300 * 1024)
+        stop(larger.server)
+
+        assert(http.status === 200 && mcp.status === 200, `Expected 200 twice, got ${http.status} and ${mcp.status}`)
+    })
+
     stop(server)
 
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
@@ -146,10 +211,10 @@ async function main() {
 
 // --- Helpers ---
 
-async function startBridge() {
+async function startBridge(options: Parameters<typeof createBridge>[3] = {}) {
     // The start banner is noise here
     const { result } = await captureLogs(async () => {
-        const { server } = createBridge(defineBridge(entries), 0, '/bridge', { entries, mcp: true })
+        const { server } = createBridge(defineBridge(entries), 0, '/bridge', { entries, mcp: true, ...options })
         await once(server, 'listening')
         return { server, origin: `http://127.0.0.1:${await portOf(server)}` }
     })
@@ -171,15 +236,32 @@ function stop(server: HttpServer) {
     server.close()
 }
 
-async function post(url: string, body: string): Promise<{ status: number; text: string }> {
+async function post(
+    url: string,
+    body: BodyInit,
+    headers: Record<string, string> = {}
+): Promise<{ status: number; text: string }> {
     const response = await fetch(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...headers },
         body
     })
 
     return { status: response.status, text: await response.text() }
 }
+
+// Calls body.length over MCP with a text of `size` characters
+const callMCPTool = (url: string, size: number) =>
+    post(
+        url,
+        JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'body_length', arguments: { text: 'x'.repeat(size) } }
+        }),
+        { accept: 'application/json, text/event-stream' }
+    )
 
 // Everything console prints while `fn` runs, one string per call
 async function captureLogs<T>(fn: () => Promise<T>): Promise<{ result: T; logs: string[] }> {

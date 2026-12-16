@@ -19,15 +19,16 @@ export type CreateBridgeOptions = {
     mcp?: boolean | string | MCPOptions
     // 4.x's place for the MCP tool mode, still honoured. Set `mcp.toolMode` instead.
     toolMode?: ToolMode
-    // Largest request body accepted on HTTP and MCP, in body-parser's format ('4mb', '500kb')
-    // or bytes. Larger bodies get a 413.
+    // Largest request body accepted on HTTP and MCP, in body-parser's format ('1mb', '500kb')
+    // or bytes. Default '256kb'; larger bodies get a 413. A body full of invalid values can take
+    // about 2 GB of memory per MB to validate, so raise it only as far as the app needs.
     bodyLimit?: string | number
     // Passed to cors(). WWW-Authenticate and Mcp-Protocol-Version are always exposed, so a
     // browser-based MCP client can read the auth challenge and the negotiated version.
     cors?: CorsOptions
 }
 
-const DEFAULT_BODY_LIMIT = '4mb'
+const DEFAULT_BODY_LIMIT = '256kb'
 
 const MCP_EXPOSED_HEADERS = ['WWW-Authenticate', 'Mcp-Protocol-Version']
 
@@ -258,7 +259,7 @@ function toBytes(limit: string | number): number {
     if (typeof limit === 'number') return limit
 
     const match = /^\s*(\d+(?:\.\d+)?)\s*(b|kb|mb|gb)?\s*$/i.exec(limit)
-    if (!match) throw new Error(`createBridge: invalid bodyLimit "${limit}". Use bytes or a size like '4mb'.`)
+    if (!match) throw new Error(`createBridge: invalid bodyLimit "${limit}". Use bytes or a size like '1mb'.`)
 
     return Math.floor(Number(match[1]) * BYTE_UNITS[(match[2] || 'b').toLowerCase()])
 }
