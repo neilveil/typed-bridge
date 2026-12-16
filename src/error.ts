@@ -10,7 +10,8 @@ export class BridgeError extends Error {
     constructor(message: string, status = 400) {
         super(message)
         this.name = 'BridgeError'
-        this.status = status
+        // Anything but a 4xx or 5xx would answer a failed call as a success, or make Express throw
+        this.status = statusOf({ status }) ?? 500
     }
 }
 
@@ -25,7 +26,7 @@ export const badRequest = (message = 'Bad request') => new BridgeError(message, 
 export const statusOf = (error: unknown): number | null => {
     const status = (error as { status?: unknown } | null)?.status
 
-    return typeof status === 'number' && status >= 400 && status <= 599 ? status : null
+    return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? status : null
 }
 
 // What a caller is allowed to see of an error. `kind` tells the surface that caught it
@@ -47,7 +48,7 @@ export const INTERNAL_ERROR_MESSAGE = 'Internal server error'
  * users' data, so it becomes a fixed message and the full error stays in the server log.
  */
 export const toPublicError = (error: unknown): PublicError => {
-    if (isBridgeError(error)) return { status: error.status, message: error.message, kind: 'refusal' }
+    if (isBridgeError(error)) return { status: statusOf(error) ?? 500, message: error.message, kind: 'refusal' }
 
     const issues = validationIssuesOf(error)
     if (issues) return { status: 400, message: flattenIssues(issues), kind: 'validation' }
@@ -63,9 +64,10 @@ const isBridgeError = (error: unknown): error is BridgeError =>
 type ValidationIssue = { path: PropertyKey[]; message: string }
 
 // Duck-typed rather than `instanceof ZodError`: an app may validate with its own copy of
-// Zod, and its errors must read the same as ours.
+// Zod, and its errors must read the same as ours. Nor `instanceof Error`, which a ZodError
+// built by hand (`new z.ZodError([…])`) is not.
 const validationIssuesOf = (error: unknown): ValidationIssue[] | null => {
-    if (!(error instanceof Error)) return null
+    if (typeof error !== 'object' || error === null) return null
 
     const issues: unknown = Reflect.get(error, 'issues')
     if (!Array.isArray(issues)) return null
@@ -80,21 +82,56 @@ const isValidationIssue = (issue: unknown): issue is ValidationIssue =>
     Array.isArray(Reflect.get(issue, 'path')) &&
     typeof Reflect.get(issue, 'message') === 'string'
 
+// Zod lists every bad item and repeats the caller's own keys in each path, so without a bound a
+// small request gets a reply, and a log line, many times its size
+const MAX_LISTED_ISSUES = 20
+const MAX_ISSUE_CHARS = 1000
+
 // `path: message` per issue, so the caller sees which field to fix without the raw issue JSON
-const flattenIssues = (issues: ValidationIssue[]): string =>
-    issues
-        .map(issue => {
-            const keyPath = issue.path.map(String).join('/')
-            return (keyPath ? keyPath + ': ' : '') + issue.message
-        })
-        .join('; ')
+const flattenIssues = (issues: ValidationIssue[]): string => {
+    const specificIssues = issues.flatMap(toSpecificIssues)
+    const hiddenCount = specificIssues.length - MAX_LISTED_ISSUES
 
-// Body-parser failures the caller can fix: malformed JSON (400) and an oversized body (413)
-export const bodyErrorStatus = (error: unknown): 400 | 413 | null => {
-    const type: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'type') : undefined
+    const listed = specificIssues.slice(0, MAX_LISTED_ISSUES).map(issue => {
+        const keyPath = issue.path.map(String).join('/')
+        return ((keyPath ? keyPath + ': ' : '') + issue.message).slice(0, MAX_ISSUE_CHARS)
+    })
 
-    if (type === 'entity.parse.failed') return 400
-    if (type === 'entity.too.large') return 413
+    return listed.join('; ') + (hiddenCount > 0 ? `; and ${hiddenCount} more` : '')
+}
 
-    return null
+// A failed union says only "Invalid input". What the caller can act on is why each variant
+// refused the value, so the variant that came closest speaks for it.
+const toSpecificIssues = (issue: ValidationIssue): ValidationIssue[] => {
+    const variants: unknown = Reflect.get(issue, 'errors')
+    if (!Array.isArray(variants)) return [issue]
+
+    const [closest] = variants
+        .map(variantIssues => (Array.isArray(variantIssues) ? variantIssues.filter(isValidationIssue) : []))
+        .filter(variantIssues => variantIssues.length)
+        .sort((a, b) => a.length - b.length)
+    if (!closest) return [issue]
+
+    return closest.flatMap(nested => toSpecificIssues({ ...nested, path: [...issue.path, ...nested.path] }))
+}
+
+// The `type` body-parser gives its errors ('entity.too.large', 'charset.unsupported', …)
+const BODY_ERROR_TYPE = /^(entity|charset|encoding|request|parameters|querystring)\./
+
+/**
+ * The status of a body-parser failure the caller can fix, or `null` for any other error:
+ * malformed JSON or broken compression (400), an oversized body (413), an unsupported charset or
+ * encoding (415). An error the app's own middleware raised is not about the body, even with a
+ * 4xx status.
+ */
+export const bodyErrorStatus = (error: unknown): number | null => {
+    const status = statusOf(error)
+    if (!status || status >= 500) return null
+
+    const { type, errno } = error as { type?: unknown; errno?: unknown }
+
+    // Broken compression is zlib's own error, which has an errno instead of a `type`
+    const isBodyError = typeof type === 'string' ? BODY_ERROR_TYPE.test(type) : status === 400 && errno !== undefined
+
+    return isBodyError ? status : null
 }

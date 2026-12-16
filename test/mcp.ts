@@ -15,7 +15,8 @@ import express from 'express'
 import { request as httpRequest, Server } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
+import { format, isDeepStrictEqual } from 'node:util'
+import { gzipSync } from 'node:zlib'
 import { AuthInfo, OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { createBridge } from '../src/bridge'
@@ -627,6 +628,8 @@ async function main() {
 
     await runSafetyAndSchemaTests()
 
+    await runErrorTests()
+
     await runIdentityTests()
 
     await runResourceServerTests()
@@ -1163,6 +1166,170 @@ async function runSafetyAndSchemaTests() {
     })
 }
 
+// --- What a caller reads when a call fails, on HTTP, MCP and an LLM loop alike ---
+
+const paymentSchema = z.union([
+    z.object({ kind: z.literal('card'), number: z.string(), expires: z.string() }),
+    z.object({ kind: z.literal('bank'), iban: z.string() })
+])
+
+// What an app throws when a status comes from somewhere else: an upstream response, a config value
+const UNUSABLE_STATUSES: unknown[] = [0, 200, 404.5, 999, '404', null]
+
+const errorEntries = {
+    'bulk.save': defineEntry({
+        args: z.object({ rows: z.array(z.number()) }),
+        res: z.object({ saved: z.number() }),
+        handler: async args => ({ saved: args.rows.length })
+    }),
+    'bulk.byName': defineEntry({
+        args: z.record(z.string(), z.array(z.number())),
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    }),
+    'pay.all': defineEntry({
+        args: z.object({ payments: z.array(paymentSchema) }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    }),
+    // Zod 4's ZodError, built by hand, is not an Error instance
+    'signup.create': defineEntry({
+        args: z.object({ email: z.string() }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async args => {
+            throw new z.ZodError([{ code: 'custom', path: ['email'], message: 'already taken', input: args.email }])
+        }
+    }),
+    'upstream.fail': defineEntry({
+        args: z.object({ index: z.number() }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async args => {
+            throw new BridgeError('Upstream refused', UNUSABLE_STATUSES[args.index] as number)
+        }
+    })
+}
+
+async function runErrorTests() {
+    console.log('\n--- Error text and status ---\n')
+
+    const errorBridge = defineBridge(errorEntries)
+    const { server, origin } = await startBridgeServer(errorBridge, errorEntries, true)
+    const callHTTP = (entry: string, args: unknown) => postRaw(`${origin}/bridge/${entry}`, JSON.stringify(args))
+    const callMCP = async (entry: string, args: unknown) =>
+        toolErrorOf(await callTool(`${origin}/bridge/mcp`, entry.replace('.', '_'), args))
+    const callLLM = async (entry: string, args: Record<string, unknown>) =>
+        (await rejectionOf(() =>
+            handleToolCall(errorBridge, errorEntries, { name: entry, arguments: args })
+        )) as BridgeError
+
+    try {
+        // Every item used to be listed, so a 4 MB body could be answered with 125 MB
+        await test('a validation error lists 20 issues and counts the rest, on every surface', async () => {
+            const args = { rows: Array(5000).fill('x') }
+            const { result: texts } = await captureErrors(async () => [
+                (await callHTTP('bulk.save', args)).text,
+                (await callMCP('bulk.save', args)).error ?? '',
+                (await callLLM('bulk.save', args)).message
+            ])
+
+            for (const text of texts) {
+                assert(text.startsWith('rows/0: '), `Expected the first item's path, got "${text.slice(0, 60)}"`)
+                assert(text.endsWith('; and 4980 more'), `Expected "; and 4980 more", got "…${text.slice(-40)}"`)
+                assert(text.length < 2048, `Expected under 2 KB, got ${text.length} characters`)
+            }
+        })
+
+        // The key is part of every item's path, so 20 issues repeated it 20 times
+        await test('a validation error stays short when the caller sends a huge key', async () => {
+            const error = await callLLM('bulk.byName', { ['k'.repeat(50_000)]: Array(20).fill('x') })
+            assert(error.message.length < 25_000, `Expected a bounded message, got ${error.message.length} characters`)
+        })
+
+        await test('a failed union says what the closest variant is missing, with its path', async () => {
+            const error = await callLLM('pay.all', { payments: [{ kind: 'bank' }] })
+            assert(error.status === 400, `Expected 400, got ${error.status}`)
+            assert(error.message.startsWith('payments/0/iban: '), `Got "${error.message}"`)
+            assert(!error.message.includes('number'), `The other variant is listed too: "${error.message}"`)
+        })
+
+        await test('issues inside failed unions count towards the 20 listed', async () => {
+            const error = await callLLM('pay.all', { payments: Array(30).fill({ kind: 'card' }) })
+            const listed = error.message.split('; ')
+            assert(listed.length === 21, `Expected 20 issues and a count, got ${listed.length} parts`)
+            assert(listed[20] === 'and 40 more', `Expected "and 40 more", got "${listed[20]}"`)
+        })
+
+        await test('a ZodError built in a handler is a 400 with its text, not a 500', async () => {
+            const args = { email: 'a@b.c' }
+            const { result } = await captureErrors(async () => ({
+                http: await callHTTP('signup.create', args),
+                mcp: await callMCP('signup.create', args)
+            }))
+            assert(result.http.status === 400, `HTTP: expected 400, got ${result.http.status}`)
+            assert(result.http.text === 'email: already taken', `HTTP: got "${result.http.text}"`)
+            assert(result.mcp.status === 400, `MCP: expected 400, got ${result.mcp.status}`)
+            assert(result.mcp.error === 'email: already taken', `MCP: got "${result.mcp.error}"`)
+        })
+
+        await test('a BridgeError with a status that is not 4xx or 5xx is a JSON 500 with its text', async () => {
+            for (const [index, status] of UNUSABLE_STATUSES.entries()) {
+                const { result } = await captureErrors(async () => ({
+                    http: await callHTTP('upstream.fail', { index }),
+                    mcp: await callMCP('upstream.fail', { index })
+                }))
+                assert(result.http.status === 500, `${status} on HTTP: expected 500, got ${result.http.status}`)
+                assert(
+                    result.http.text === '{"error":"Upstream refused"}',
+                    `${status} on HTTP: got ${result.http.text.slice(0, 80)}`
+                )
+                assert(result.mcp.status === 500, `${status} on MCP: expected 500, got ${result.mcp.status}`)
+            }
+        })
+
+        // Express's default handler answered these with an HTML page holding a stack trace
+        await test('a body in a bad charset or encoding is a 415, and broken compression a 400', async () => {
+            const badBodies: [string, Record<string, string>, string | Uint8Array, number][] = [
+                ['charset', { 'content-type': 'application/json; charset=bad' }, '{}', 415],
+                ['encoding', { 'content-encoding': 'zstd-x' }, '{}', 415],
+                ['gzip', { 'content-encoding': 'gzip' }, 'not gzip', 400],
+                ['cut gzip', { 'content-encoding': 'gzip' }, gzipSync('{"rows":[1,2,3]}').subarray(0, 20), 400],
+                ['brotli', { 'content-encoding': 'br' }, 'not brotli', 400]
+            ]
+
+            for (const [name, badHeaders, body, status] of badBodies) {
+                const http = await postRaw(`${origin}/bridge/bulk.save`, body, badHeaders)
+                assert(http.status === status, `${name} on HTTP: expected ${status}, got ${http.status}`)
+                assert(!/<html|node_modules/i.test(http.text), `${name} on HTTP: got ${http.text.slice(0, 200)}`)
+
+                const mcp = await postRaw(`${origin}/bridge/mcp`, body, badHeaders)
+                assert(mcp.status === status, `${name} on MCP: expected ${status}, got ${mcp.status}`)
+                assert(JSON.parse(mcp.text).error.code === -32700, `${name} on MCP: got ${mcp.text.slice(0, 200)}`)
+            }
+        })
+    } finally {
+        server.close()
+    }
+
+    // Only the body parser's own errors are about the body. An app's error reaching the same
+    // handler, status or not, belongs to the app's error handler.
+    await test("an error from the app's own middleware is not answered as a bad body", async () => {
+        const app = express()
+        app.use((_req, _res, next) =>
+            next(Object.assign(new Error('Key expired'), { status: 401, type: 'auth_error' }))
+        )
+        mountMCP(app, errorBridge, errorEntries)
+        app.use(((error, _req, res, _next) => res.status(error.status).send('app')) as express.ErrorRequestHandler)
+
+        const { server: appServer, origin: appOrigin } = await listen(app)
+        try {
+            const response = await postRaw(`${appOrigin}/mcp`, '{}')
+            assert(response.status === 401 && response.text === 'app', `Got ${response.status} ${response.text}`)
+        } finally {
+            appServer.close()
+        }
+    })
+}
+
 // --- Phase 4: one identity on MCP and tool_script ---
 
 // What the bearer gate leaves on the request once it accepts a token; the SDK hands it to tool
@@ -1642,6 +1809,19 @@ function listedTool(response: MCPResponse, name: string): ListedTool | undefined
     return response.body?.result?.tools?.find(tool => tool.name === name)
 }
 
+// Runs `fn` with console.error collected instead of printed, one string per call
+async function captureErrors<T>(fn: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
+    const original = console.error
+    const logs: string[] = []
+    console.error = (...values: unknown[]) => void logs.push(format(...values))
+
+    try {
+        return { result: await fn(), logs }
+    } finally {
+        console.error = original
+    }
+}
+
 // The JSON a tools/call error carries in its text content
 function toolErrorOf(response: MCPResponse): { error?: string; status?: number } {
     const text = response.body?.result?.content?.[0]?.text || '{}'
@@ -1679,14 +1859,38 @@ async function startMCPServer(
     const serverBridge = serverEntries === entries ? bridge : defineBridge(serverEntries)
     mountMCP(app, serverBridge, serverEntries, { path: '/mcp', toolMode: 'on_demand', ...options })
 
-    const server = app.listen(0)
+    const { server, origin } = await listen(app)
+    return { server, url: `${origin}/mcp` }
+}
+
+// A bare express app on an OS-assigned port
+async function listen(app: express.Express): Promise<{ server: Server; origin: string }> {
+    const server = app.listen(0, '127.0.0.1')
     await new Promise<void>(resolve => server.once('listening', () => resolve()))
 
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('Expected an assigned TCP port')
 
-    return { server, url: `http://127.0.0.1:${address.port}/mcp` }
+    return { server, origin: `http://127.0.0.1:${address.port}` }
 }
+
+// A POST with the body as given, for bodies that are not valid JSON
+async function postRaw(
+    url: string,
+    body: string | Uint8Array,
+    extraHeaders: Record<string, string> = {}
+): Promise<{ status: number; text: string }> {
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...extraHeaders },
+        body
+    })
+
+    return { status: response.status, text: await response.text() }
+}
+
+const callTool = (url: string, name: string, args: unknown = {}): Promise<MCPResponse> =>
+    mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
 
 async function mcpPost(
     url: string,
