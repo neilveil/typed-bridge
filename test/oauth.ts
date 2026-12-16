@@ -926,6 +926,59 @@ async function main() {
         }
     })
 
+    await test('verifyStaticToken can refuse a key with its own status and message', async () => {
+        const refusals: Record<string, Error> = {
+            revoked: new BridgeError('This "key" was révoked', 401),
+            suspended: new BridgeError('This account is suspended', 403),
+            // What a second copy of the package throws
+            foreign: Object.assign(new Error('This key expired'), { name: 'BridgeError', status: 401 }),
+            misused: new BridgeError('Not a refusal of the key', 409),
+            broken: new Error(STORE_ERROR)
+        }
+        const keyedApp = await startApp({
+            verifyStaticToken: async req => {
+                const refusal = refusals[String(req.headers['x-api-key'])]
+                if (refusal) throw refusal
+                return null
+            }
+        })
+        const logged: string[] = []
+        const call = (key: string) =>
+            quietly(async () => {
+                const response = await fetch(keyedApp.mcpUrl, { method: 'POST', headers: { 'x-api-key': key } })
+                return { status: response.status, headers: response.headers, body: await response.json() }
+            }, logged)
+
+        try {
+            const revoked = await call('revoked')
+            assert(revoked.status === 401, `Revoked: ${revoked.status} ${JSON.stringify(revoked.body)}`)
+            assert(revoked.body.error_description === 'This "key" was révoked', JSON.stringify(revoked.body))
+            // Still says where to sign in instead
+            const challenge = revoked.headers.get('www-authenticate') ?? ''
+            assert(challenge.includes('resource_metadata='), `Challenge: ${challenge}`)
+
+            const foreign = await call('foreign')
+            assert(foreign.status === 401 && foreign.body.error_description === 'This key expired', `${foreign.status}`)
+
+            const suspended = await call('suspended')
+            assert(suspended.status === 403, `Suspended: ${suspended.status} ${JSON.stringify(suspended.body)}`)
+            assert(suspended.body.error_description === 'This account is suspended', JSON.stringify(suspended.body))
+            // A challenge would send the client off to ask for more scopes, which can't help
+            assert(!suspended.headers.has('www-authenticate'), 'A challenge on a 403 the app chose')
+            assert(logged.length === 0, `Logged as errors: ${logged}`)
+
+            for (const key of ['misused', 'broken']) {
+                logged.length = 0
+                const failed = await call(key)
+                assert(failed.status === 500, `${key}: ${failed.status}`)
+                assert(!JSON.stringify(failed.body).includes(refusals[key].message), `${key}: the error leaked`)
+                assert(logged.join().includes(refusals[key].message), `${key}: not logged`)
+            }
+        } finally {
+            keyedApp.close()
+        }
+    })
+
     const app = await startApp()
 
     try {

@@ -40,7 +40,8 @@ export type MCPOAuthOptions = {
     // off when the path is '/'.
     accountLabels?: boolean
     // Checked before the bearer check on every MCP request. A hit lets the request in as
-    // `via: 'static'`, so existing API keys keep working.
+    // `via: 'static'`, so existing API keys keep working. `null` moves on to the bearer check;
+    // throw a BridgeError with status 401 or 403 to refuse a key with your own message.
     verifyStaticToken?: (req: Request) => Promise<{ subject: string; scopes?: string[] } | null>
 }
 

@@ -5,11 +5,13 @@ import {
     buildOAuthProtectedResourceMetadata,
     getOAuthProtectedResourceMetadataUrl,
     OAuthError,
+    OAuthErrorCode,
     OAuthMetadata,
     OAuthProtectedResourceMetadata,
     verifyBearerToken
 } from '@modelcontextprotocol/server'
 import { config } from '../config'
+import { toPublicError } from '../error'
 
 /**
  * What `mcp.auth` takes: the authorization server an MCP endpoint trusts, and how to check its
@@ -32,7 +34,8 @@ export type MCPAuth = {
     // `extra.subject`.
     verifyAccessToken: (token: string) => Promise<AuthInfo>
     // Checked first, on every request. A hit lets the request in as `via: 'static'` without the
-    // bearer check, so existing API keys keep working.
+    // bearer check, so existing API keys keep working. `null` means there is no such key here;
+    // throw a BridgeError with status 401 or 403 to refuse one with your own message.
     verifyStaticToken?: (req: Request) => Promise<{ subject: string; scopes?: string[] } | null>
     // Mounts the authorization server's own routes. Called once, before the app's CORS and body
     // parsers when `createBridge` mounts it.
@@ -177,13 +180,25 @@ export function mcpAuthGate(auth: MCPAuth, resource: MCPResource, labelled: bool
             }
             next()
         } catch (error: unknown) {
+            const { kind, status, message } = toPublicError(error)
+
+            // No challenge on a 403 the app chose: it would send the client off to ask for more
+            // scopes, which can't help
+            if (kind === 'refusal' && status === 403)
+                return void res
+                    .status(403)
+                    .json(new OAuthError(OAuthErrorCode.AccessDenied, message).toResponseObject())
+
+            const refusal =
+                kind === 'refusal' && status === 401 ? new OAuthError(OAuthErrorCode.InvalidToken, message) : error
+
             // An OAuthError is the client's problem and is answered as such; anything else is
             // ours, so it is logged and answered as a plain 500
-            if (!(error instanceof OAuthError) && config.logs.error) console.error('MCP | auth failed ::', error)
+            if (!(refusal instanceof OAuthError) && config.logs.error) console.error('MCP | auth failed ::', error)
 
             await sendWebResponse(
                 res,
-                bearerAuthChallengeResponse(error, { requiredScopes: auth.scopes, resourceMetadataUrl })
+                bearerAuthChallengeResponse(refusal, { requiredScopes: auth.scopes, resourceMetadataUrl })
             )
         }
     }
