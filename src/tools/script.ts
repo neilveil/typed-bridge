@@ -127,6 +127,11 @@ export async function runScript(
             // Convert the guest promise to a native one, then pump the job queue so it can settle:
             // a script that never waits for a callTool has nothing else to drive the queue
             const nativePromise = vm.resolvePromise(promiseHandle)
+
+            // A script that is cut off in there rejects this promise, and then the code below throws
+            // before anyone listens to it. Node ends the whole process over such a rejection.
+            nativePromise.catch(() => {})
+
             vm.unwrapResult(vm.runtime.executePendingJobs())
 
             return nativePromise

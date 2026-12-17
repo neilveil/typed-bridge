@@ -431,6 +431,27 @@ async function main() {
             assert(elapsedMs < SECOND_MS, `The script held the server for ${elapsedMs} ms`)
         })
 
+    // Node ends the whole process over a rejection nobody listens for
+    await test('a script interrupted while the server asks for its result leaves the process running', async () => {
+        const unhandled: unknown[] = []
+        const onUnhandled = (reason: unknown) => void unhandled.push(reason)
+        process.on('unhandledRejection', onUnhandled)
+        try {
+            const { message } = await failureOf(() =>
+                withLimits({ timeoutMs: 200 }, () =>
+                    runOver(limitEntries, `Promise.prototype.then = () => { while (true) {} }; return 1`)
+                )
+            )
+            assert(message === 'Script timed out after 200 ms', `Unexpected message "${message}"`)
+
+            // Node looks for such rejections once the current work is done
+            await wait(0)
+        } finally {
+            process.off('unhandledRejection', onUnhandled)
+        }
+        assert(unhandled.length === 0, `Nobody listened for: ${unhandled.join(', ')}`)
+    })
+
     await test('a return value cut short by the timeout is a timeout, not "[object Object]"', async () => {
         const { message } = await failureOf(() =>
             withLimits({ timeoutMs: 200 }, () =>
