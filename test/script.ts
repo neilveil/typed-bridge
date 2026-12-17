@@ -45,6 +45,8 @@ const test = async (name: string, fn: () => Promise<void> | void) => {
 // For a test whose check depends on the Node it runs on: says which check ran, above the test's result
 const note = (text: string) => console.log(`     ${process.version}: ${text}`)
 
+const NODE_MAJOR = Number(process.versions.node.split('.')[0])
+
 const assert = (condition: boolean, message: string) => {
     if (!condition) throw new Error(message)
 }
@@ -134,7 +136,7 @@ const unhandledDuring = async (run: () => Promise<unknown>): Promise<string> => 
 // answers each time with code of its own, and on a stack a script has used up, that code overflows and
 // Node prints the server's stack trace to stderr. Node tells a program only through a deprecated event,
 // so a probe checks first that it still does. Where it doesn't, the count is `undefined`, not a 0 that
-// would pass without looking. Node 26 stopped running that code, and removed the event with it.
+// would pass without looking. Node 25 removed the event (DEP0160).
 const rejectedAgainDuring = async (run: () => Promise<unknown>): Promise<number | undefined> => {
     let rejectedAgain = 0
     const onSettledAgain = (type: string) => {
@@ -792,6 +794,8 @@ async function main() {
             )
         )
         if (rejectedAgain === undefined) {
+            // Up to Node 24 the event is there, so a probe it never reported is broken, and would skip the count
+            assert(NODE_MAJOR >= 25, 'Node reports a promise rejected after it settled, but not the probe')
             note('runs no code for a promise rejected after it settled, so there is nothing to count')
             return
         }
