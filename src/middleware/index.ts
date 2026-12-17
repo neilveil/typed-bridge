@@ -2,6 +2,7 @@ import { IncomingHttpHeaders, ServerResponse } from 'node:http'
 import { Socket } from 'node:net'
 import { Writable } from 'node:stream'
 import express, { Request, Response } from 'express'
+import { config } from '../config'
 import { BridgeError, statusOf, toPublicError } from '../error'
 import { getPatternSpecificity, matchesPattern } from '../helpers'
 
@@ -200,11 +201,14 @@ export const runMiddlewaresForTool = async (
         const isConnected = res.socket?.writable
         if (result && !result.blocked && isConnected) return { context: result.context, finish }
     } catch (error: unknown) {
-        // As on HTTP, an answer stands whatever goes wrong after it
         if (!res.headersSent) {
             await finish(toPublicError(error).status)
             throw error
         }
+
+        // As on HTTP, an answer stands whatever goes wrong after it. The caller never hears of this
+        // fault, so the log is the only place it shows up.
+        if (config.logs.error) console.error(`TOOL | ${name} ::`, error)
     }
 
     await finish(403)

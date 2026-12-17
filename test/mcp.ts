@@ -2256,6 +2256,29 @@ async function runResponseTests() {
             }
         })
 
+        // The caller already has its answer, so the log is the only place the fault shows up, and an
+        // attempt to answer once more would only hide it under a second stack
+        await test('an error a middleware throws after it answered is logged, and causes no other', async () => {
+            useResponse = (_req, res) => {
+                res.status(401).send('No key')
+                throw new Error('connection refused by db-1')
+            }
+            for (const [surface, call] of Object.entries(callEverywhere)) {
+                const { result: status, logs } = await captureErrors(async () => {
+                    const status = await call()
+                    // Express logs what a handler throws after the caller has its answer
+                    await new Promise(resolve => setTimeout(resolve, 20))
+                    return status
+                })
+                assert(status === 401, `${surface}: got ${status}`)
+                const errors = logs.filter(line => /^(ERROR|TOOL) \|/.test(line) || line.includes('Error'))
+                assert(
+                    errors.length === 1 && errors[0].includes('connection refused by db-1'),
+                    `${surface}: logged ${JSON.stringify(logs)}`
+                )
+            }
+        })
+
         // What express-session does: it saves the session before the last byte goes out
         await test('an answer that a middleware holds back for a moment arrives in full', async () => {
             useResponse = (_req, res) => {

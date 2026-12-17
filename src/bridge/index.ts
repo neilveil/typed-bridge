@@ -262,6 +262,10 @@ const bridgeHandler =
             if (tbConfig.logs.argsOnError) console.error(`ARGS | ${id} ::`, formatForLog(args))
             if (tbConfig.logs.contextOnError) console.error(`CONTEXT | ${id} ::`, formatForLog(context))
 
+            // A middleware that answered and then failed: its answer stands, and a second one would
+            // only throw again
+            if (res.headersSent) return
+
             // Validation failures stay plain text, as they always have on HTTP. `send` alone calls it
             // HTML, and the text can repeat a key the caller sent.
             if (publicError.kind === 'validation') return res.status(400).type('text/plain').send(publicError.message)
