@@ -2448,6 +2448,24 @@ async function runSurfaceTests() {
                 assert(status === 500 && error === 'Internal server error', `${surface}: got ${status} ${error}`)
         })
 
+        // `req.path` is '/a.deep.nested.name' over HTTP and 'a.deep.nested.name' on a tool call, so the readme
+        // tells a middleware that serves several entries to take its last part
+        await test("req.path.split('/').pop() is the entry's name on HTTP, MCP and LLM", async () => {
+            const named: string[] = []
+            let isRecording = true
+            createMiddleware('*', async req => {
+                if (isRecording) named.push(req.path.split('/').pop() ?? '')
+            })
+
+            try {
+                for (const call of Object.values(callEverywhere)) await call('a.deep.nested.name')
+                await postRaw(`${origin}/bridge/x/a.deep.nested.name`, '{}')
+            } finally {
+                isRecording = false
+            }
+            assert(named.join() === Array(4).fill('a.deep.nested.name').join(), `Got ${named.join()}`)
+        })
+
         await test('a middleware gets the real request on MCP, and get() ignores case without one', async () => {
             const seen: unknown[] = []
             createMiddleware('request.seen', async req => {
