@@ -135,6 +135,11 @@ const createToolRes = (
         { setTimeout: () => {} }
     )
 
+    // A middleware can destroy the response with an error, as `stream.pipeline` does when its source
+    // fails. Over HTTP the server listens for errors on the connection and closes it; here nothing else
+    // listens, so the process would end. Closed, the response refuses the call.
+    memory.on('error', () => memory.destroy())
+
     // An app makes its own copy of Express's response, which @types/express leaves out
     const { response } = (req.app ?? standInApp) as unknown as { response: object }
     const res: Response = Object.setPrototypeOf(new ServerResponse(req), response)

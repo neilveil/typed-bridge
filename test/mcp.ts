@@ -13,7 +13,7 @@
 
 import express from 'express'
 import { request as httpRequest, Server } from 'node:http'
-import { readFileSync } from 'node:fs'
+import { createReadStream, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -2162,11 +2162,15 @@ async function runDenialTests() {
 
 // --- Express's own response on a tool call, where nothing is sent ---
 
+// How often the handler of `response.run` ran
+let responseRuns = 0
+
 const responseEntries = {
     'response.run': defineEntry({
         args: z.object({ fail: z.boolean().optional(), result: z.enum(['unlike res', 'too large']).optional() }),
         res: z.object({ ok: z.boolean(), code: z.number().max(10).optional(), note: z.string().optional() }),
         handler: async args => {
+            responseRuns++
             if (args.fail) throw new BridgeError('Nothing here', 404)
             if (args.result === 'unlike res') return { ok: true, code: 99 }
             if (args.result === 'too large') return { ok: true, note: 'x'.repeat(200_000) }
@@ -2177,6 +2181,29 @@ const responseEntries = {
 
 // What the middleware of `response.run` does in each test
 let useResponse: (req: express.Request, res: express.Response) => unknown = () => {}
+
+const ACCESS_DENIED = { status: 403, error: 'Access denied' }
+
+// Each way a middleware can end the connection of a call, such as a guard that drops a caller or a
+// stream whose source fails, and what a tool call is answered. Over HTTP the caller gets no result.
+const CONNECTION_ENDS: Record<string, { end: (res: express.Response) => unknown; refusal: typeof ACCESS_DENIED }> = {
+    'res.destroy()': { end: res => res.destroy(), refusal: ACCESS_DENIED },
+    'res.destroy(error)': { end: res => res.destroy(new Error('upstream aborted')), refusal: ACCESS_DENIED },
+    // `pipeline` destroys the response with the error of its source, here a page that isn't there
+    'a failed pipeline': {
+        end: res => pipeline(createReadStream(join(__dirname, 'no-such-page.html')), res.status(503)).catch(() => {}),
+        refusal: ACCESS_DENIED
+    },
+    'res.socket.destroy()': { end: res => res.socket?.destroy(), refusal: ACCESS_DENIED },
+    'res.socket.destroy(error)': { end: res => res.socket?.destroy(new Error('reset')), refusal: ACCESS_DENIED },
+    'res.socket.end()': { end: res => res.socket?.end(), refusal: ACCESS_DENIED },
+    "res.socket.emit('error')": { end: res => res.socket?.emit('error', new Error('reset')), refusal: ACCESS_DENIED },
+    // Nothing listens on the response itself, on HTTP either, so this is an error the middleware throws
+    "res.emit('error')": {
+        end: res => res.emit('error', new Error('stream failed')),
+        refusal: { status: 500, error: 'Internal server error' }
+    }
+}
 
 async function runResponseTests() {
     console.log('\n--- The response a middleware gets on a tool call ---\n')
@@ -2200,6 +2227,21 @@ async function runResponseTests() {
             } catch (error: unknown) {
                 return (error as BridgeError).status
             }
+        }
+    }
+
+    // The error each surface answers a refused call with
+    const answerEverywhere: Record<string, () => Promise<{ status?: number; error?: string }>> = {
+        HTTP: async () => {
+            const { status, text } = await postRaw(`${origin}/bridge/response.run`, '{}')
+            return { status, error: JSON.parse(text).error }
+        },
+        MCP: async () => toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run')),
+        LLM: async () => {
+            const error = await rejectionOf(() =>
+                handleToolCall(responseBridge, responseEntries, { name: 'response_run', arguments: {} })
+            )
+            return error instanceof BridgeError ? { status: error.status, error: error.message } : {}
         }
     }
 
@@ -2298,19 +2340,6 @@ async function runResponseTests() {
 
         // A guard that refuses by throwing, or an auth service that is down
         await test('an error a middleware throws reaches the caller as one from the handler would', async () => {
-            const answerEverywhere: Record<string, () => Promise<{ status?: number; error?: string }>> = {
-                HTTP: async () => {
-                    const { status, text } = await postRaw(`${origin}/bridge/response.run`, '{}')
-                    return { status, error: JSON.parse(text).error }
-                },
-                MCP: async () => toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run')),
-                LLM: async () => {
-                    const error = await rejectionOf(() =>
-                        handleToolCall(responseBridge, responseEntries, { name: 'response_run', arguments: {} })
-                    )
-                    return error instanceof BridgeError ? { status: error.status, error: error.message } : {}
-                }
-            }
             const thrown: [Error, { status: number; error: string }][] = [
                 [new BridgeError('No plan', 402), { status: 402, error: 'No plan' }],
                 [new Error('auth service is down'), { status: 500, error: 'Internal server error' }]
@@ -2389,21 +2418,30 @@ async function runResponseTests() {
             assert(error.status === 401 && error.error === 'No key', `Got ${JSON.stringify(error)}`)
         })
 
-        // On HTTP this caller gets nothing, so it must not get the result of a tool call either
-        await test('a middleware that cuts the connection refuses a tool call', async () => {
-            const cuts: ((res: express.Response) => unknown)[] = [
-                res => res.destroy(),
-                res => res.socket?.destroy(),
-                res => res.socket?.end()
-            ]
-            for (const [index, cut] of cuts.entries()) {
-                useResponse = (_req, res) => void cut(res)
+        // On HTTP this caller gets nothing, so it must not get the result of a tool call either. Nothing
+        // listens for an error on a tool call's connection but the library, so a fault there ended the process.
+        for (const [way, { end, refusal }] of Object.entries(CONNECTION_ENDS))
+            await test(`${way} in a middleware refuses a tool call, and the next call works`, async () => {
                 for (const surface of ['MCP', 'LLM']) {
-                    const status = await callEverywhere[surface]()
-                    assert(status === 403, `${index} on ${surface}: got ${status}`)
+                    responseRuns = 0
+                    useResponse = (_req, res) => end(res)
+                    const { result: call } = await captureErrors(() => callWithoutCrash(answerEverywhere[surface]))
+
+                    assert(!call.crashes.length, `${surface}: the process would have ended: ${String(call.crashes[0])}`)
+                    assert(isDeepStrictEqual(call.answer, refusal), `${surface}: got ${JSON.stringify(call.answer)}`)
+                    assert(responseRuns === 0, `${surface}: the handler ran`)
+
+                    useResponse = () => {}
+                    assert((await callEverywhere[surface]()) === 200, `${surface}: the next call failed`)
                 }
-            }
-        })
+
+                useResponse = (_req, res) => end(res)
+                const { result: http } = await captureErrors(() =>
+                    callWithoutCrash(() => postRaw(`${origin}/bridge/response.run`, '{}').catch(() => undefined))
+                )
+                assert(!http.crashes.length, `HTTP: the process would have ended: ${String(http.crashes[0])}`)
+                assert(!http.answer?.text.includes('"ok":true'), 'HTTP: the result arrived')
+            })
 
         // Express passes these to `req.next`, which on MCP ended the MCP request itself
         await test('an answer Express has no way to send refuses the call', async () => {
@@ -4006,6 +4044,28 @@ async function captureErrors<T>(fn: () => Promise<T>): Promise<{ result: T; logs
         return { result: await fn(), logs }
     } finally {
         console.error = original
+    }
+}
+
+// Runs a call with the errors that would end the process collected instead, and stops waiting after two
+// seconds, since a response that never closes holds up its call for good. A crash or a hang then fails
+// one test, where it would stop the whole suite.
+async function callWithoutCrash<T>(call: () => Promise<T>): Promise<{ answer?: T; crashes: unknown[] }> {
+    const crashes: unknown[] = []
+    const collect = (error: unknown) => void crashes.push(error)
+    process.on('uncaughtException', collect)
+
+    let timer: NodeJS.Timeout | undefined
+    const noAnswer = new Promise<undefined>(resolve => (timer = setTimeout(resolve, 2000)))
+
+    try {
+        const answer = await Promise.race([call(), noAnswer])
+        // Node throws an 'error' event that nothing listens for on a later tick
+        await new Promise(resolve => setImmediate(resolve))
+        return { answer, crashes }
+    } finally {
+        clearTimeout(timer)
+        process.off('uncaughtException', collect)
     }
 }
 
