@@ -812,17 +812,19 @@ export type ToolOutputLimitContext = {
  */
 export function enforceToolOutputLimit(result: unknown, limitContext?: ToolOutputLimitContext): string {
     const serialized = JSON.stringify(result) ?? ''
-    const limit = config.maxToolOutputChars
-
-    if (limit > 0 && serialized.length > limit) {
-        const subject = limitContext?.fromScript ? 'Script return value' : 'Result'
-
-        throw new BridgeError(
-            `${subject} too large (${serialized.length} chars, limit ${limit}). ${describeRecourse(limitContext)}`
-        )
-    }
+    enforceOutputLength(serialized.length, limitContext)
 
     return serialized
+}
+
+// The same for a result whose length as JSON is known already
+export function enforceOutputLength(length: number, limitContext?: ToolOutputLimitContext): void {
+    const limit = config.maxToolOutputChars
+    if (limit <= 0 || length <= limit) return
+
+    const subject = limitContext?.fromScript ? 'Script return value' : 'Result'
+
+    throw new BridgeError(`${subject} too large (${length} chars, limit ${limit}). ${describeRecourse(limitContext)}`)
 }
 
 /**
@@ -956,10 +958,7 @@ export async function handleMetaToolCall(
             if (!config.script.enabled || !config.script.surfaces.includes(surface)) throw toolNotFound('tool_script')
 
             // The sandbox runs uncapped internally; only the final return value is limit-checked.
-            const value = await runScript(bridge, entries, args.code, { context, surface, caller })
-            enforceToolOutputLimit(value, { surface, fromScript: true })
-
-            return value
+            return runScript(bridge, entries, args.code, { context, surface, caller })
         }
 
         default:

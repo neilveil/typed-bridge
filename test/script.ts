@@ -7,6 +7,9 @@
  * Run: `npm run test:script`
  */
 
+import { execFile } from 'node:child_process'
+import { join } from 'node:path'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { z } from 'zod'
@@ -90,6 +93,17 @@ const failureOf = async (run: () => Promise<unknown>): Promise<{ message: string
     return { message: result instanceof Error ? result.message : '', elapsedMs: Date.now() - startedAt }
 }
 
+// The same for a script that gets a whole process, with the memory that process took
+const costOf = async (code: string): Promise<{ message: string; elapsedMs: number; peakMB: number }> => {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+        '--import',
+        'tsx',
+        join(__dirname, 'script-process.ts'),
+        code
+    ])
+    return JSON.parse(stdout)
+}
+
 // An entry a script may call, returning whatever the test needs
 const readEntry = (handler: (args: { count?: number }) => Promise<unknown>) =>
     defineEntry({
@@ -116,6 +130,10 @@ const limitEntries = {
         }))
     ),
     text: readEntry(async ({ count = 0 }) => 'x'.repeat(count)),
+    // Rows of 8 KB
+    wide: readEntry(async ({ count = 0 }) =>
+        Array.from({ length: count }, (_, id) => ({ id, text: 'x'.repeat(8000) }))
+    ),
     bigint: readEntry(async () => ({ total: 10n })),
     // A driver waiting for an answer holds on to its promise, so this does too
     stuck: readEntry(() => new Promise(resolve => stuckCalls.push(resolve)))
@@ -460,6 +478,38 @@ async function main() {
             )
     })
 
+    // What a script passes to callTool is copied into the server's own memory, which memoryBytes doesn't
+    // cover, and a call it made is work for the server, which timeoutMs can't stop
+    const BIG = `const big = 'x'.repeat(2e7);`
+    const FLOODS: Record<string, string> = {
+        'names of 20 MB': `${BIG} for (let call = 0; call < 50; call++) callTool(big, {}).catch(() => 0); return 1`,
+        'arguments of 20 MB': `${BIG} for (let call = 0; call < 50; call++) __callToolRaw('a', big, () => 0, () => 0)`,
+        'names that only become 20 MB of text when read': `
+            ${BIG} for (let call = 0; call < 50; call++) __callToolRaw({ toString: () => big + call }, '{}')
+        `,
+        'calls without end': `for (;;) { try { __callToolRaw('a', '{}', () => 0, () => 0) } catch {} }`
+    }
+    for (const [flood, code] of Object.entries(FLOODS))
+        await test(`a script can't flood the server with ${flood}`, async () => {
+            const { message, elapsedMs, peakMB } = await costOf(code)
+            assert(peakMB < 500, `The server took ${peakMB} MB (${message})`)
+            assert(elapsedMs < 6 * SECOND_MS, `The server was held up for ${elapsedMs} ms (${message})`)
+        })
+
+    await test('without a call budget, calls that still wait at the timeout are never made', async () => {
+        let runs = 0
+        const counted = {
+            counted: defineEntry({ annotations: { readOnlyHint: true }, res: z.any(), handler: async () => ++runs })
+        }
+        const { message } = await failureOf(() =>
+            withLimits({ timeoutMs: 200, maxToolCalls: 0 }, () => runOver(counted, `for (;;) callTool('counted')`))
+        )
+        assert(message === 'Script timed out after 200 ms', `Unexpected message "${message}"`)
+
+        await wait(50)
+        assert(runs === 0, `The script was over, and ${runs} of its calls still ran`)
+    })
+
     // A sandbox addresses sizes with 32 bits, in which 4 GB is 0
     await test('a memoryBytes larger than a sandbox can get still runs scripts', async () => {
         for (const memoryBytes of [4 * 2 ** 30, Infinity]) {
@@ -479,6 +529,15 @@ async function main() {
         )
         assert(message.includes('out of memory'), `Unexpected message "${message}"`)
         assert(elapsedMs < 4 * SECOND_MS, `It took ${elapsedMs} ms, so only the timeout ended it`)
+    })
+
+    // Refused calls fill the sandbox with their errors, and then the library breaks off in the middle of
+    // making the next one
+    await test('a script that broke its own sandbox is told so, not that the server failed', async () => {
+        for (const call of [`callTool('a')`, `callTool('a', {})`, `callTool('abc', { a: 1 })`]) {
+            const { message } = await failureOf(() => runScriptTool(`for (;;) ${call}.catch(() => 0)`))
+            assert(/out of memory|timed out/.test(message), `${call}: unexpected message "${message}"`)
+        }
     })
 
     await test('runaway recursion is a "stack overflow" the script can catch', async () => {
@@ -563,9 +622,99 @@ async function main() {
         )
     })
 
+    // Copying text out of a full sandbox gives an empty one, which is no arguments at all
+    await test('callTool never runs with arguments the sandbox had no room to pass on', async () => {
+        const lost: unknown[] = []
+        const echo = defineEntry({
+            annotations: { readOnlyHint: true },
+            args: z.object({ text: z.string().optional() }),
+            res: z.any(),
+            handler: async args => {
+                if (args.text?.length !== 80000) lost.push(args)
+                return 'ran'
+            }
+        })
+        const outcomes = new Set<unknown>()
+        for (const freed of [0, 16, 20, 24, 28, 32, 36, 60])
+            outcomes.add(
+                await runOver(
+                    { echo },
+                    `
+                    const text = '\u4e00'.repeat(80000)
+                    const held = []
+                    try { for (;;) held.push('y'.repeat(10000) + held.length) } catch {}
+                    held.length -= ${freed}
+                    try { return await callTool('echo', { text }) } catch (error) { return error.message }
+                `
+                )
+            )
+        assert(lost.length === 0, `The handler got ${JSON.stringify(lost)}`)
+        assert(outcomes.has('ran') && outcomes.has('out of memory'), `Got only ${[...outcomes]}`)
+    })
+
     await test('a thrown error is cut, so it is no way around the output limit', async () => {
         const { message } = await failureOf(() => runScriptTool(`throw new Error('x'.repeat(1e6))`))
         assert(message.length <= 2000, `The error has ${message.length} characters`)
+    })
+
+    await test('an error without a message still says that the script threw', async () => {
+        for (const thrown of ['new Error()', `''`, `new Error('x'.repeat(3e7))`, '{ code: 5 }', 'null']) {
+            const { message } = await failureOf(() => runScriptTool(`throw ${thrown}`))
+            assert(message.startsWith('Script threw'), `${thrown}: unexpected message "${message}"`)
+        }
+    })
+
+    // --- what a script returns ---
+
+    // QuickJS's own way to read a value falls back to String(value) when it can't make JSON of it, and
+    // that came back as the script's answer: '' or '[object Object],[object Object],…'
+    await test('a return value too large to turn into JSON is an error, never another value', async () => {
+        for (const rows of [2500, 3000, 3500, 4000, 4500, 5000])
+            for (const source of [
+                `Array.from({ length: ${rows} }, (_, id) => ({ id, text: 'x'.repeat(8000) + id }))`,
+                `await callTool('wide', { count: ${rows} })`
+            ]) {
+                const { message } = await failureOf(() => runOver(limitEntries, `return ${source}`))
+                assert(/too large|out of memory/.test(message), `${source}: ${message}`)
+            }
+    })
+
+    await test('a return value JSON cannot hold is an error that says why', async () => {
+        for (const [value, expected] of [
+            ['{ total: 10n }', 'BigInt'],
+            ['10n', 'BigInt'],
+            ['[1n, { a: 1 }]', 'BigInt'],
+            ['(() => { const loop = {}; loop.self = loop; return loop })()', 'circular'],
+            [`{ toJSON() { throw new Error('no JSON today') } }`, 'no JSON today'],
+            ['() => 1', 'function'],
+            [`Symbol('a')`, 'symbol']
+        ])
+            await expectReject(() => runOver(limitEntries, `return ${value}`), expected)
+    })
+
+    await test('every value JSON can hold is returned as it is', async () => {
+        const values: [string, unknown][] = [
+            [`'text'`, 'text'],
+            [`''`, ''],
+            ['0', 0],
+            ['false', false],
+            ['null', null],
+            ['undefined', undefined],
+            ['[1, [2, { a: null }]]', [1, [2, { a: null }]]],
+            [`'\u4e00 \u{1f600} \0 "'`, '\u4e00 \u{1f600} \0 "'],
+            ['new Date(0)', '1970-01-01T00:00:00.000Z']
+        ]
+        for (const [source, expected] of values) {
+            const result = await runOver(limitEntries, `return ${source}`)
+            assert(isDeepStrictEqual(result, expected), `${source}: got ${JSON.stringify(result)}`)
+        }
+    })
+
+    // `catch (error) { return error }` is how a model reports what went wrong
+    await test('a returned error keeps its name and message', async () => {
+        const result = await runOver(limitEntries, `try { null.x } catch (error) { return error }`)
+        const { name, message } = result as { name: string; message: string }
+        assert(name === 'TypeError' && message.includes('null'), `Got ${JSON.stringify(result)}`)
     })
 
     // --- res and visibility, as on a direct call ---

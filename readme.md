@@ -859,10 +859,11 @@ tbConfig.script.maxToolCalls = 50 // callTool invocations per run; 0 disables th
 tbConfig.script.surfaces = ['llm', 'mcp'] // which surfaces expose it
 ```
 
-- **`timeoutMs`** includes the time a script waits for its `callTool`s. Scripts run on your server's own thread, so one that only computes holds up every other request for that long, and several at once add up. Lower it if that is too long for your app.
+- **`timeoutMs`** includes the time a script waits for its `callTool`s. When it is up, no further call starts, but an entry that is already running finishes on the server. Scripts run on your server's own thread, so one that only computes holds up every other request for that long, and several at once add up. Lower it if that is too long for your app.
 - **`memoryBytes`** comes on top of the 16 MB every sandbox starts with. It holds about a third of itself as fetched JSON, so about 20 MB with the default. Past that the script runs out of memory and ends with an error.
-- **`maxToolCalls`** bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered.
-- **Fixed limits:** the arguments of one `callTool` may be up to 256 KB, and runaway recursion ends as a "stack overflow" error.
+- **`maxToolCalls`** bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered. With `0`, nothing bounds the calls a script makes before its time is up, or the memory your server needs for their arguments.
+- **Fixed limits:** the arguments of one `callTool` may be up to 256 KB and its tool name up to 1,000 characters. Runaway recursion ends as a "stack overflow" error.
+- **The returned value** must be one JSON can hold. A function, a BigInt or an object that contains itself ends the script with an error that says so.
 
 The first script compiles the sandbox, which takes about 30 ms. Later ones cost about 2 ms each, plus a fraction of a millisecond per `callTool`.
 

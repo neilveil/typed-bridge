@@ -6,6 +6,7 @@ import {
     newVariant,
     QuickJSContext,
     QuickJSEmscriptenModule,
+    QuickJSHandle,
     QuickJSSyncVariant,
     QuickJSWASMModule,
     RELEASE_SYNC
@@ -14,7 +15,7 @@ import { config } from '../config'
 import { BridgeError } from '../error'
 import { DEFAULT_BODY_LIMIT_BYTES } from '../helpers'
 import { ToolCaller } from '../middleware'
-import { Bridge, BridgeEntries, toolUse, toPublicToolError, ToolSurface, visibleEntry } from '.'
+import { Bridge, BridgeEntries, enforceOutputLength, toolUse, toPublicToolError, ToolSurface, visibleEntry } from '.'
 
 export type RunScriptContext = {
     context?: unknown
@@ -23,12 +24,20 @@ export type RunScriptContext = {
     caller?: ToolCaller
 }
 
-// Guest-side bootstrap installed before the user's code. It wraps the raw string bridge
-// (`__callToolRaw`) so the sandbox sees a clean `callTool(name, args)` that takes/returns
-// real JS values — all host<->guest marshaling happens as JSON behind the scenes.
+// Guest-side bootstrap installed before the user's code. Everything crosses between the sandbox and
+// the server as JSON, so the script's `callTool(name, args)` takes and returns real JS values.
+//
+// What the script returns becomes JSON in here too, because only in here is a failure an error:
+// QuickJS's own way to hand over a value falls back to `String(value)`, '[object Object]' or ''.
 const GUEST_PREAMBLE = `globalThis.callTool = async (name, args) => {
-    const argsJson = JSON.stringify(args === undefined ? {} : args)
-    return JSON.parse(await new Promise((resolve, reject) => __callToolRaw(name, argsJson, resolve, reject)))
+    const argsJson = JSON.stringify(args === undefined ? {} : args) ?? 'null'
+    return JSON.parse(await new Promise((resolve, reject) => __callToolRaw(String(name), argsJson, resolve, reject)))
+}
+const __runScript = async script => {
+    const value = await script()
+    const json = JSON.stringify(value instanceof Error ? { name: value.name, message: value.message } : value)
+    if (json === undefined && value !== undefined) throw new TypeError('A script cannot return a ' + typeof value)
+    return json
 }`
 
 // What the sandbox takes before any script runs, in the pages WebAssembly counts memory in, and the
@@ -44,8 +53,12 @@ const GUEST_STACK_BYTES = 256 * 1024
 // QuickJS stops its own loops at the deadline. The watchdog comes this much later, for what's left.
 const WATCHDOG_GRACE_MS = 100
 
-// A one-line script could otherwise build arguments that take more memory than the process has
+// For the arguments of one callTool. A one-line script could otherwise build some that take more memory
+// than the process has.
 const MAX_ARGS_CHARS = DEFAULT_BODY_LIMIT_BYTES
+
+// For the name of a tool, which errors repeat
+const MAX_NAME_CHARS = 1000
 
 // A thrown error goes back to the model without passing `maxToolOutputChars`
 const MAX_ERROR_CHARS = 2000
@@ -56,8 +69,8 @@ const MAX_ERROR_CHARS = 2000
  *
  * Tool results fetched inside the script are NOT capped by `maxToolOutputChars` — the large
  * intermediate data lives in the WASM heap and never reaches the model. Only the script's
- * final return value is measured (by the caller). The sandbox has no access to `fs`, `net`,
- * `process`, or host globals; its sole capability is `callTool`.
+ * final return value is measured. The sandbox has no access to `fs`, `net`, `process`, or host
+ * globals; its sole capability is `callTool`.
  */
 export async function runScript(
     bridge: Bridge,
@@ -88,7 +101,12 @@ export async function runScript(
             const timeLeft = deadline - Date.now()
             if (timeLeft < 0) throw timeoutError(timeoutMs)
 
-            return runWatched(timeLeft + WATCHDOG_GRACE_MS, work)
+            const result = runWatched(timeLeft + WATCHDOG_GRACE_MS, work)
+
+            // An interrupted script doesn't always throw, and then the result isn't what it made
+            if (Date.now() > deadline) throw timeoutError(timeoutMs)
+
+            return result
         },
         fail: error => {
             run.waiting.clear()
@@ -100,9 +118,11 @@ export async function runScript(
         installCallTool(run, bridge, entries, ctx)
 
         const scriptPromise = run.enterGuest(() => {
-            // Wrap in an async IIFE so both top-level `await` and a bare `return` work. The trailing
-            // newline before `})()` ensures a final line comment in the user code can't swallow it.
-            const promiseHandle = vm.unwrapResult(vm.evalCode(`${GUEST_PREAMBLE}\n(async () => { ${code}\n})()`))
+            // Wrap in an async function so both top-level `await` and a bare `return` work. The trailing
+            // newline before `})` ensures a final line comment in the user code can't swallow it.
+            const promiseHandle = vm.unwrapResult(
+                vm.evalCode(`${GUEST_PREAMBLE}\n__runScript(async () => { ${code}\n})`)
+            )
 
             // Convert the guest promise to a native one, then pump the job queue so it can settle:
             // a script that never waits for a callTool has nothing else to drive the queue
@@ -113,12 +133,16 @@ export async function runScript(
         })
 
         const result = await Promise.race([scriptPromise, cutOff.promise])
-        const value: unknown = run.enterGuest(() => vm.dump(vm.unwrapResult(result)))
 
-        // Reading the value may have been interrupted, and then it isn't what the script returned
-        if (Date.now() > deadline) throw timeoutError(timeoutMs)
+        const json = run.enterGuest(() => {
+            const handle = vm.unwrapResult(result)
+            if (vm.typeof(handle) === 'undefined') return undefined
 
-        return value
+            enforceOutputLength(lengthOf(vm, handle), { surface: ctx.surface, fromScript: true })
+            return copyString(vm, handle)
+        })
+
+        return json === undefined ? undefined : JSON.parse(json)
     } catch (error: unknown) {
         // Whatever an interrupted script ends in, time is what it ran out of
         throw Date.now() > deadline ? timeoutError(timeoutMs) : toScriptError(error)
@@ -237,21 +261,65 @@ function runWatched<T>(timeoutMs: number, work: () => T): T {
 const watchdog = createContext({ work: null })
 const watchdogScript = new Script('work()')
 
+// The length of a string in the sandbox, without copying it. Anything but a string would become one
+// while it is copied, of any length.
+function lengthOf(vm: QuickJSContext, handle: QuickJSHandle): number {
+    if (vm.typeof(handle) !== 'string') throw new BridgeError('Only text can leave the sandbox')
+
+    return vm.getProp(handle, 'length').consume(length => vm.getNumber(length))
+}
+
+// Copies a string out of the sandbox into the server's own memory, which the sandbox's limits don't
+// cover. So check its length first.
+function copyString(vm: QuickJSContext, handle: QuickJSHandle): string {
+    const text = vm.getString(handle)
+
+    // The library's answer when the sandbox has no room for the bytes it copies them from
+    if (!text && lengthOf(vm, handle)) throw new BridgeError('InternalError: out of memory')
+
+    return text
+}
+
 // Install `__callToolRaw(name, argsJson, resolve, reject)` on the sandbox global. It settles the
 // guest promise those two belong to with the JSON of the tool result, or with an error. The guest
 // makes that promise itself: `vm.newPromise` fails whenever it has to grow the sandbox's memory.
 function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries, ctx: RunScriptContext): void {
     const { vm, waiting } = run
+    const { maxToolCalls } = config.script
     let callCount = 0
 
+    // Throws in the script, where callTool turns it into a rejection
+    const refuse = (message: string) => ({ error: vm.newError(message) })
+
     const callToolRaw = vm.newFunction('__callToolRaw', (nameHandle, argsHandle, resolveHandle, rejectHandle) => {
-        const name = vm.getString(nameHandle)
-        const argsJson = vm.getString(argsHandle)
+        // A script can make calls for as long as it runs without ever waiting for one, and whatever is
+        // accepted here stays in the server's memory until it does. So every limit on a call is
+        // checked before anything of it is copied or kept.
+
+        // The sandbox's own limits bound time and memory; this one bounds what a script does to the
+        // backend, since every call runs the full middleware chain. Rejecting the call rather than
+        // interrupting the run lets the script catch it and return what it has already gathered.
+        if (maxToolCalls > 0 && callCount >= maxToolCalls)
+            return refuse(
+                `Script exceeded maxToolCalls (${maxToolCalls}). Batch or narrow the work, then return what you have.`
+            )
+        const callNumber = ++callCount
+
+        const nameLength = lengthOf(vm, nameHandle)
+        if (nameLength > MAX_NAME_CHARS)
+            return refuse(`callTool got a tool name of ${nameLength} characters (limit ${MAX_NAME_CHARS})`)
+        const name = copyString(vm, nameHandle)
+
+        const argsLength = lengthOf(vm, argsHandle)
+        if (argsLength > MAX_ARGS_CHARS)
+            return refuse(
+                `callTool("${name}") arguments are too large (${argsLength} characters, limit ${MAX_ARGS_CHARS})`
+            )
+        const argsJson = copyString(vm, argsHandle)
 
         // The guest's own references end when this function returns
         const resolve = resolveHandle.dup()
         const reject = rejectHandle.dup()
-        const callNumber = ++callCount
 
         waiting.set(callNumber, answer => {
             waiting.delete(callNumber)
@@ -300,6 +368,9 @@ async function answerToolCall(
     // and would cut off the app's handler too.
     await null
 
+    // That code ran until the timeout, so nobody is there for the answer
+    if (!waiting.has(call.callNumber)) return
+
     let answer: ToolAnswer
     try {
         // The output is intentionally not limited here: only the script's return value is capped.
@@ -313,25 +384,14 @@ async function answerToolCall(
     waiting.get(call.callNumber)?.(answer)
 }
 
-// Check the call budget and visibility, parse args, then execute through the same boundary as
-// any tool call (middleware + handler run), with the output limit disabled for the individual
-// call.
+// Check visibility, parse args, then execute through the same boundary as any tool call
+// (middleware + handler run), with the output limit disabled for the individual call.
 async function runToolCall(
     bridge: Bridge,
     entries: BridgeEntries,
-    { name, argsJson, callNumber }: ScriptToolCall,
+    { name, argsJson }: ScriptToolCall,
     ctx: RunScriptContext
 ): Promise<unknown> {
-    // The sandbox's own limits bound time and memory; this bounds what a script does to the
-    // backend, since every call runs the full middleware chain. Rejecting the call rather than
-    // interrupting the run lets the script catch it and return what it has already gathered.
-    const { maxToolCalls } = config.script
-
-    if (maxToolCalls > 0 && callNumber > maxToolCalls)
-        throw new BridgeError(
-            `Script exceeded maxToolCalls (${maxToolCalls}). Batch or narrow the work, then return what you have.`
-        )
-
     const { entryKey, entry } = visibleEntry(entries, name, ctx.surface)
 
     // tool_script is listed as read-only, and a client may auto-approve it on that promise, so
@@ -340,12 +400,6 @@ async function runToolCall(
         throw new BridgeError(
             `callTool can only call read-only tools; "${name}" is not marked annotations.readOnlyHint.`,
             403
-        )
-
-    if (argsJson.length > MAX_ARGS_CHARS)
-        throw new BridgeError(
-            `callTool("${name}") arguments are too large (${argsJson.length} characters, limit ${MAX_ARGS_CHARS})`,
-            413
         )
 
     let args: unknown
@@ -372,14 +426,18 @@ function toScriptError(error: unknown): unknown {
     if (error instanceof RangeError && error.message === 'Maximum call stack size exceeded')
         return new BridgeError('InternalError: stack overflow')
 
+    // WebAssembly stops a sandbox that writes outside its memory, and only a full one has been seen to
+    if (error instanceof Error && error.name === 'RuntimeError')
+        return new BridgeError('Script broke its sandbox, most likely because it ran out of memory')
+
     if (!(error instanceof errors.QuickJSUnwrapError)) return error
 
     const guestError: unknown = error.cause
-    // With no memory left for an error object, QuickJS throws null
-    if (guestError === null) return new BridgeError('Script threw null, or ran out of memory')
+    const { name, message } = isNamedError(guestError) ? guestError : { name: '', message: String(guestError) }
 
-    const name = isNamedError(guestError) ? guestError.name : ''
-    const message = isNamedError(guestError) ? guestError.message : error.message
+    // With no memory left for the error, or for its text, QuickJS gives one of these
+    if (['', 'null', '[object Object]'].includes(message))
+        return new BridgeError('Script threw something without a message, or ran out of memory')
 
     return new BridgeError((name && name !== 'Error' ? `${name}: ${message}` : message).slice(0, MAX_ERROR_CHARS))
 }
