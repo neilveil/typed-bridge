@@ -572,18 +572,37 @@ async function main() {
     // checking their arguments is such work too
     await test('calls made at once stop at the timeout, however long each one blocks', async () => {
         let runs = 0
-        const blocking = readEntry(async () => {
+        const block = () => {
             const startedAt = Date.now()
             while (Date.now() - startedAt < 100);
             runs++
-        })
-        const { message, elapsedMs } = await failureOf(() =>
-            withLimits({ timeoutMs: 300 }, () =>
-                runOver({ blocking }, `await Promise.all(Array.from({ length: 12 }, () => callTool('blocking')))`)
+        }
+        const handlers = [
+            async () => block(),
+            // No answer yet when the next call starts, as with a query after some work. Then only the clock
+            // stops the calls, as their script doesn't hear back from any of them in time.
+            async () => {
+                block()
+                await wait(5)
+            }
+        ]
+
+        for (const [index, handler] of handlers.entries()) {
+            runs = 0
+            const { message, elapsedMs } = await failureOf(() =>
+                withLimits({ timeoutMs: 300 }, () =>
+                    runOver(
+                        { blocking: readEntry(handler) },
+                        `await Promise.all(Array.from({ length: 12 }, () => callTool('blocking')))`
+                    )
+                )
             )
-        )
-        assert(message === 'Script timed out after 300 ms', `Unexpected message "${message}"`)
-        assert(elapsedMs < 700 && runs < 5, `${runs} calls ran, and held up the server for ${elapsedMs} ms`)
+            assert(message === 'Script timed out after 300 ms', `${index}: unexpected message "${message}"`)
+            assert(
+                elapsedMs < 700 && runs < 5,
+                `${index}: ${runs} calls ran, and held up the server for ${elapsedMs} ms`
+            )
+        }
     })
 
     // A sandbox addresses sizes with 32 bits, in which 4 GB is 0
