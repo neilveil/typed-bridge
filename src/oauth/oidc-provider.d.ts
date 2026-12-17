@@ -67,10 +67,14 @@ declare module 'oidc-provider' {
         error_description?: string
     }
 
-    // The parts typed-bridge reads of the context the engine passes its configuration callbacks
+    // The parts typed-bridge uses of the context the engine passes its configuration callbacks and
+    // event listeners
     export type KoaContextWithOIDC = {
+        status: number
         oidc: {
-            params?: { resource?: string | string[]; scope?: string }
+            // The endpoint's name, such as 'authorization' or 'resume'
+            route: string
+            params?: { redirect_uri?: string; resource?: string | string[]; scope?: string }
             result?: { consent?: { grantId?: string } }
         }
     }

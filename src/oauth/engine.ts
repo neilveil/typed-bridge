@@ -188,8 +188,17 @@ export function createEngine(settings: EngineSettings): Provider {
             ctx.body = { error: 'temporarily_unavailable', error_description: DOCUMENT_FETCH_FAILED }
         })
 
-    provider.on('authorization.error', (_ctx: unknown, error: EngineError) => {
+    // Anyone can register a website, so an error must not send the browser on to it: a link on this
+    // domain would then lead to a stranger's page (RFC 9700 section 4.11.2). Only an app on the user's
+    // own machine gets its error back. Once the user has answered, the route is 'resume' and every
+    // client hears the outcome. The engine reads `allow_redirect` after this event.
+    provider.on('authorization.error', (ctx: KoaContextWithOIDC, error: EngineError) => {
         if (error.error_description === DOCUMENT_FETCH_FAILED) logFailedDocument(error)
+
+        if (ctx.oidc.route !== 'authorization' || isLoopbackHttp(ctx.oidc.params?.redirect_uri)) return
+        error.allow_redirect = false
+        // With `prompt=none` the engine has set a 303
+        if (ctx.status < 400) ctx.status = 400
     })
 
     return provider
@@ -222,6 +231,8 @@ function engineAdapter({ store, scopes }: EngineSettings): new (model: string) =
 type EngineError = Error & {
     error_description?: string
     error_detail?: string
+    // Whether an authorization error goes back to the client's redirect URI
+    allow_redirect?: boolean
     cause?: { cause?: { message?: string } }
 }
 

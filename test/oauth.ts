@@ -1318,6 +1318,59 @@ async function main() {
             assert(stopped?.body.includes('redirect_uri'), 'The error page does not name redirect_uri')
         })
 
+        // Anyone can register a website. Were errors sent on to it, a link on the API's own domain would
+        // lead there (RFC 9700 section 4.11.2). The engine reads its flag for this after it has told its
+        // listeners about the error, which its docs don't promise.
+        await test('a wrong authorization request ends on an error page, unless it came from an app on localhost', async () => {
+            const WEBSITE = 'https://client.example.test/callback'
+            const wrongRequests: Record<string, string | null>[] = [
+                { prompt: 'none' },
+                { prompt: 'none', response_mode: 'form_post' },
+                { prompt: 'none', response_mode: 'fragment' },
+                { prompt: 'none', redirect_uri: null },
+                { code_challenge: null },
+                { resource: 'https://other.example.test/' },
+                { response_type: 'token' },
+                { scope: '"' }
+            ]
+            const open = async (redirectUri: string, changes: Record<string, string | null>) => {
+                const client = await register(app, { redirect_uris: [redirectUri] })
+                const url = authorizeUrl(app, client, { redirectUri })
+                for (const [name, value] of Object.entries(changes))
+                    if (value === null) url.searchParams.delete(name)
+                    else url.searchParams.set(name, value)
+
+                const response = await fetch(url, { redirect: 'manual' })
+                const location = response.headers.get('location')
+                return { status: response.status, location, page: await response.text() }
+            }
+
+            for (const redirectUri of [WEBSITE, 'com.example.app:/callback'])
+                for (const changes of wrongRequests) {
+                    const { status, location, page } = await open(redirectUri, changes)
+                    const what = `${redirectUri} ${JSON.stringify(changes)}`
+                    assert(status === 400 && !location, `${what}: ${status} to ${location}`)
+                    assert(page.includes('<strong>error</strong>'), `${what}: no error on the page`)
+                    assert(!page.includes(redirectUri), `${what}: the page leads on to the client`)
+                }
+
+            for (const changes of [{ prompt: 'none' }, { resource: 'https://other.example.test/' }]) {
+                const { status, location } = await open(CALLBACK, changes)
+                assert(
+                    status === 303 && location?.startsWith(`${CALLBACK}?error=`),
+                    `On localhost, ${JSON.stringify(changes)}: ${status} to ${location}`
+                )
+            }
+
+            // Here the user has seen the app's own page and answered
+            const denied = await new Browser().authorize(
+                authorizeUrl(app, await register(app, { redirect_uris: [WEBSITE] }), { redirectUri: WEBSITE }),
+                WEBSITE,
+                requestId => answerAs(app, requestId, 'alice', false)
+            )
+            assert(denied.get('error') === 'access_denied', `After a refusal: ${denied}`)
+        })
+
         await test('a loopback client is accepted on another port, and gets a refresh token without offline_access', async () => {
             for (const host of ['127.0.0.1', '[::1]', 'localhost']) {
                 const client = await register(app, { redirect_uris: [`http://${host}:1111/callback`] })
