@@ -1512,6 +1512,15 @@ async function runSafetyAndSchemaTests() {
             [crossed, { a: 'x', b: isoDay }, { a: 'x', b: day }],
             // Either variant will do, as long as one of them does
             [crossed, { a: isoDay, b: isoDay }, { a: day, b: isoDay }],
+            // More dates don't make up for a field that is missing
+            [
+                z.union([
+                    z.object({ a: z.date(), b: z.date(), note: z.string() }),
+                    z.object({ a: z.string(), c: z.date() })
+                ]),
+                { a: isoDay, b: isoDay, c: isoDay },
+                { a: isoDay, c: day }
+            ],
             // The first variant has its dates, but refuses what they say
             [
                 z.union([
@@ -1675,9 +1684,18 @@ const errorEntries = {
         args: z.object({
             priority: z.union([z.literal('low'), z.literal('normal'), z.literal('high')]).optional(),
             content: z.union([z.string(), z.array(z.object({ type: z.literal('text'), text: z.string() }))]).optional(),
-            author: z.union([z.string(), z.strictObject({ id: z.number() })]).optional(),
+            author: z
+                .union([
+                    z.string(),
+                    z.strictObject({ id: z.number() }),
+                    z.strictObject({ id: z.number(), email: z.string().optional() })
+                ])
+                .optional(),
             size: z
-                .union([z.string(), z.union([z.object({ mm: z.number() }), z.object({ inch: z.number() })])])
+                .union([
+                    z.union([z.literal('s'), z.literal('m')]),
+                    z.union([z.object({ mm: z.number() }), z.object({ inch: z.number() })])
+                ])
                 .optional()
         }),
         res: z.object({ ok: z.boolean() }),
@@ -1768,7 +1786,12 @@ async function runErrorTests() {
         await test('a failed union speaks for the variant whose tag was sent, also when another is shorter', async () => {
             const edit = z.union([
                 z.object({ op: z.literal('clear') }),
-                z.object({ op: z.literal('move'), to: z.string(), after: z.string() })
+                z.object({ op: z.literal('move'), to: z.string(), after: z.string() }),
+                z.object({
+                    op: z.literal('style'),
+                    mode: z.enum(['bold', 'plain']),
+                    size: z.object({ unit: z.literal('px') })
+                })
             ])
             const cases: [Record<string, unknown>, string][] = [
                 [{ op: 'move', to: 5, after: 'x' }, 'to: Invalid input: expected string, received number'],
@@ -1776,7 +1799,13 @@ async function runErrorTests() {
                     { op: 'move' },
                     'to: Invalid input: expected string, received undefined; ' +
                         'after: Invalid input: expected string, received undefined'
-                ]
+                ],
+                // Neither an enum nor a literal further down tells the variants apart
+                [
+                    { op: 'style', mode: 'big', size: { unit: 'px' } },
+                    'mode: Invalid option: expected one of "bold"|"plain"'
+                ],
+                [{ op: 'style', mode: 'bold', size: { unit: 'em' } }, 'size/unit: Invalid input: expected "px"']
             ]
             for (const [args, expected] of cases) {
                 const { message } = (await rejectionOf(() => parsedBy(edit, args))) as BridgeError
