@@ -932,6 +932,21 @@ async function main() {
         assert(logged.length === 0, `It logged "${logged[0]?.join(' ')}"`)
     })
 
+    // Node reads JSON of any depth, but can't write it back: the surface that sent such a value on failed
+    // with a 500, and logged it as a fault of the server
+    await test("a return value too deep for the server to send on is the script's recursion", async () => {
+        const deep = `'['.repeat(40000) + ']'.repeat(40000)`
+        const thrown = await runOver(limitEntries, `JSON.stringify = () => ${deep}; return 1`).catch(
+            (error: unknown) => error
+        )
+        assert(
+            thrown instanceof BridgeError &&
+                thrown.status === 400 &&
+                thrown.message === 'InternalError: stack overflow',
+            `Expected a 400 "stack overflow", got ${thrown instanceof Error ? thrown.message : 'a value'}`
+        )
+    })
+
     await test('every value JSON can hold is returned as it is', async () => {
         const values: [string, unknown][] = [
             [`'text'`, 'text'],

@@ -195,14 +195,20 @@ async function runInSandbox(
 
 const timeoutError = (timeoutMs: number): BridgeError => new BridgeError(`Script timed out after ${timeoutMs} ms`)
 
-// The script made this text with its own JSON.stringify, which it can replace. Valid JSON too deep for
-// Node's stack still fails as the script's recursion.
+// The script made this text itself, with a JSON.stringify or a Promise it can replace, so it can be anything
 const parseReturned = (json: string): unknown => {
+    let value: unknown
     try {
-        return JSON.parse(json)
+        value = JSON.parse(json)
     } catch (error: unknown) {
         throw error instanceof SyntaxError ? new BridgeError('The script returned a value that is not JSON') : error
     }
+
+    // Node reads JSON of any depth but can't write it back, and every surface sends the value on as JSON.
+    // Writing it here makes one too deep the script's recursion, rather than a fault of the server.
+    JSON.stringify(value)
+
+    return value
 }
 
 // What the parts of one run share
