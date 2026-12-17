@@ -176,6 +176,11 @@ function parseArgs(schema: z.ZodType, input: unknown): unknown {
 // What `z.date()` is listed as: a date-time, with or without an offset, or a bare date
 const ISO_DATE_STRING = z.union([z.iso.datetime({ offset: true, local: true }), z.iso.date()])
 
+// Zod takes long to refuse a value: a body full of missing dates held up the server for twice as
+// long when every one of them was put to it
+const isISODateString = (value: unknown): boolean =>
+    typeof value === 'string' && ISO_DATE_STRING.safeParse(value).success
+
 function convertDateStrings(input: unknown, issues: readonly z.core.$ZodIssue[]): unknown {
     // Holds the input, so a date that is the whole input is replaced like one inside it
     const root = { input }
@@ -229,11 +234,10 @@ function dateRepairOf(
             if (closest) return closest
         }
 
-        const isDateString =
-            issue.code === 'invalid_type' &&
-            issue.expected === 'date' &&
-            ISO_DATE_STRING.safeParse(valueAt(root, path)).success
-        return isDateString ? { paths: [path], issuesLeft: 0 } : { paths: [], issuesLeft: 1 }
+        const wantsDate = issue.code === 'invalid_type' && issue.expected === 'date'
+        return wantsDate && isISODateString(valueAt(root, path))
+            ? { paths: [path], issuesLeft: 0 }
+            : { paths: [], issuesLeft: 1 }
     })
 
     return {
