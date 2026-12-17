@@ -393,6 +393,31 @@ async function main() {
             )
     })
 
+    // Most entries that write, such as a delete or a payment, carry no annotations at all. A check for
+    // `readOnlyHint === false` reads the same, and would let a script call every one of them.
+    await test('callTool refuses an entry with no readOnlyHint, and its handler never runs', async () => {
+        let writes = 0
+        const write = {
+            args: z.object({}),
+            res: z.any(),
+            handler: async () => {
+                writes++
+                return 'done'
+            }
+        }
+        const unmarkedEntries = {
+            'account.delete': defineEntry(write),
+            'account.wipe': defineEntry({ ...write, annotations: {} })
+        }
+
+        for (const name of Object.keys(unmarkedEntries))
+            await expectReject(
+                () => runOver(unmarkedEntries, `return await callTool('${name}', {})`),
+                'can only call read-only tools'
+            )
+        assert(writes === 0, `A handler ran ${writes} times`)
+    })
+
     // Reading or logging one of these throws again
     await test('an error that cannot be read or logged fails its callTool, and the process goes on', async () => {
         const revoked = Proxy.revocable({}, {})
