@@ -2202,7 +2202,12 @@ const CONNECTION_ENDS: Record<string, { end: (res: express.Response) => unknown;
 async function runResponseTests() {
     console.log('\n--- The response a middleware gets on a tool call ---\n')
 
-    createMiddleware('response.*', async (req, res) => void (await useResponse(req, res)))
+    // `useResponse` refuses a call the usual way by returning `{ next: false }`. Anything else it returns,
+    // such as the response a method of `res` hands back, is no middleware result.
+    createMiddleware('response.*', async (req, res) => {
+        const result = await useResponse(req, res)
+        if (isDeepStrictEqual(result, { next: false })) return { next: false }
+    })
 
     const responseBridge = defineBridge(responseEntries)
     const { server, origin } = await startBridgeServer(responseBridge, responseEntries, true)
@@ -2440,9 +2445,10 @@ async function runResponseTests() {
                 assert(responseRuns === 0, 'HTTP: the handler ran')
             })
 
-        // A guard can drop a caller through the request too. On a tool call the response goes nowhere,
-        // but the request is still the caller's: that of MCP, or the one an app's LLM loop passes in.
-        await test('a middleware that ends the connection through the request refuses the call', async () => {
+        // A guard can drop a caller through the request too. Over HTTP the call has that connection to itself, so
+        // it never runs. On a tool call one connection carries many calls, such as a batch or an LLM loop's, so
+        // ending it refuses none of them: a guard refuses with `{ next: false }`, an answer or a throw.
+        await test("ending the caller's connection through req doesn't refuse a tool call; { next: false } after it does", async () => {
             // An app's own route that runs a tool call of its LLM loop with its request, as the readme shows
             let loopAnswer: Promise<{ status?: number; error?: string }> = Promise.resolve({})
             const chatApp = express()
@@ -2461,53 +2467,88 @@ async function runResponseTests() {
             })
             const chat = await listen(chatApp)
 
+            const mcpCall = { jsonrpc: '2.0', id: 1, method: 'tools/call' }
             const surfaces: Record<string, () => Promise<unknown>> = {
                 HTTP: () => postRaw(`${origin}/bridge/response.run`, '{}'),
-                MCP: () => callTool(`${origin}/bridge/mcp`, 'response_run'),
+                'MCP 2025-11-25': () =>
+                    mcpPost(
+                        `${origin}/bridge/mcp`,
+                        { ...mcpCall, params: { name: 'response_run', arguments: {} } },
+                        { 'mcp-protocol-version': '2025-11-25' }
+                    ),
+                'MCP 2026-07-28': () =>
+                    mcpPost(
+                        `${origin}/bridge/mcp`,
+                        { ...mcpCall, params: { name: 'response_run', arguments: {}, _meta: MODERN_ENVELOPE } },
+                        { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'response_run' }
+                    ),
                 'LLM loop': () => postRaw(`${chat.origin}/chat`, '{}')
             }
             const drops: Record<string, (req: express.Request) => unknown> = {
                 'req.socket.destroy()': req => req.socket.destroy(),
                 'req.socket.end()': req => req.socket.end()
             }
+            // What the guard does after the drop, and how often a tool call's handler then runs. Waiting on
+            // anything, such as an audit log, gives the MCP SDK time to end its response.
+            const guards: Record<string, { after: () => unknown; toolRuns: number }> = {
+                'returns at once': { after: () => {}, toolRuns: 1 },
+                'awaits, then returns': { after: () => new Promise(resolve => setTimeout(resolve, 5)), toolRuns: 1 },
+                'awaits, then returns { next: false }': {
+                    after: () => new Promise(resolve => setTimeout(resolve, 5, { next: false })),
+                    toolRuns: 0
+                }
+            }
 
             try {
                 for (const [way, drop] of Object.entries(drops))
-                    for (const [surface, call] of Object.entries(surfaces)) {
-                        responseRuns = 0
-                        useResponse = req => drop(req)
-                        const { result: outcome } = await captureErrors(() =>
-                            callWithoutCrash(async () => {
-                                const answer = await call().then(
-                                    () => 'an answer',
-                                    () => 'no answer'
+                    for (const [guard, { after, toolRuns }] of Object.entries(guards))
+                        for (const [surface, call] of Object.entries(surfaces)) {
+                            responseRuns = 0
+                            useResponse = req => {
+                                drop(req)
+                                return after()
+                            }
+                            const { result: outcome } = await captureErrors(() =>
+                                callWithoutCrash(async () => {
+                                    const answer = await call().then(
+                                        () => 'an answer',
+                                        () => 'no answer'
+                                    )
+                                    // The handler would run right after the middleware, so give it that moment
+                                    await new Promise(resolve => setTimeout(resolve, 50))
+                                    return answer
+                                })
+                            )
+
+                            const what = `${surface}, ${way} and ${guard}`
+                            const runs = surface === 'HTTP' ? 0 : toolRuns
+                            assert(!outcome.crashes.length, `${what}: the process would have ended`)
+                            assert(responseRuns === runs, `${what}: the handler ran ${responseRuns} times`)
+                            if (surface === 'HTTP')
+                                assert(
+                                    outcome.answer === 'no answer',
+                                    `${what}: the dropped caller got ${outcome.answer}`
                                 )
-                                // The handler would run right after the middleware, so give it that moment
-                                await new Promise(resolve => setTimeout(resolve, 50))
-                                return answer
-                            })
-                        )
+                            if (surface === 'LLM loop') {
+                                const loopOutcome = await loopAnswer
+                                const expected = toolRuns ? { status: 200 } : ACCESS_DENIED
+                                assert(
+                                    isDeepStrictEqual(loopOutcome, expected),
+                                    `${what}: got ${JSON.stringify(loopOutcome)}`
+                                )
+                            }
 
-                        const what = `${surface}, ${way}`
-                        assert(!outcome.crashes.length, `${what}: the process would have ended`)
-                        assert(outcome.answer === 'no answer', `${what}: the dropped caller got ${outcome.answer}`)
-                        assert(responseRuns === 0, `${what}: the handler ran`)
-                        if (surface === 'LLM loop') {
-                            const refusal = await loopAnswer
-                            assert(isDeepStrictEqual(refusal, ACCESS_DENIED), `${what}: got ${JSON.stringify(refusal)}`)
+                            useResponse = () => {}
+                            responseRuns = 0
+                            await call()
+                            assert(responseRuns === 1, `${what}: the next call did not run`)
                         }
-
-                        useResponse = () => {}
-                        await call()
-                        assert(responseRuns === 1, `${what}: the next call did not run`)
-                    }
             } finally {
                 chat.server.close()
             }
         })
 
-        // Such as a loop that answers at once and works on. Only a connection that ends during a middleware
-        // refuses the call.
+        // Such as a loop that answers at once and works on
         await test("an LLM loop's call runs after the loop's own request has closed", async () => {
             const loopApp = express()
             const closedRequest = new Promise<express.Request>(resolve =>
