@@ -989,11 +989,15 @@ const toRefusal = (error: unknown) => {
     return status && status < 500 ? new BridgeError(STATUS_CODES[status] ?? 'Refused', status) : error
 }
 
-// When the middleware answers instead of calling `next`, its answer refuses the call: a 429 here
+// When the middleware answers instead of calling `next`, its answer refuses the call: a 429 here.
+// As in Express 5, an error it throws, also from an async function, goes to `next`.
 const fromExpress = (middleware: ExpressMiddleware) => (req: Request, res: Response) =>
-    new Promise<void>((resolve, reject) =>
-        middleware(req, res, error => (error ? reject(toRefusal(error)) : resolve()))
-    )
+    new Promise<void>((resolve, reject) => {
+        const next = (error?: unknown) => (error ? reject(toRefusal(error)) : resolve())
+        Promise.resolve()
+            .then(() => middleware(req, res, next))
+            .catch(error => next(error || new Error('Rejected promise')))
+    })
 
 createMiddleware('*', fromExpress(rateLimit({ windowMs: 60_000, limit: 100 })))
 ```
