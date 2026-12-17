@@ -122,7 +122,7 @@ async function runInSandbox(
     // Ends a run whose script can't end it: one parked on a slow callTool at the deadline, or one
     // whose sandbox broke while a tool result was handed over
     const cutOff = Promise.withResolvers<never>()
-    const timer = setTimeout(() => cutOff.reject(timeoutError(timeoutMs)), deadline - Date.now())
+    let failed = false
 
     // A script can break its sandbox and then run into its timeout, and nobody listens to this one by
     // then. Node ends the whole process over such a rejection.
@@ -143,11 +143,20 @@ async function runInSandbox(
 
             return result
         },
+        // Only the first failure counts: a broken sandbox fails again on every callTool the script goes
+        // on to make. Node answers each reject of a settled promise with code of its own, and on a stack
+        // the script has used up, that code overflows and prints the server's stack trace to stderr.
         fail: error => {
+            if (failed) return
+            failed = true
+
             run.waiting.clear()
             cutOff.reject(error)
         }
     }
+
+    // The deadline ends the run the same way, so whichever comes first is the only one
+    const timer = setTimeout(() => run.fail(timeoutError(timeoutMs)), deadline - Date.now())
 
     try {
         installCallTool(run, bridge, entries, ctx)

@@ -127,6 +127,39 @@ const unhandledDuring = async (run: () => Promise<unknown>): Promise<string> => 
     return unhandled.join(', ')
 }
 
+// How often a promise that had already settled was rejected again while `run` ran. Node answers each
+// time with code of its own, and on a stack a script has used up, that code overflows and Node prints
+// the server's stack trace to stderr. Node tells a program only through a deprecated event, so this
+// first checks that it still does: otherwise a test of it would pass without looking.
+const rejectedAgainDuring = async (run: () => Promise<unknown>): Promise<number> => {
+    let rejectedAgain = 0
+    const onSettledAgain = (type: string) => {
+        if (type === 'reject') rejectedAgain++
+    }
+
+    // Node would warn about the event in the output of every run of this suite
+    const noDeprecation: unknown = Reflect.get(process, 'noDeprecation')
+    Reflect.set(process, 'noDeprecation', true)
+    process.on('multipleResolves', onSettledAgain)
+    try {
+        const probe = Promise.withResolvers<never>()
+        probe.promise.catch(() => {})
+        probe.reject(new Error('first'))
+        probe.reject(new Error('again'))
+
+        await run()
+
+        // Node sends the event once the current work is done
+        await wait(0)
+    } finally {
+        process.off('multipleResolves', onSettledAgain)
+        Reflect.set(process, 'noDeprecation', noDeprecation)
+    }
+
+    assert(rejectedAgain > 0, 'Node no longer reports a promise rejected after it settled, so nothing was checked')
+    return rejectedAgain - 1
+}
+
 // An entry a script may call, returning whatever the test needs
 const readEntry = (handler: (args: { count?: number }) => Promise<unknown>) =>
     defineEntry({
@@ -693,6 +726,15 @@ async function main() {
         assert(elapsedMs < 700, `It ended after ${elapsedMs} ms`)
     })
 
+    // Fills the sandbox, then calls until its time is up. Past the first calls, there is no room left even
+    // for the error that refuses one.
+    const callsFromFullSandbox = `
+        const held = []
+        for (const length of [5000, 50, 1])
+            try { for (;;) held.push('x'.repeat(length) + held.length) } catch {}
+        for (;;) try { __callToolRaw('ok', '{}', 1, 1) } catch {}
+    `
+
     // With no room left even for the error, the library logged one for each call: 27 MB in five seconds
     await test("a script with a full sandbox can't flood the server's log", async () => {
         const logged: unknown[][] = []
@@ -701,17 +743,7 @@ async function main() {
         try {
             const unhandled = await unhandledDuring(() =>
                 withLimits({ timeoutMs: 1000, memoryBytes: 2 ** 20 }, () =>
-                    failureOf(() =>
-                        runOver(
-                            limitEntries,
-                            `
-                            const held = []
-                            for (const length of [5000, 50, 1])
-                                try { for (;;) held.push('x'.repeat(length) + held.length) } catch {}
-                            for (;;) try { __callToolRaw('ok', '{}', 1, 1) } catch {}
-                        `
-                        )
-                    )
+                    failureOf(() => runOver(limitEntries, callsFromFullSandbox))
                 )
             )
             assert(!unhandled, `Nobody listened for: ${unhandled}`)
@@ -719,6 +751,17 @@ async function main() {
             console.error = logError
         }
         assert(logged.length === 0, `It logged ${logged.length} errors, the first one "${logged[0]?.join(' ')}"`)
+    })
+
+    // Each of those calls ended the run again. Once a script had used up the stack, Node printed the
+    // server's stack trace to stderr for it, past `tbConfig.logs`: "Exception in PromiseRejectCallback".
+    await test('a run that fails on every call is ended once', async () => {
+        const rejectedAgain = await rejectedAgainDuring(() =>
+            withLimits({ timeoutMs: 300, memoryBytes: 2 ** 20 }, () =>
+                failureOf(() => runOver(limitEntries, callsFromFullSandbox))
+            )
+        )
+        assert(rejectedAgain === 0, `The run was ended ${rejectedAgain} more times`)
     })
 
     await test('runaway recursion is a "stack overflow" the script can catch', async () => {
