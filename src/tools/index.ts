@@ -480,8 +480,8 @@ function keepSharedRules({ zodSchema, jsonSchema }: SchemaNode): void {
     switch (def.type) {
         case 'string':
         case 'template_literal':
-            // Regex flags are lost, formats differ, and an emoji is two characters to Zod but one
-            // to a validator, so only `maxLength` is safe
+            // Regex flags are lost, formats differ, and an emoji is two characters to Zod below
+            // 4.5, which an app may bring, but one to a validator, so only `maxLength` is safe
             delete jsonSchema.pattern
             delete jsonSchema.allOf
             delete jsonSchema.format

@@ -2517,7 +2517,14 @@ const STRUCTURED_CASES: Record<string, ResultCase> = {
     'a template literal': { res: z.templateLiteral([z.string().regex(new RegExp('a\\-')), z.number()]), value: 'a-1' },
     'a URL with a space': { res: z.url(), value: 'https://example.com/a b.png' },
     'a local date-time': { res: z.iso.datetime({ local: true }), value: '2026-01-01T10:00:00' },
-    'an emoji as two characters': { res: z.string().min(2), value: '\u{1F600}' },
+    // How Zod below 4.5 reads `min(2)`, and so an app that brings its own copy of it
+    'an emoji as two characters': {
+        res: z
+            .string()
+            .refine(text => text.length >= 2)
+            .meta({ minLength: 2 }),
+        value: '\u{1F600}'
+    },
     'a decimal step': { res: z.number().multipleOf(0.01), value: 19.99 },
     'a tuple holding undefined': { res: z.tuple([z.string(), z.string().optional()]), value: ['a', undefined] },
     'an any that is undefined': { res: z.any(), value: undefined },
@@ -2689,6 +2696,11 @@ const refuseToRun = () => {
     throw DRIVER_ERROR
 }
 
+// Zod reads this one when it is listed, not when it is defined
+const brokenLazy = z.lazy((): z.ZodNumber => {
+    throw new Error('Not defined yet')
+})
+
 let writes = 0
 const write = async (result: unknown): Promise<any> => {
     writes++
@@ -2732,9 +2744,8 @@ const accountEntries = {
     'save.mismatch': defineEntry({ res: accountSchema, handler: () => write({ id: 'one' }) }),
     'save.bigint': defineEntry({ res: z.any(), handler: () => write({ id: 1n }) }),
     'save.check': defineEntry({ res: accountSchema.refine(refuseToRun), handler: () => write(accountRow) }),
-    // z.toJSONSchema reads a catch value by calling it, and this one needs a real failure
     'save.unlisted': defineEntry({
-        res: z.object({ id: z.number().catch(ctx => ctx.issues[0].path.length) }),
+        res: z.object({ id: brokenLazy }),
         handler: () => write(accountRow)
     })
 }
@@ -3132,13 +3143,10 @@ async function runMountTests() {
         }
     })
 
-    // z.toJSONSchema reads a catch value by calling it, and this one needs a real failure
-    const failingCatch = z.number().catch(ctx => ctx.issues[0].path.length)
-
     await test('a schema that cannot be listed stops startup, and the error names its entry', () => {
         const badSchemas = {
-            args: defineEntry({ args: z.object({ size: failingCatch }), res: z.any(), handler: async () => 1 }),
-            res: defineEntry({ res: z.object({ size: failingCatch }), handler: async () => ({ size: 1 }) })
+            args: defineEntry({ args: z.object({ size: brokenLazy }), res: z.any(), handler: async () => 1 }),
+            res: defineEntry({ res: z.object({ size: brokenLazy }), handler: async () => ({ size: 1 }) })
         }
 
         for (const [side, entry] of Object.entries(badSchemas)) {
