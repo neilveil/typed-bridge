@@ -2630,8 +2630,35 @@ async function runResponseTests() {
             }
         })
 
+        // What popular Express middleware does with a request: express-oauth2-jwt-bearer reads its type and
+        // query, a rate limiter its address, and connect-timeout listens on it and emits on it later, when the
+        // call may be over. An LLM loop that passes only headers has no request, so it gets one with nothing
+        // behind it: no body, no query and no address.
+        await test("a middleware gets Express's own request, also in an LLM loop that passes only headers", async () => {
+            const seen: unknown[] = []
+            useResponse = req => {
+                seen.push([req.is('urlencoded'), req.query, req.ip])
+                req.on('timeout', () => {})
+                setTimeout(() => req.emit('timeout'), 10)
+            }
+            responseRuns = 0
+
+            const { answer: statuses, crashes } = await callWithoutCrash(async () => {
+                const statuses: number[] = []
+                for (const call of Object.values(callEverywhere)) statuses.push(await call())
+                // Until the timers above have fired
+                await new Promise(resolve => setTimeout(resolve, 50))
+                return statuses
+            })
+            assert(!crashes.length, `The process would have ended: ${crashes.join()}`)
+            assert(statuses?.join() === '200,200,200', `Got ${statuses?.join()}`)
+            assert(responseRuns === 3, `The handler ran ${responseRuns} times`)
+            const [type, query, address] = seen.at(-1) as [unknown, object, unknown]
+            const isEmpty = type === null && Object.keys(query).length === 0 && address === undefined
+            assert(isEmpty, `LLM: got ${format(seen.at(-1))}`)
+        })
+
         // Such as a guard that sends a browser to sign in. A model can't follow it, so it reads as a refusal.
-        // An LLM loop that passes only headers is left out: Express needs a request to word a redirect.
         await test('a redirect from a middleware goes out on HTTP, and refuses a tool call with a 403', async () => {
             responseRuns = 0
             useResponse = (_req, res) => res.redirect('/login')
@@ -2647,6 +2674,10 @@ async function runResponseTests() {
 
             const mcp = toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run'))
             assert(isDeepStrictEqual(mcp, ACCESS_DENIED), `MCP: got ${JSON.stringify(mcp)}`)
+            // Express words a redirect from the request, which an LLM loop that passes only headers gets too.
+            // Without an Accept header that is text, and the text is the refusal.
+            const llm = await answerEverywhere.LLM()
+            assert(llm.status === 403, `LLM: got ${JSON.stringify(llm)}`)
             assert(responseRuns === 0, `The handler ran ${responseRuns} times`)
         })
 
@@ -2862,13 +2893,13 @@ async function runSurfaceTests() {
                 { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'request_seen', arguments: {} } },
                 { 'x-tenant': 'acme', referer: 'https://app.example.com/' }
             )
-            // An LLM loop has no request of its own, only the headers it was given
+            // An LLM loop has no request of its own, only the headers it was given. Its call is a POST too.
             await callLLM('request.seen', { headers: { 'x-tenant': 'globex', referer: 'https://app.example.com/' } })
 
             assert(
                 isDeepStrictEqual(seen, [
                     ['POST', 'acme', 'https://app.example.com/'],
-                    [undefined, 'globex', 'https://app.example.com/']
+                    ['POST', 'globex', 'https://app.example.com/']
                 ]),
                 `Got ${JSON.stringify(seen)}`
             )

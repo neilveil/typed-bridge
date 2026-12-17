@@ -1,4 +1,4 @@
-import { IncomingHttpHeaders, ServerResponse } from 'node:http'
+import { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 import { Socket } from 'node:net'
 import { Writable } from 'node:stream'
 import express, { Request, Response } from 'express'
@@ -93,8 +93,8 @@ export const runMiddlewares = async (
 
 // The request a tool-surface middleware sees. With a real Express request (MCP, or an LLM loop
 // that passes `req`) it is that request, so `req.get()`, `req.ip` and the rest work, with `path`
-// set to the entry name and `body` to the call's arguments, as on HTTP. Without one it is a
-// stand-in carrying the forwarded headers.
+// set to the entry name and `body` to the call's arguments, as on HTTP. Without one it is
+// Express's own request, carrying the forwarded headers.
 const createToolReq = (name: string, args: unknown, caller: ToolCaller): Request => {
     const base = caller.req ?? headerOnlyRequest(caller.headers || {})
 
@@ -111,16 +111,21 @@ const createToolReq = (name: string, args: unknown, caller: ToolCaller): Request
     })
 }
 
+// The request of a call that came in without one, from an LLM loop that passes only headers. It is
+// Express's own, as the response is, so every method and event an Express middleware uses works. There
+// is no connection behind it, so it has no address, no body and no URL.
 const headerOnlyRequest = (headers: IncomingHttpHeaders): Request => {
-    const get = (field: string) => {
-        const name = field.toLowerCase()
-        return name === 'referer' || name === 'referrer' ? (headers.referer ?? headers.referrer) : headers[name]
-    }
+    // An app makes its own copy of Express's request, which @types/express leaves out
+    const { request } = standInApp as unknown as { request: object }
+    const req: Request = Object.setPrototypeOf(new IncomingMessage(new Socket().destroy()), request)
+    req.headers = headers
+    // A call is a POST on every other surface, and a token check may refuse a request without a method
+    req.method = 'POST'
 
-    return { headers, get, header: get } as unknown as Request
+    return req
 }
 
-// Gives its settings to the response of a call that came in without an Express request
+// Gives its settings to the request and response of a call that came in without an Express request
 const standInApp = express()
 
 /**
