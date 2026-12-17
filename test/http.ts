@@ -37,6 +37,17 @@ const entries = {
         res: z.any(),
         handler: async args => args
     }),
+    // Both name the caller's own key when they refuse it
+    'args.record': defineEntry({
+        args: z.object({ counts: z.record(z.string(), z.number()) }),
+        res: z.any(),
+        handler: async args => args
+    }),
+    'args.noExtras': defineEntry({
+        args: z.strictObject({ id: z.number().optional() }),
+        res: z.any(),
+        handler: async args => args
+    }),
     'result.false': defineEntry({ res: z.boolean(), handler: async () => false }),
     'result.zero': defineEntry({ res: z.number(), handler: async () => 0 }),
     'result.emptyText': defineEntry({ res: z.string(), handler: async () => '' }),
@@ -61,6 +72,8 @@ createMiddleware('log.*', async () => {
     context.self = context
     return { context }
 })
+
+const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
 
 let passed = 0
 let failed = 0
@@ -187,6 +200,23 @@ async function main() {
             assert(text === expected, `Expected ${expected}, got ${text}`)
         })
 
+    console.log('\n--- Refused arguments ---\n')
+
+    // As HTML, a form on any other site could post a script that the browser runs on the API's origin
+    const script = '<img src=x onerror=alert(1)>'
+    for (const [entry, field] of [
+        ['args.record', `counts[${script}]`],
+        ['args.noExtras', script]
+    ])
+        await test(`${entry}: an error that repeats the caller's key is plain text, never HTML`, async () => {
+            const form = new URLSearchParams([[field, 'x']]).toString()
+            const { status, contentType, text } = await post(`${origin}/bridge/${entry}`, form, FORM)
+
+            assert(status === 400, `Expected 400, got ${status}`)
+            assert(!!contentType?.startsWith('text/plain'), `Expected text/plain, got ${contentType}`)
+            assert(text.includes(script), `Expected the key as it was sent, got ${text}`)
+        })
+
     console.log('\n--- Body limit ---\n')
 
     await test('the default takes a 200 KB body and refuses a 300 KB one with a 413', async () => {
@@ -249,11 +279,10 @@ async function main() {
     await test('bodyLimit lowers it on HTTP, forms and MCP', async () => {
         for (const bodyLimit of ['1.5kb', 1536]) {
             const smaller = await startBridge({ bodyLimit })
-            const form = { 'content-type': 'application/x-www-form-urlencoded' }
             const statusesFor = async (size: number) => {
                 const text = 'x'.repeat(size)
                 const http = await post(`${smaller.origin}/bridge/body.length`, JSON.stringify({ text }))
-                const asForm = await post(`${smaller.origin}/bridge/body.length`, `text=${text}`, form)
+                const asForm = await post(`${smaller.origin}/bridge/body.length`, `text=${text}`, FORM)
                 const mcp = await callMCPTool(`${smaller.origin}/bridge/mcp`, size)
                 return [http.status, asForm.status, mcp.status].join()
             }
@@ -280,8 +309,7 @@ async function main() {
     })
 
     await test('a form the parser refuses is answered in JSON', async () => {
-        const form = { 'content-type': 'application/x-www-form-urlencoded' }
-        const { status, text } = await post(`${origin}/bridge/body.length`, 'a=1&'.repeat(1001), form)
+        const { status, text } = await post(`${origin}/bridge/body.length`, 'a=1&'.repeat(1001), FORM)
         assert(status === 413 && text === '{"error":"Request body too large!"}', `Got ${status} ${text.slice(0, 200)}`)
     })
 
@@ -444,14 +472,18 @@ async function post(
     url: string,
     body: BodyInit,
     headers: Record<string, string> = {}
-): Promise<{ status: number; text: string }> {
+): Promise<{ status: number; contentType: string | null; text: string }> {
     const response = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...headers },
         body
     })
 
-    return { status: response.status, text: await response.text() }
+    return {
+        status: response.status,
+        contentType: response.headers.get('content-type'),
+        text: await response.text()
+    }
 }
 
 // Calls body.length over MCP with a text of `size` characters
