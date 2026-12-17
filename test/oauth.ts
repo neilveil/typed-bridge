@@ -594,7 +594,7 @@ async function tokenRequest(app: TestApp, form: Record<string, string>, headers:
         headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
         body: new URLSearchParams(form).toString()
     })
-    return { status: response.status, body: (await response.json()) as Record<string, any> }
+    return { status: response.status, headers: response.headers, body: (await response.json()) as Record<string, any> }
 }
 
 const exchangeCode = (app: TestApp, client: Registered, signedIn: SignIn, headers?: Record<string, string>) =>
@@ -1128,6 +1128,45 @@ async function main() {
                 await fetch(authorizeUrl(app, client), { redirect: 'manual', headers: { origin } })
             ])
                 assert(!response.headers.has('access-control-allow-origin'), 'CORS on the authorization endpoint')
+        })
+
+        // Such as MCP Inspector in direct mode. An app scheme's origin is 'null', as is a sandboxed page's.
+        await test('a page may call the token endpoint only for a public client, from the origin of its redirect', async () => {
+            const pageOrigin = 'http://localhost:6274'
+            const inPage = await register(app, { redirect_uris: [`${pageOrigin}/oauth/callback`] })
+            const appScheme = await register(app, { redirect_uris: ['com.example.app:/callback'] })
+            const withSecret = await register(app, {
+                redirect_uris: [`${pageOrigin}/oauth/callback`],
+                token_endpoint_auth_method: 'client_secret_post'
+            })
+
+            // A code that was never issued: past the origin check, the engine answers invalid_grant
+            const fromPage = async (client: Registered, origin: string) => {
+                const { body, headers } = await tokenRequest(
+                    app,
+                    {
+                        grant_type: 'authorization_code',
+                        code: 'never-issued',
+                        redirect_uri: client.redirect_uris[0],
+                        code_verifier: pkce().verifier,
+                        client_id: client.client_id,
+                        ...(client.client_secret && { client_secret: client.client_secret })
+                    },
+                    { origin }
+                )
+                return `${body.error} ${headers.get('access-control-allow-origin')}`
+            }
+
+            const cases: [string, Registered, string, string][] = [
+                ['a public client from its redirect origin', inPage, pageOrigin, `invalid_grant ${pageOrigin}`],
+                ['a public client from another origin', inPage, 'https://other.example.test', 'invalid_request null'],
+                ['an app-scheme client from a sandboxed page', appScheme, 'null', 'invalid_request null'],
+                ['a client with a secret, from its redirect origin', withSecret, pageOrigin, 'invalid_request null']
+            ]
+            for (const [what, client, origin, expected] of cases) {
+                const answer = await fromPage(client, origin)
+                assert(answer === expected, `${what}: got ${answer}, expected ${expected}`)
+            }
         })
 
         await test('full flow with the MCP client: 401 → metadata → DCR → sign-in → tools/call → refresh → revoke → 401', async () => {
@@ -2009,6 +2048,40 @@ async function main() {
             assert(reused.body.error === 'invalid_grant', `Got ${reused.status} ${JSON.stringify(reused.body)}`)
             const access = await whoami(app.mcpUrl, rotated.body.access_token)
             assert(access.status === 401, `Expected 401, got ${access.status}`)
+        })
+
+        // RFC 7009 section 2.1. A public client is told it worked, so it can't learn which tokens exist.
+        await test('a client can revoke only its own tokens', async () => {
+            const owner = await register(app)
+            const tokens = await exchangeCode(app, owner, await signIn(app, new Browser(), owner, 'alice'))
+
+            const stranger = await register(app)
+            const byStranger = await requestRevocation(app, stranger.client_id, tokens.body.refresh_token)
+            assert(byStranger.status === 200, `A public client: ${byStranger.status}`)
+
+            const withSecret = await register(app, { token_endpoint_auth_method: 'client_secret_post' })
+            const bySecretHolder = await fetch(app.metadata.revocation_endpoint, {
+                method: 'POST',
+                headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                    token: tokens.body.access_token,
+                    client_id: withSecret.client_id,
+                    client_secret: withSecret.client_secret ?? ''
+                }).toString()
+            })
+            // A revocation that goes through answers with an empty body
+            const refusal = await bySecretHolder.text()
+            assert(
+                bySecretHolder.status === 400 && refusal.includes('"invalid_request"'),
+                `A client with a secret: ${bySecretHolder.status} ${refusal}`
+            )
+
+            const kept = await whoami(app.mcpUrl, tokens.body.access_token)
+            assert(kept.status === 200, `Another client ended the sign-in: ${kept.status}`)
+
+            await revoke(app, owner.client_id, tokens.body.refresh_token)
+            const ended = await whoami(app.mcpUrl, tokens.body.access_token)
+            assert(ended.status === 401, `The owner's revocation left the sign-in alive: ${ended.status}`)
         })
 
         await test('tokens and codes reach the store only as hashes', async () => {
@@ -3043,6 +3116,13 @@ async function main() {
     } finally {
         cimdApp.close()
     }
+
+    // The engine prints a notice the first time it uses a default of its own that it wants changed, and no
+    // option of the library's turns that off. None may show up on the paths this run takes.
+    await test('the engine logs no notice in the whole run', () => {
+        const notices = processLog.filter(line => /oidc-provider (NOTICE|WARNING)/.test(line))
+        assert(!notices.length, `The engine logged: ${notices.join(' | ')}`)
+    })
 
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---\n`)
     process.exit(failed > 0 ? 1 : 0)

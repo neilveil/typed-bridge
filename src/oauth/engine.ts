@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { OAuthMetadata } from '@modelcontextprotocol/server'
-import Provider, { Adapter, AdapterPayload, ClientMetadata, errors, KoaContextWithOIDC } from 'oidc-provider'
+import Provider, { Adapter, AdapterPayload, Client, ClientMetadata, errors, KoaContextWithOIDC } from 'oidc-provider'
 import { config } from '../config'
 import { labelOfResource, MCPResource } from '../mcp/auth'
 import { storeAdapter } from './adapter'
@@ -69,6 +69,7 @@ export function createEngine(settings: EngineSettings): Provider {
         // Never download a client's `sector_identifier_uri`: the engine puts no size limit on it, and
         // anyone can name one. It only matters for pairwise subjects, which are refused.
         sectorIdentifierUriValidate: () => false,
+        clientBasedCORS: isOriginAllowed,
 
         features: {
             // On by default, and its built-in form signs anyone in as any account
@@ -80,7 +81,7 @@ export function createEngine(settings: EngineSettings): Provider {
             userinfo: { enabled: false },
             rpInitiatedLogout: { enabled: false },
             pushedAuthorizationRequests: { enabled: false },
-            revocation: { enabled: true },
+            revocation: { enabled: true, allowedPolicy: isRevocationAllowed },
             // The access token would be a second row per client that never expires, and it is for
             // editing the registration, which the engine doesn't offer here
             registration: { enabled: settings.dcr, issueRegistrationAccessToken: false },
@@ -151,7 +152,10 @@ export function createEngine(settings: EngineSettings): Provider {
             // Refresh tokens rotate, but the Grant is not renewed: a sign-in lasts this long
             Grant: settings.refreshTokenTtl,
             Interaction: INTERACTION_TTL_SECONDS,
-            Session: INTERACTION_TTL_SECONDS
+            Session: INTERACTION_TTL_SECONDS,
+            // The engine's default, set so it logs no notice. Only a client that asks for 'openid' gets an ID
+            // token, and nothing here reads it.
+            IdToken: 3600
         },
 
         interactions: { url: (_ctx: unknown, interaction: { uid: string }) => interactionPath(interaction.uid) },
@@ -211,6 +215,23 @@ export function createEngine(settings: EngineSettings): Provider {
     })
 
     return provider
+}
+
+// The engine's own rule. Left to its default, the engine logs a notice that no option turns off. A client
+// revokes only its own tokens (RFC 7009 section 2.1), and a public client is told it worked, so it can't
+// learn which tokens exist.
+async function isRevocationAllowed(_ctx: unknown, client: Client, token: { clientId: string }): Promise<boolean> {
+    if (token.clientId === client.clientId) return true
+    if (client.clientAuthMethod === 'none') return false
+    throw new errors.InvalidRequest('client is not authorized to revoke the presented token')
+}
+
+// The engine's own rule, set for the same reason. A web page may call the token and revocation endpoints
+// only for a public client, from the origin of one of its redirects. An app scheme's origin is 'null', as is a
+// sandboxed page's, so 'null' never matches. The default also covers userinfo, which is off here.
+function isOriginAllowed(_ctx: unknown, origin: string, client: Client): boolean {
+    if (origin === 'null' || client.clientAuthMethod !== 'none') return false
+    return client.redirectUris.some(uri => URL.parse(uri)?.origin === origin)
 }
 
 // The engine stores each token under the name of its class. With those names shortened, everything works

@@ -27,6 +27,9 @@ declare module 'oidc-provider' {
     export interface Client {
         clientId: string
         clientName?: string
+        // How the client authenticates; 'none' for a public client
+        clientAuthMethod: string
+        redirectUris: string[]
         grantTypeAllowed(type: string): boolean
     }
 
@@ -108,6 +111,7 @@ declare module 'oidc-provider' {
 
     export const errors: {
         InvalidClient: OAuthErrorClass
+        InvalidRequest: OAuthErrorClass
         InvalidGrant: OAuthErrorClass
         InvalidTarget: OAuthErrorClass
         InvalidClientMetadata: OAuthErrorClass
