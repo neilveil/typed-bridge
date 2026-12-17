@@ -15,6 +15,8 @@ import express from 'express'
 import { request as httpRequest, Server } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { format, isDeepStrictEqual } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
@@ -653,6 +655,7 @@ async function main() {
     await runErrorTests()
 
     await runDenialTests()
+    await runResponseTests()
 
     await runSurfaceTests()
 
@@ -1784,6 +1787,8 @@ async function runErrorTests() {
 
 // --- A middleware that answers the request itself, the usual Express way to refuse ---
 
+const LONG_PAGE = 'x'.repeat(200_000)
+
 // Each way to answer, without `return { next: false }`, and what an HTTP client reads
 const DENIALS: Record<string, { answer: (res: express.Response) => unknown; status: number; text: string }> = {
     'deny.send': { answer: res => res.status(401).send('No key'), status: 401, text: 'No key' },
@@ -1791,7 +1796,36 @@ const DENIALS: Record<string, { answer: (res: express.Response) => unknown; stat
     'deny.sendStatus': { answer: res => res.sendStatus(401), status: 401, text: 'Unauthorized' },
     'deny.sendNothing': { answer: res => res.status(404).send(), status: 404, text: 'Not Found' },
     'deny.end': { answer: res => res.status(403).end(), status: 403, text: 'Access denied' },
-    'deny.endText': { answer: res => res.status(409).end('Busy'), status: 409, text: 'Busy' }
+    'deny.endText': { answer: res => res.status(409).end('Busy'), status: 409, text: 'Busy' },
+    'deny.endCallback': {
+        answer: res => new Promise<void>(resolve => res.status(409).end('Busy', resolve)),
+        status: 409,
+        text: 'Busy'
+    },
+    'deny.type': { answer: res => res.status(401).type('txt').send('No key'), status: 401, text: 'No key' },
+    'deny.writeHead': { answer: res => res.writeHead(401).end(), status: 401, text: 'Unauthorized' },
+    'deny.write': {
+        answer: res => {
+            res.status(401).write('No ')
+            res.end('key')
+        },
+        status: 401,
+        text: 'No key'
+    },
+    'deny.statusCode': {
+        answer: res => {
+            res.statusCode = 429
+            res.send('Slow down')
+        },
+        status: 429,
+        text: 'Slow down'
+    },
+    // Long enough for a stream to wait until the response can take more
+    'deny.stream': {
+        answer: res => pipeline(Readable.from([LONG_PAGE, 'end']), res.status(401)),
+        status: 401,
+        text: LONG_PAGE + 'end'
+    }
 }
 
 async function runDenialTests() {
@@ -1813,7 +1847,7 @@ async function runDenialTests() {
         ])
     )
     createMiddleware('deny.*', async (req, res) => {
-        DENIALS[req.path.split('/').pop() ?? ''].answer(res)
+        await DENIALS[req.path.split('/').pop() ?? ''].answer(res)
     })
     for (const name of Object.keys(DENIALS))
         createMiddleware(name, async () => void ranAnyway.push(`${name} second middleware`))
@@ -1831,13 +1865,16 @@ async function runDenialTests() {
                 assert(!http.text.includes('secret'), `HTTP: the result leaked: ${http.text}`)
 
                 const mcp = toolErrorOf(await callTool(`${origin}/bridge/mcp`, name.replace('.', '_')))
-                assert(mcp.status === status && mcp.error === text, `MCP: got ${JSON.stringify(mcp)}`)
+                assert(mcp.status === status && mcp.error === text, `MCP: got ${JSON.stringify(mcp).slice(0, 200)}`)
 
-                const llm = await rejectionOf(() =>
+                const llm = (await rejectionOf(() =>
                     handleToolCall(denialBridge, denialEntries, { name, arguments: {} })
-                )
+                )) as BridgeError
                 assert(llm instanceof BridgeError, 'LLM: expected a BridgeError')
-                assert((llm as BridgeError).status === status, `LLM: got ${(llm as BridgeError).status}`)
+                assert(
+                    llm.status === status && llm.message === text,
+                    `LLM: got ${llm.status} ${llm.message.slice(0, 200)}`
+                )
 
                 // On HTTP the answer goes out before the rest of the chain would run
                 await new Promise(resolve => setTimeout(resolve, 20))
@@ -1897,6 +1934,200 @@ async function runDenialTests() {
         )) as BridgeError
         assert(error.status === 403 && error.message === '{"reason":"closed"}', `${error.status} ${error.message}`)
     })
+}
+
+// --- Express's own response on a tool call, where nothing is sent ---
+
+const responseEntries = {
+    'response.run': defineEntry({
+        args: z.object({ fail: z.boolean().optional() }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async args => {
+            if (args.fail) throw new BridgeError('Nothing here', 404)
+            return { ok: true }
+        }
+    })
+}
+
+// What the middleware of `response.run` does in each test
+let useResponse: (req: express.Request, res: express.Response) => unknown = () => {}
+
+async function runResponseTests() {
+    console.log('\n--- The response a middleware gets on a tool call ---\n')
+
+    createMiddleware('response.*', async (req, res) => void (await useResponse(req, res)))
+
+    const responseBridge = defineBridge(responseEntries)
+    const { server, origin } = await startBridgeServer(responseBridge, responseEntries, true)
+
+    // The status each surface ends with, for a call that its middleware let through or not
+    const callEverywhere: Record<string, (args?: { fail?: boolean }) => Promise<number>> = {
+        HTTP: async args => (await postRaw(`${origin}/bridge/response.run`, JSON.stringify(args ?? {}))).status,
+        MCP: async args => toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run', args)).status ?? 200,
+        LLM: async args => {
+            try {
+                await handleToolCall(responseBridge, responseEntries, { name: 'response_run', arguments: args })
+                return 200
+            } catch (error: unknown) {
+                return (error as BridgeError).status
+            }
+        }
+    }
+
+    try {
+        await test('a middleware may call anything that answers nothing', async () => {
+            useResponse = (req, res) => {
+                res.vary('Authorization').append('x-a', '1').type('json').links({ next: '/2' }).location('/1')
+                res.removeHeader('x-powered-by')
+                res.setTimeout(60_000)
+                if (res.get('x-a') !== '1' || res.headersSent) throw new Error('Not an Express response')
+                if (req.app && res.app !== req.app) throw new Error("Not the app's own settings")
+            }
+            for (const [surface, call] of Object.entries(callEverywhere))
+                assert((await call()) === 200, `${surface}: refused`)
+        })
+
+        // A limit on calls at a time is released on `finish`, and one on failed calls reads the status
+        await test('every call ends its response once, with the status the call ended with', async () => {
+            let active = 0
+            let endCount = 0
+            let statuses: number[] = []
+            const watch = (res: express.Response) => {
+                active++
+                res.on('finish', () => {
+                    active--
+                    statuses.push(res.statusCode)
+                })
+                const end = res.end.bind(res) as (...args: unknown[]) => express.Response
+                res.end = (...args: unknown[]) => {
+                    endCount++
+                    return end(...args)
+                }
+            }
+            const outcomes: [(res: express.Response) => unknown, { fail?: boolean }][] = [
+                [() => {}, {}],
+                [() => {}, { fail: true }],
+                [res => res.status(429).send('Slow down'), {}],
+                [() => Promise.reject(new BridgeError('No plan', 402)), {}]
+            ]
+
+            for (const [surface, call] of Object.entries(callEverywhere)) {
+                endCount = 0
+                statuses = []
+                for (const [answer, args] of outcomes) {
+                    useResponse = (_req, res) => {
+                        watch(res)
+                        return answer(res)
+                    }
+                    await call(args)
+                    // By now, so an LLM loop's next call isn't refused as one too many
+                    assert(active === 0, `${surface}: ${active} calls still count as active`)
+                }
+                assert(statuses.join() === '200,404,429,402', `${surface}: finished with ${statuses.join()}`)
+                assert(endCount === 4, `${surface}: 4 calls called end ${endCount} times`)
+            }
+        })
+
+        // Such as a timeout that nothing cancelled. Node ends the process when a write fails on a
+        // response that is still open.
+        await test('an answer that comes after the call is over does nothing', async () => {
+            useResponse = (_req, res) => void setTimeout(() => res.end('Too slow'), 20)
+            for (const [surface, call] of Object.entries(callEverywhere))
+                assert((await call()) === 200, `${surface}: refused`)
+            await new Promise(resolve => setTimeout(resolve, 50))
+        })
+
+        // An Express middleware answers and then never calls `next`, so a promise around it never ends
+        await test('an answer refuses the call at once, also when the middleware never ends', async () => {
+            useResponse = (_req, res) => {
+                res.status(429).send('Slow down')
+                return new Promise(() => {})
+            }
+            for (const [surface, call] of Object.entries(callEverywhere)) {
+                const timeout = new Promise<string>(resolve => setTimeout(resolve, 2000, 'no answer in 2 seconds'))
+                const status = await Promise.race([call(), timeout])
+                assert(status === 429, `${surface}: got ${status}`)
+            }
+        })
+
+        await test('the first answer stands, whatever the middleware does after it', async () => {
+            const afterwards: ((res: express.Response) => void)[] = [
+                res => res.send('Second answer'),
+                res => (res.statusCode = 500),
+                () => {
+                    throw new Error('connection refused by db-1')
+                }
+            ]
+            for (const [index, after] of afterwards.entries()) {
+                useResponse = (_req, res) => {
+                    res.status(401).send('No key')
+                    after(res)
+                }
+                const error = toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run'))
+                assert(error.status === 401 && error.error === 'No key', `${index}: got ${JSON.stringify(error)}`)
+            }
+        })
+
+        // What express-session does: it saves the session before the last byte goes out
+        await test('an answer that a middleware holds back for a moment arrives in full', async () => {
+            useResponse = (_req, res) => {
+                const end = res.end.bind(res) as (chunk: unknown) => express.Response
+                let isEnding = false
+                res.end = ((chunk: unknown) => {
+                    if (isEnding) return
+                    isEnding = true
+                    res.write('No ')
+                    setTimeout(() => end(chunk), 20)
+                }) as typeof res.end
+                res.status(401).type('txt').end('key')
+            }
+            const error = toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run'))
+            assert(error.status === 401 && error.error === 'No key', `Got ${JSON.stringify(error)}`)
+        })
+
+        // On HTTP this caller gets nothing, so it must not get the result of a tool call either
+        await test('a middleware that cuts the connection refuses a tool call', async () => {
+            const cuts: ((res: express.Response) => unknown)[] = [
+                res => res.destroy(),
+                res => res.socket?.destroy(),
+                res => res.socket?.end()
+            ]
+            for (const [index, cut] of cuts.entries()) {
+                useResponse = (_req, res) => void cut(res)
+                for (const surface of ['MCP', 'LLM']) {
+                    const status = await callEverywhere[surface]()
+                    assert(status === 403, `${index} on ${surface}: got ${status}`)
+                }
+            }
+        })
+
+        // Express passes these to `req.next`, which on MCP ended the MCP request itself
+        await test('an answer Express has no way to send refuses the call', async () => {
+            const { result: statuses } = await captureErrors(async () => {
+                // Nothing here takes a PNG
+                useResponse = (_req, res) => res.status(401).format({ png: () => res.end() })
+                const mcp = await callTool(`${origin}/bridge/mcp`, 'response_run')
+
+                useResponse = (_req, res) => {
+                    res.status(403).sendFile('/no/such/page.html')
+                    return new Promise(() => {})
+                }
+                const llm = await callEverywhere.LLM()
+                return [mcp.status, toolErrorOf(mcp).status, llm]
+            })
+            assert(statuses.join() === '200,500,500', `Got ${statuses.join()}`)
+        })
+
+        await test('req.res is the response of the call, not that of the MCP request', async () => {
+            useResponse = req => req.res?.status(401).send('No key')
+            for (const [surface, call] of Object.entries(callEverywhere)) {
+                const status = await call()
+                assert(status === 401, `${surface}: got ${status}`)
+            }
+        })
+    } finally {
+        server.close()
+    }
 }
 
 // --- The middleware chain and visibility, whichever surface a call comes from ---

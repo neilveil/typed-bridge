@@ -888,7 +888,7 @@ export async function toolUse(
     const handler = getOwn(bridge, name)
     if (!handler) throw toolNotFound(name)
 
-    const { entry, surface, enforceLimit } = options
+    const { entry, surface } = options
 
     // A `res` that can't be converted throws here, before the handler has changed anything
     const res = entry && surface === 'mcp' && toToolOutputSchema(entry.res) ? entry.res : undefined
@@ -896,12 +896,29 @@ export async function toolUse(
     // Run the same pattern-matched middleware chain as HTTP. The caller-supplied context is
     // the base; middleware-derived context is merged on top (more authoritative), and it ends
     // with the verified `auth`, so the caller's context can't set that either.
-    const middlewareContext = await runMiddlewaresForTool(name, args, caller)
+    const { context: middlewareContext, finish } = await runMiddlewaresForTool(name, args, caller)
     const base = context && typeof context === 'object' ? context : {}
     const mergedContext = { ...base, ...middlewareContext }
 
-    const result = await handler(args, mergedContext)
+    let errorStatus: number | undefined
+    try {
+        const result = await handler(args, mergedContext)
+        return await toReturnedResult(name, result, res, options)
+    } catch (error: unknown) {
+        errorStatus = toPublicError(error).status
+        throw error
+    } finally {
+        await finish(errorStatus)
+    }
+}
 
+// What the caller gets of a result: checked against `res` where it applies, and within the cap
+async function toReturnedResult(
+    name: string,
+    result: unknown,
+    res: z.ZodType | undefined,
+    { entry, surface, enforceLimit }: ToolUseOptions
+): Promise<unknown> {
     try {
         const data = res ? await parseResult(name, res, result) : result
         if (enforceLimit !== false) enforceToolOutputLimit(data, { entry, surface })

@@ -1,6 +1,8 @@
-import { IncomingHttpHeaders, STATUS_CODES } from 'node:http'
-import { Request, Response } from 'express'
-import { BridgeError } from '../error'
+import { IncomingHttpHeaders, ServerResponse } from 'node:http'
+import { Socket } from 'node:net'
+import { Writable } from 'node:stream'
+import express, { Request, Response } from 'express'
+import { BridgeError, statusOf, toPublicError } from '../error'
 import { getPatternSpecificity, matchesPattern } from '../helpers'
 
 /**
@@ -54,7 +56,7 @@ export const createMiddleware = (pattern: string, handler: Middleware['handler']
 // block when a middleware returns `{ next: false }` or answers the request itself: a guard
 // that only calls `res.sendStatus(401)` has refused, so nothing after it may run.
 // Surface-agnostic: the HTTP path passes the real Express req/res; tool surfaces pass a
-// derived req + throwing res.
+// derived req and a response that goes nowhere.
 // `auth` is written last, so neither a caller nor a middleware can set `context.auth`.
 export const runMiddlewares = async (
     name: string,
@@ -102,58 +104,109 @@ const headerOnlyRequest = (headers: IncomingHttpHeaders): Request => {
     return { headers, get, header: get } as unknown as Request
 }
 
-// A stand-in for the Express response on tool surfaces (MCP / LLM), which have no real
-// HTTP response. Answering the request refuses the call, as it does on HTTP: `send`, `json`,
-// `end` and `sendStatus` throw a BridgeError carrying the answer and its status, so the surface
-// can report *why* access was denied back to the model, instead of a meaningless silent stop. A
-// denial with no status set reads as 403, since the middleware refused the call. Calls that
-// answer nothing (cookies, headers) are no-ops.
-//
-// `getDenial` returns the first answer, which stands as it would on HTTP, even when the
-// middleware's own try/catch swallowed the throw.
-const createToolRes = (): { res: Response; getDenial: () => BridgeError | undefined } => {
-    let status = 403
-    let denial: BridgeError | undefined
+// Gives its settings to the response of a call that came in without an Express request
+const standInApp = express()
 
-    const deny = (text: string | undefined) => {
-        denial ??= new BridgeError(text || (STATUS_CODES[status] ?? 'Access denied'), status)
-        throw denial
+/**
+ * The response a tool-surface middleware sees: Express's own, written to memory instead of a
+ * connection. Every method, event and callback then works as on HTTP, also for an Express
+ * middleware the app wraps in its own.
+ */
+const createToolRes = (
+    req: Request
+): {
+    res: Response
+    closed: Promise<void>
+    finish: (status?: number) => Promise<void>
+    toDenial: () => BridgeError
+} => {
+    const sent: Buffer[] = []
+    const memory = Object.assign(
+        new Writable({
+            // Never full, so nothing that streams an answer waits for a `drain`
+            highWaterMark: Number.MAX_SAFE_INTEGER,
+            write: (chunk: Buffer, _encoding, done) => {
+                sent.push(chunk)
+                done()
+            }
+        }),
+        // `res.setTimeout` passes this on to the connection, and memory is never idle
+        { setTimeout: () => {} }
+    )
+
+    // An app makes its own copy of Express's response, which @types/express leaves out
+    const { response } = (req.app ?? standInApp) as unknown as { response: object }
+    const res: Response = Object.setPrototypeOf(new ServerResponse(req), response)
+    res.locals = {}
+    // Otherwise the body would be cut into chunks, with their sizes in between
+    res.useChunkedEncodingByDefault = false
+    res.assignSocket(memory as unknown as Socket)
+    // On MCP the request would still name the response of the MCP request itself
+    req.res = res
+
+    const closed = new Promise<void>(resolve => res.once('close', resolve))
+    res.once('finish', () => res.destroy())
+
+    // Ends the response with the status the call ended with, unless a middleware has answered it
+    const finish = (status = res.statusCode) => {
+        if (!res.headersSent) res.statusCode = status
+        if (!res.writableEnded) res.end()
+        return closed
     }
-    const send = (body?: unknown) => deny(typeof body === 'string' ? body : JSON.stringify(body))
 
-    const res: any = {
-        locals: {},
-        get headersSent() {
-            return denial !== undefined
-        },
-        status: (code: number) => {
-            status = code
-            return res
-        },
-        send,
-        json: send,
-        end: (body?: unknown) => deny(typeof body === 'string' && body ? body : 'Access denied'),
-        sendStatus: (code: number) => res.status(code).send(),
-        cookie: () => res,
-        clearCookie: () => res,
-        setHeader: () => res,
-        set: () => res,
-        header: () => res
+    // Read from what was written, so a status set after the answer changes nothing. An answer that
+    // is no 4xx or 5xx reads as a 403, since the middleware refused the call.
+    const toDenial = () => {
+        const answer = Buffer.concat(sent).toString()
+        const [, code, reason] = /^HTTP\/1\.1 (\d+) (.*)/.exec(answer) ?? []
+        const body = answer.slice(answer.indexOf('\r\n\r\n') + 4)
+        const status = statusOf({ status: Number(code) }) ?? 403
+
+        return new BridgeError(body || (status === 403 ? 'Access denied' : reason), status)
     }
 
-    return { res: res as Response, getDenial: () => denial }
+    return { res, closed, finish, toDenial }
 }
 
-// Run the middleware chain for a tool call (MCP / LLM / `tool_script`), on the request built
-// above. A middleware that answers throws its denial (caught by the caller and returned as a
-// tool error); a bare `{ next: false }` with no answer throws a 403 so access is still denied.
-export const runMiddlewaresForTool = async (name: string, args: unknown, caller: ToolCaller = {}): Promise<any> => {
+/**
+ * Run the middleware chain for a tool call (MCP / LLM / `tool_script`), on the request and response
+ * built above. A middleware that answers refuses the call, with its text and status, so the model
+ * learns *why*. So does a bare `{ next: false }`, as a 403.
+ *
+ * The caller has to call `finish` once the call is done, with the status of its error if it failed:
+ * what a middleware releases or counts when a response ends must also happen on a tool call.
+ */
+export const runMiddlewaresForTool = async (
+    name: string,
+    args: unknown,
+    caller: ToolCaller = {}
+): Promise<{ context: any; finish: (status?: number) => Promise<void> }> => {
     const req = createToolReq(name, args, caller)
-    const { res, getDenial } = createToolRes()
+    const { res, closed, finish, toDenial } = createToolRes(req)
 
-    const { blocked, context } = await runMiddlewares(name, req, res, caller.auth)
+    // Where Express hands on what it can't answer, such as a file that isn't there. The `next` of
+    // the MCP request would end that request instead of this call.
+    const failed = new Promise<never>((_resolve, reject) => {
+        req.next = error => reject(error ?? new BridgeError('Not found', 404))
+    })
 
-    if (blocked) throw getDenial() ?? new BridgeError('Access denied', 403)
+    try {
+        // An answer counts as soon as it is out, as on HTTP. An Express middleware never calls
+        // `next` after it, so one wrapped in a promise would hold up the call forever.
+        const chain = runMiddlewares(name, req, res, caller.auth)
+        const result = await Promise.race([chain, closed, failed])
 
-    return context
+        // On HTTP, a middleware that cuts the connection leaves the caller without a result too
+        const isConnected = res.socket?.writable
+        if (result && !result.blocked && isConnected) return { context: result.context, finish }
+    } catch (error: unknown) {
+        // As on HTTP, an answer stands whatever goes wrong after it
+        if (!res.headersSent) {
+            await finish(toPublicError(error).status)
+            throw error
+        }
+    }
+
+    await finish(403)
+    throw toDenial()
 }
