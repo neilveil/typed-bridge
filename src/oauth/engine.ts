@@ -116,16 +116,15 @@ export function createEngine(settings: EngineSettings): Provider {
             }
         },
 
-        // A client may leave `scope` out, or ask only for scopes such as 'openid' that open nothing
-        // here. The engine only grants scopes a request names, so the user would approve a sign-in
-        // that is then refused, or a token the MCP endpoint refuses. Ask for the configured ones
-        // too. The engine runs this on every request, and it is the documented place for a default.
+        // Every sign-in asks for every configured scope, as the MCP endpoint wants them all. A client
+        // may name only some, or none, or ones such as 'openid' that open nothing here, and the engine
+        // only grants what a request names: the user would approve a sign-in that is then refused. The
+        // engine runs this on every request, and it is the documented place for a default.
         extraParams: {
             scope: async (ctx: KoaContextWithOIDC) => {
                 const { params } = ctx.oidc
                 const requested = (params?.scope ?? '').split(' ').filter(Boolean)
-                if (params && !requested.some(scope => settings.scopes.includes(scope)))
-                    params.scope = [...requested, ...settings.scopes].join(' ')
+                if (params) params.scope = [...new Set([...requested, ...settings.scopes])].join(' ')
             }
         },
 
@@ -221,11 +220,12 @@ function checkClassNames(provider: Provider): void {
     throw new Error(message)
 }
 
-// The store, plus the one thing the engine has no option for. A refresh may only name scopes its
-// sign-in granted (RFC 6749 section 6), and some clients repeat what they asked for instead: 'openid',
-// say, which opens nothing here, or a scope nobody knows. Only the configured ones count, and a refresh
-// that names none gets what was granted. This is the place for it, because the engine reads the
-// refresh token right before it checks the scopes, and lets an adapter at the request.
+// The store, plus two rules for a refresh that the engine has no option for:
+// - It gets what its sign-in was granted, whatever scopes it names. Some clients repeat what they first
+//   asked for, such as 'openid', and the engine would refuse that or issue a token that opens nothing.
+// - It fails when its sign-in lacks a scope that was configured since. The MCP endpoint refuses such a
+//   token, and a client only sends the user to sign in again once its refresh fails.
+// The engine reads the refresh token right before it checks the scopes, and lets an adapter at the request.
 function engineAdapter({ store, scopes }: EngineSettings): new (model: string) => Adapter {
     return class EngineAdapter extends storeAdapter(store) {
         constructor(private readonly modelName: string) {
@@ -233,13 +233,15 @@ function engineAdapter({ store, scopes }: EngineSettings): new (model: string) =
         }
 
         async find(id: string): Promise<AdapterPayload | undefined> {
-            const params = this.modelName === 'RefreshToken' ? Provider.ctx?.oidc.params : undefined
-            if (params?.scope) {
-                const known = params.scope.split(' ').filter(scope => scopes.includes(scope))
-                params.scope = known.join(' ') || undefined
-            }
+            const payload = await super.find(id)
 
-            return super.find(id)
+            // A revocation looks the token up too, and must find it whatever its scopes
+            const params = this.modelName === 'RefreshToken' ? Provider.ctx?.oidc.params : undefined
+            if (params?.grant_type !== 'refresh_token') return payload
+
+            params.scope = undefined
+            const granted = String(payload?.scope ?? '').split(' ')
+            return scopes.every(scope => granted.includes(scope)) ? payload : undefined
         }
     }
 }
@@ -274,8 +276,7 @@ export function authorizationServerMetadata(provider: Provider, settings: Engine
         ...(settings.dcr && { registration_endpoint: provider.urlFor('registration') }),
         revocation_endpoint: provider.urlFor('revocation'),
         jwks_uri: provider.urlFor('jwks'),
-        // Not offline_access, though it is accepted: a refresh token comes without it, and a client
-        // that asks for every scope listed here and repeats them on a refresh would be refused
+        // Not offline_access, though it is accepted: a refresh token comes without it
         scopes_supported: settings.scopes,
         response_types_supported: ['code'],
         grant_types_supported: GRANT_TYPES,

@@ -183,8 +183,11 @@ async function freePort(): Promise<number> {
     return port
 }
 
-async function startApp(overrides: Partial<MCPOAuthOptions> & { store?: TestStore } = {}): Promise<TestApp> {
-    const port = await freePort()
+async function startApp({
+    port: givenPort,
+    ...overrides
+}: Partial<MCPOAuthOptions> & { store?: TestStore; port?: number } = {}): Promise<TestApp> {
+    const port = givenPort ?? (await freePort())
     const listenUrl = `http://127.0.0.1:${port}`
     const publicUrl = overrides.publicUrl ?? listenUrl
     const store = overrides.store ?? testStore()
@@ -214,6 +217,14 @@ async function startApp(overrides: Partial<MCPOAuthOptions> & { store?: TestStor
         metadata,
         close: () => stop(server)
     }
+}
+
+// Stops an app and starts it again with other scopes, on the same URL and store
+async function redeploy(running: TestApp, scopes: string[]): Promise<TestApp> {
+    running.close()
+    // fetch would send its next request on a connection it hasn't yet seen closed
+    await new Promise(done => setTimeout(done, 50))
+    return startApp({ store: running.store, port: Number(new URL(running.listenUrl).port), scopes })
 }
 
 function stop(server: Server) {
@@ -1645,40 +1656,122 @@ async function main() {
             }
         })
 
-        await test('with several scopes configured: none asked for grants them all, one asked for grants one', async () => {
+        // The endpoint wants every configured scope, so a token with fewer would open nothing
+        await test('every sign-in gets every configured scope, whatever the client asks for', async () => {
             const scopedApp = await startApp({ scopes: ['read', 'write'] })
             try {
                 const client = await register(scopedApp)
-                for (const [scope, expected, access] of [
-                    [null, ['read', 'write'], 200],
-                    // The endpoint wants every configured scope
-                    ['read', ['read'], 403]
+                for (const [scope, expected] of [
+                    [null, 'read write'],
+                    ['read', 'read write'],
+                    ['write', 'write read'],
+                    ['read write', 'read write'],
+                    ['admin write', 'write read']
                 ] as const) {
                     shownRequests.length = 0
                     const signedIn = await signIn(scopedApp, new Browser(), client, 'alice', { scope })
-                    const tokens = await exchangeCode(scopedApp, client, signedIn)
                     const shown = shownRequests[0]?.scopes.join(' ')
-                    assert(shown === expected.join(' '), `Asked for ${scope}, shown ${shown}`)
-                    assert(tokens.body.scope === expected.join(' '), `Asked for ${scope}, got ${tokens.body.scope}`)
-                    const { status } = await whoami(scopedApp.mcpUrl, tokens.body.access_token)
-                    assert(status === access, `Asked for ${scope}, and the endpoint answered ${status}`)
+                    assert(shown === expected, `Asked for ${scope}, shown ${shown}`)
+
+                    // Also when it keeps asking for fewer, or for one that nobody knows
+                    let tokens = await exchangeCode(scopedApp, client, signedIn)
+                    for (const asked of [undefined, 'read', 'write admin', undefined]) {
+                        assert(tokens.body.scope === expected, `Asked for ${scope}, got ${JSON.stringify(tokens.body)}`)
+                        const { status } = await whoami(scopedApp.mcpUrl, tokens.body.access_token)
+                        assert(status === 200, `Asked for ${scope}, and the endpoint answered ${status}`)
+                        tokens = await refresh(scopedApp, client, tokens.body.refresh_token, undefined, asked)
+                    }
                 }
-
-                // RFC 6749 section 6: a refresh can ask for less than was granted, never for more
-                const signedIn = await signIn(scopedApp, new Browser(), client, 'alice', { scope: 'read' })
-                const granted = await exchangeCode(scopedApp, client, signedIn)
-                const more = await refresh(scopedApp, client, granted.body.refresh_token, undefined, 'read write')
-                assert(more.body.error === 'invalid_scope', `Asked for more: ${JSON.stringify(more.body)}`)
-
-                const all = await exchangeCode(
-                    scopedApp,
-                    client,
-                    await signIn(scopedApp, new Browser(), client, 'alice', { scope: null })
-                )
-                const less = await refresh(scopedApp, client, all.body.refresh_token, undefined, 'read')
-                assert(less.body.scope === 'read', `Asked for less: ${JSON.stringify(less.body)}`)
             } finally {
                 scopedApp.close()
+            }
+        })
+
+        await test('a deploy keeps everyone signed in, unless it adds a scope', async () => {
+            let running = await startApp({ scopes: ['mcp', 'orders'] })
+            try {
+                const client = await register(running)
+                let tokens = await exchangeCode(
+                    running,
+                    client,
+                    await signIn(running, new Browser(), client, 'alice', { scope: 'mcp' })
+                )
+
+                for (const [what, scopes, oldAccess] of [
+                    ['nothing changed', ['mcp', 'orders'], 200],
+                    ['another order', ['orders', 'mcp'], 200],
+                    ['one removed', ['mcp'], 200],
+                    // An access token from in between lacks it, and a refresh puts that right
+                    ['that one back again', ['mcp', 'orders'], 403]
+                ] as const) {
+                    running = await redeploy(running, [...scopes])
+                    const old = await whoami(running.mcpUrl, tokens.body.access_token)
+                    assert(old.status === oldAccess, `${what}: the old access token got a ${old.status}`)
+
+                    // Several calls at once refresh with the same token, and each reads it before any is done
+                    running.store.latencyMs = 50
+                    const refreshed = await Promise.all(
+                        ['mcp', undefined, 'mcp orders'].map(scope =>
+                            refresh(running, client, tokens.body.refresh_token, running.mcpUrl, scope)
+                        )
+                    )
+                    running.store.latencyMs = 0
+                    for (const { status, body } of refreshed) {
+                        assert(status === 200, `${what}: the refresh failed: ${JSON.stringify(body)}`)
+                        const access = await whoami(running.mcpUrl, body.access_token)
+                        assert(access.status === 200, `${what}: the new token got a ${access.status}`)
+                        const next = await refresh(running, client, body.refresh_token)
+                        assert(next.status === 200, `${what}: the next refresh failed: ${JSON.stringify(next.body)}`)
+                        tokens = next
+                    }
+                }
+
+                // The endpoint refuses the old tokens. Were they renewed as they are, the client would
+                // come back with one like it forever, and never ask the user.
+                running = await redeploy(running, ['mcp', 'orders', 'files'])
+                const refused = await whoami(running.mcpUrl, tokens.body.access_token)
+                assert(refused.status === 403, `The old access token: ${refused.status}`)
+                const renewed = await refresh(running, client, tokens.body.refresh_token)
+                assert(renewed.body.error === 'invalid_grant', `The old refresh token: ${JSON.stringify(renewed.body)}`)
+
+                const again = await exchangeCode(
+                    running,
+                    client,
+                    await signIn(running, new Browser(), client, 'alice', { scope: 'mcp' })
+                )
+                const access = await whoami(running.mcpUrl, again.body.access_token)
+                assert(access.status === 200, `After a new sign-in: ${access.status} with ${again.body.scope}`)
+            } finally {
+                running.close()
+            }
+        })
+
+        await test('a sign-in refused over a new scope can be revoked, and works again if that scope goes', async () => {
+            let running = await startApp()
+            try {
+                const client = await register(running)
+                const [alice, bob] = [
+                    await exchangeCode(running, client, await signIn(running, new Browser(), client, 'alice')),
+                    await exchangeCode(running, client, await signIn(running, new Browser(), client, 'bob'))
+                ]
+
+                running = await redeploy(running, ['mcp', 'orders'])
+                for (const { body } of [alice, bob]) {
+                    const refused = await refresh(running, client, body.refresh_token)
+                    assert(refused.body.error === 'invalid_grant', `With a new scope: ${JSON.stringify(refused.body)}`)
+                }
+                await revoke(running, client.client_id, alice.body.refresh_token)
+
+                running = await redeploy(running, ['mcp'])
+                const revoked = await refresh(running, client, alice.body.refresh_token)
+                assert(revoked.body.error === 'invalid_grant', `Revoked: ${JSON.stringify(revoked.body)}`)
+                const closed = await whoami(running.mcpUrl, alice.body.access_token)
+                assert(closed.status === 401, `Revoked, and its access token got a ${closed.status}`)
+
+                const kept = await refresh(running, client, bob.body.refresh_token)
+                assert(kept.status === 200, `Not revoked: ${JSON.stringify(kept.body)}`)
+            } finally {
+                running.close()
             }
         })
 

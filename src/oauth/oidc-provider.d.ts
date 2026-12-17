@@ -74,7 +74,7 @@ declare module 'oidc-provider' {
         oidc: {
             // The endpoint's name, such as 'authorization' or 'resume'
             route: string
-            params?: { redirect_uri?: string; resource?: string | string[]; scope?: string }
+            params?: { grant_type?: string; redirect_uri?: string; resource?: string | string[]; scope?: string }
             result?: { consent?: { grantId?: string } }
         }
     }

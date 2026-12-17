@@ -24,8 +24,9 @@ export type MCPOAuthOptions = {
     // when nobody is signed in.
     subject: (context: any) => string | null | undefined | Promise<string | null | undefined>
     store: OAuthStore
-    // The scopes an MCP token carries. Default ['mcp']. 'offline_access' can't be one of them:
-    // clients get a refresh token without it.
+    // The scopes an MCP token carries. Default ['mcp']. Every sign-in gets all of them, so adding or
+    // renaming one makes every user sign in again. 'offline_access' can't be one of them: clients get
+    // a refresh token without it.
     scopes?: string[]
     // Seconds. Default 3600.
     accessTokenTtl?: number
