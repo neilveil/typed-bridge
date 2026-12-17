@@ -63,17 +63,22 @@ No glue code. No tool schemas written by hand. No second backend. Just your func
 
 ### 1. Install
 
+Typed Bridge needs Node 22.12 or later.
+
 ```bash
 npm i typed-bridge
+npm i -D @types/express
 ```
+
+`@types/express` gives your middleware's `req` and `res` their types. Without it they are silently `any`.
 
 ### 2. Define your contexts (optional)
 
 Name the shapes your middleware injects, so handlers can declare what they expect. `bridge/context.ts`:
 
 ```ts
-export type user = { id: number }
-export type admin = { id: number; role: 'admin' }
+export type user = { userId: string }
+export type admin = { userId: string; role: 'admin' }
 export type guest = { requestedAt: number }
 ```
 
@@ -82,26 +87,29 @@ export type guest = { requestedAt: number }
 One self-contained object per handler — schema and logic together. `bridge/user/index.ts`:
 
 ```ts
-import { z, defineEntry } from 'typed-bridge'
+import { z, defineEntry, notFound } from 'typed-bridge'
+import { db } from '../../db' // your own data access
 import * as context from '../context'
 
 export const fetch = defineEntry({
     description: 'Fetch a user by ID',
     args: z.object({
-        id: z.number().min(1).describe('Unique user identifier')
+        id: z.string().min(1).describe('Unique user identifier')
     }),
     res: z.object({
-        id: z.number().describe('User ID'),
+        id: z.string().describe('User ID'),
         name: z.string().describe('Full name'),
         email: z.string().describe('Primary email address')
     }),
     handler: async (args, ctx: context.user) => {
-        return db.users.findById(args.id) // `args` is inferred as { id: number }
+        const user = await db.users.findById(args.id) // `args` is inferred as { id: string }
+        if (!user) throw notFound('No such user')
+        return { id: user.id, name: user.name, email: user.email }
     }
 })
 ```
 
-`defineEntry` infers the handler's argument type from `args` and checks its return against `res` — no `z.infer<typeof ...>`, no manual `.parse()`, ever.
+`defineEntry` infers the handler's argument type from `args` and checks its return type against `res` — no `z.infer<typeof ...>`, no manual `.parse()`, ever.
 
 `.describe()` your `res` fields too, not just `args`. When `res` is an object, MCP clients get it as the tool's `outputSchema`, and in `on_demand` mode the model reads it through `tool_describe`, so those descriptions help the model use the output correctly.
 
@@ -131,7 +139,7 @@ import bridge, { entries } from './bridge'
 createBridge(bridge, 8080, '/bridge', { entries, mcp: true })
 ```
 
-That is it. You now have a typed HTTP API and an MCP endpoint at `/bridge/mcp`. From one function.
+That is it. You now have a typed HTTP API and an MCP endpoint at `/bridge/mcp`. From one function. Both are open to anyone until you add [auth](#auth-that-actually-works).
 
 ---
 
@@ -140,7 +148,7 @@ That is it. You now have a typed HTTP API and an MCP endpoint at `/bridge/mcp`. 
 Generate a standalone client file for your frontend:
 
 ```bash
-typed-bridge gen-typed-bridge-client --src ./src/bridge/index.ts --dest ./bridge.ts
+npx typed-bridge gen-typed-bridge-client --src ./src/bridge/index.ts --dest ./bridge.ts
 ```
 
 Call your backend like it lives in the same file:
@@ -150,8 +158,10 @@ import bridge, { typedBridgeConfig } from './bridge'
 
 typedBridgeConfig.host = 'http://localhost:8080/bridge'
 
-const user = await bridge['user.fetch']({ id: 1 })
+const user = await bridge['user.fetch']({ id: 'u_1' })
 ```
+
+A result arrives as the handler returned it, `null` and `false` included; a handler that returns nothing gives `{}`. A refused or failed call throws an `Error` whose message is the response body, see [Errors](#errors).
 
 ### Sending headers (auth and more)
 
@@ -218,15 +228,17 @@ createBridge(bridge, 8080, '/bridge', {
 | `title`, `icons` | unset | A display name and icons, for clients that show them |
 | `instructions` | unset | How to use this server, sent to the client when it connects |
 | `toolMode` | `'attach_all'` | How tools are listed, see [below](#control-how-many-tools-the-client-sees) |
-| `allowedHosts` | unset, no check | This server's own hostnames. A request with any other `Host` gets a 403 |
-| `allowedOrigins` | unset, no check | Origins allowed to call from a browser. A request from any other `Origin` gets a 403; a request with no `Origin` passes |
+| `allowedHosts` | unset, no check | This server's own hostnames. A request with any other `Host` gets a 403, so a proxy in front must pass the original one on |
+| `allowedOrigins` | unset, no check | Origins allowed to call from a browser, compared by hostname; `'vscode-webview://*'` allows a whole scheme. A request from any other `Origin` gets a 403; a request with no `Origin` passes |
 | `auth` | unset, open | Require a sign-in, see [Sign-in with OAuth](#sign-in-with-oauth) |
 
-Set `allowedHosts` and `allowedOrigins` in production: they stop a web page from reaching your server through a browser or DNS rebinding. `mcp: '/custom/mcp'` still mounts the endpoint at that exact path, and `mcp` without `entries` throws at startup. To add the endpoint to an Express app of your own, call `mountMCP(app, bridge, entries, { path: '/mcp', ... })` with the same options.
+Set `allowedHosts` and `allowedOrigins` in production: they stop a web page from reaching your server through a browser or DNS rebinding. `mcp: '/custom/mcp'` still mounts the endpoint at that exact path, and `mcp` without `entries` throws at startup. With `attach_all`, so does an entry whose schema can't be listed, and the error names it.
+
+To add the endpoint to an Express app of your own, call `mountMCP(app, bridge, entries, { path: '/mcp', ... })` with the same options. It reads bodies up to 256 KB; put `express.json({ limit })` ahead of it to allow more. With `auth`, see [In an Express app of your own](#in-an-express-app-of-your-own).
 
 ### Tool names, titles and hints
 
-Each entry becomes a tool named after its key, with dots turned into underscores: `user.fetch` is the tool `user_fetch`. Some model APIs reject dots in tool names, so the same name is used on MCP and in `getTools`. HTTP routes and middleware patterns keep the dots, and `handleToolCall` accepts either form. Two keys that map to one name (`user.fetch` and `user_fetch`) throw at startup.
+Each entry becomes a tool named after its key, with dots turned into underscores: `user.fetch` is the tool `user_fetch`. Some model APIs reject dots in tool names, so the same name is used on MCP and in `getTools`. HTTP routes and middleware patterns keep the dots, and `handleToolCall` accepts either form. Two keys that map to one name (`user.fetch` and `user_fetch`) throw at startup, and so does a name that belongs to a built-in tool (`tool_search`, `tool_describe`, `tool_use`, `tool_script`). An entry hidden from both MCP and LLM may use any name.
 
 Give an entry a `title` and `annotations`. Clients show the title, and use the hints to decide which calls need the user's approval:
 
@@ -237,7 +249,7 @@ export const list = defineEntry({
     annotations: { readOnlyHint: true },
     args: z.object({ limit: z.number().min(1).max(100) }),
     res: z.object({ orders: z.array(z.object({ id: z.number(), total: z.number() })) }),
-    handler: async (args, ctx: context.user) => ({ orders: await db.orders.list(ctx.id, args.limit) })
+    handler: async (args, ctx: context.user) => ({ orders: await db.orders.list(ctx.userId, args.limit) })
 })
 ```
 
@@ -248,9 +260,18 @@ export const list = defineEntry({
 | `idempotentHint` | Repeating a call with the same arguments has no further effect |
 | `openWorldHint` | The tool reaches outside your app, such as the web or a third-party API |
 
-Set `readOnlyHint` only on entries that change nothing: a client may run them without asking the user.
+Set `readOnlyHint` on every entry that changes nothing, and only on those: a client may run them without asking the user. An entry without it is treated as a write, so when its result can't be returned, the model is told that the call completed and must not be retried.
 
-When `res` is a `z.object`, the tool gets it as its `outputSchema`, and the handler's result is parsed with `res` before it goes out. Keys you didn't declare are stripped, so they never reach the client. A result that doesn't match `res` is logged and returned as the tool error "Result did not match the declared schema". HTTP responses are not parsed.
+### What a tool returns
+
+When `res` is a `z.object`, the tool gets it as its `outputSchema`, and the handler's result is parsed with `res` before it goes out over MCP, on a direct call, through `tool_use` and inside `tool_script` alike. Keys you didn't declare are stripped, so they never reach the client. A result that doesn't match `res` is logged and returned as the tool error "Result did not match the declared schema".
+
+Everything else goes out as the handler returned it, undeclared keys included, so return only what the caller may see:
+
+- **Other shapes on MCP.** A `res` that is an array, a union, nullable or optional, or that holds a transform, a pipe or a codec, has no `outputSchema` and is not parsed.
+- **HTTP responses and LLM tool calls.** They are never parsed with `res`.
+
+`outputSchema` leaves out rules that clients check differently from Zod, such as patterns, string formats, `minLength` and `multipleOf`. Your server still checks `res` in full. A union or an intersection as `args` is listed as one flat object, because model APIs refuse anything else, and Zod still checks the real schema on each call.
 
 ### Auth that actually works
 
@@ -267,29 +288,32 @@ createMiddleware('user.*', async (req, res) => {
 })
 ```
 
-The resolved context lands in every handler as the second argument, the same for a browser request and an agent's tool call: one security model for humans and AI. When a middleware blocks a tool call, the model gets its message and status as JSON (`{ "error": "Unauthorized", "status": 401 }`), so it knows why it was denied.
+The resolved context lands in every handler as the second argument, the same for a browser request and an agent's tool call: one security model for humans and AI. It says who is calling; what that user may see is for the handler to check, as `list` does above by reading only the orders of `ctx.userId`. When a middleware blocks a tool call, the model gets its message and status as JSON (`{ "error": "Unauthorized", "status": 401 }`), so it knows why it was denied.
 
-Without `mcp.auth` the endpoint is open, and your middleware reads whatever header the client sends. Most clients can send a fixed header:
+Without `mcp.auth` anyone can connect and list the tools, and your middleware reads whatever header the client sends. Most clients can send a fixed one. In Claude Code, `.mcp.json` in the project folder takes it from an environment variable, so no key is committed:
 
 ```json
 {
     "mcpServers": {
         "acme": {
+            "type": "http",
             "url": "https://api.acme.com/bridge/mcp",
-            "headers": { "Authorization": "Bearer your-api-key" }
+            "headers": { "Authorization": "Bearer ${ACME_API_KEY}" }
         }
     }
 }
 ```
 
+Other clients have their own file and field names, so check their docs.
+
 ### Sign-in with OAuth
 
 MCP clients such as Claude Code, Codex, claude.ai and Antigravity expect a remote server to offer an OAuth sign-in: the user adds the URL, clicks Authorize, signs in on your site, and the client gets a token. `typed-bridge/oauth` hosts that whole flow. The sign-in page is yours, so users sign in exactly as they do in your app, and every tool call then runs as that user.
 
-Install the OAuth engine next to Typed Bridge. It's an optional peer dependency, needed only by `typed-bridge/oauth`:
+Install the OAuth engine next to Typed Bridge. It's an optional peer dependency, needed only by `typed-bridge/oauth`, and it works with this exact version:
 
 ```bash
-npm i oidc-provider@9.16.1
+npm i --save-exact oidc-provider@9.16.1
 ```
 
 **1. Create the sign-in flow.** `bridge/oauth.ts`:
@@ -303,10 +327,14 @@ export const oauth = mcpOAuth({
     publicUrl: 'https://api.acme.com', // the origin this server is reached at
     secret: process.env.OAUTH_SECRET ?? '', // 32+ characters, the same on every instance
     loginUrl: 'https://acme.com/connect', // your sign-in and consent page
-    subject: context => context.userId, // the user ID your oauth.* middleware resolved, as a string
+    subject: context => context.userId, // the user ID your oauth.* middleware resolved
     store: postgresStore(pool)
 })
 ```
+
+Make the secret with `openssl rand -base64 32`. Without one, `mcpOAuth` throws as soon as this file is imported, so tests and CI that import the bridge need a dummy of 32 characters or more.
+
+`subject` must return a non-empty string, or nothing when nobody is signed in. If your user IDs are numbers, convert them with `context.userId ? String(context.userId) : null`: a bare `String()` turns a visitor who isn't signed in into the user `'undefined'`.
 
 **2. Add its entries to the bridge.** They are `oauth.request` and `oauth.decide`, called by your sign-in page. Both stay off MCP and LLM tools. `bridge/index.ts`:
 
@@ -329,6 +357,8 @@ export default defineBridge(entries)
 import { createBridge, createMiddleware } from 'typed-bridge'
 import bridge, { entries } from './bridge'
 import { oauth } from './bridge/oauth'
+import { db } from './db'
+import { sessions } from './sessions' // your app's own sessions
 
 // The sign-in page calls oauth.request and oauth.decide with your app's own session.
 // Don't block here: oauth.decide refuses with a 401 when `subject` returns no user.
@@ -337,18 +367,23 @@ createMiddleware('oauth.*', async req => {
     return { context: { userId: session?.userId } }
 })
 
-// On MCP the user comes from the verified token, on HTTP from your session as before
 createMiddleware('user.*', async (req, res, { auth }) => {
+    // On MCP the user comes from the verified token, on HTTP from your session as before
     const userId = auth?.subject ?? (await sessions.find(req.get('authorization')))?.userId
-    if (!userId) {
+
+    // Loaded on every call, so a user you remove or disable loses access at once
+    const user = userId ? await db.users.findById(userId) : null
+    if (!user?.active) {
         res.status(401).send('Unauthorized')
         return { next: false }
     }
-    return { context: { userId } }
+    return { context: { userId: user.id } }
 })
 
 createBridge(bridge, 8080, '/bridge', { entries, mcp: { auth: oauth } })
 ```
+
+**Keep the user lookup.** Removing or disabling a user in your app doesn't end their MCP sign-ins: their client keeps a working token until the sign-in runs out, 90 days by default. The lookup is what stops them on the next call. Guard every other group of entries the same way, because an entry no middleware matches runs for anyone who can sign in, and over HTTP for anyone at all.
 
 **4. Build the sign-in page** at `loginUrl`. The client opens it in the browser with `?request=<id>`. It signs the user in, shows what is asking for access, and sends the answer, using the generated client:
 
@@ -359,35 +394,41 @@ typedBridgeConfig.host = 'https://api.acme.com/bridge'
 
 const requestId = new URLSearchParams(location.search).get('request') ?? ''
 
-// Sign in as your app always does, with an account chooser (such as Google's
-// prompt=select_account), so a second connection can pick a different account
-typedBridgeConfig.headers.Authorization = `Bearer ${await signIn({ selectAccount: true })}`
+try {
+    // Sign in as your app always does, with an account chooser (such as Google's
+    // prompt=select_account), so a second connection can pick a different account
+    typedBridgeConfig.headers.Authorization = `Bearer ${await signIn({ selectAccount: true })}`
 
-const request = await bridge['oauth.request']({ requestId })
+    const request = await bridge['oauth.request']({ requestId })
 
-// Any client can register any name, so never show the name alone
-const clientName = request.clientName ?? 'An unnamed app'
+    // Any client can register any name, so never show the name alone
+    const clientName = request.clientName ?? 'An unnamed app'
 
-const approve = await askUser({
-    client: `${clientName} (${request.clientVerified ? request.clientHost : 'unverified'})`,
-    // Where the sign-in goes once approved
-    sendsTo: request.redirectHost ?? 'an app on this device',
-    // True when the client only ever sends sign-ins to this computer, as an IDE or a CLI does.
-    // Say so: any local app can ask.
-    localAppOnly: request.localhostRedirect,
-    scopes: request.scopes,
-    account: request.accountLabel
-})
+    const approve = await askUser({
+        client: `${clientName} (${request.clientVerified ? request.clientHost : 'unverified'})`,
+        // Where the sign-in goes once approved: a website, or an app such as 'cursor'
+        sendsTo: request.redirectHost ?? `the app "${request.redirectScheme}" on this device`,
+        // True when it goes to a program on this computer, such as an IDE or a CLI.
+        // Say so: any local program can ask.
+        localProgram: request.localhostRedirect,
+        scopes: request.scopes,
+        accountLabel: request.accountLabel
+    })
 
-const { redirectTo } = await bridge['oauth.decide']({ requestId, approve })
-location.assign(redirectTo)
+    const { redirectTo } = await bridge['oauth.decide']({ requestId, approve })
+    location.assign(redirectTo)
+} catch {
+    showMessage('This sign-in has expired or could not be finished. Start again from your app.')
+}
 ```
 
-**Show who is asking, and what was checked.** `clientName` is the client's own claim. `clientHost` is the host that publishes the client's details, and it's proven: `clientVerified` is `true` only then. A client that registered itself (DCR) has `clientHost: null` and `clientVerified: false`, so mark its name as unverified. Always show `redirectHost`, because that is where the sign-in really goes. `localhost` or `127.0.0.1` there means an app on this computer, and `null` means an app with its own URL scheme.
-
-Open `redirectTo` with a full-page navigation, never `fetch`. It lands on Typed Bridge, which checks a cookie it set in this browser when the sign-in started. Each request can be answered once.
-
-**Keep the request ID private.** The sign-in page must not leak `request`: don't log the page's URL, and don't load third-party scripts that can read it. Anyone signed in to your app who gets the ID can answer the request before the real user does.
+- **A request lasts 10 minutes and can be answered once.** After that `oauth.request` and `oauth.decide` fail with a 404 or a 409, so always show a message like the one above.
+- **Keep `request` through your login.** If signing in redirects the user away and back, carry the ID along, for example in `sessionStorage`.
+- **Show who is asking, and what was checked.** `clientName` is the client's own claim. `clientHost` is the host that publishes the client's details, and it's proven: `clientVerified` is `true` only then. A client that registered itself (DCR) has `clientHost: null` and `clientVerified: false`, so mark its name as unverified.
+- **Always show where the sign-in goes.** `redirectHost` is the host that gets it. `localhost` or `127.0.0.1` there means a program on this computer, and `localhostRedirect` is then `true`. When it opens an app instead, `redirectHost` is `null` and `redirectScheme` names the app's URL scheme.
+- **Open `redirectTo` with a full-page navigation,** never `fetch`. It lands on Typed Bridge, which checks a cookie it set in this browser when the sign-in started.
+- **Don't let another site frame the page.** Send it with the header `Content-Security-Policy: frame-ancestors 'none'`, so nobody can trick a user into clicking Approve.
+- **Keep the request ID private.** Don't log the page's URL, and don't load third-party scripts that can read it. Anyone signed in to your app who gets the ID can answer the request before the real user does.
 
 **5. Give it a store.** Registered clients, pending sign-ins, codes and tokens live in a store you provide, so every instance of your app sees the same state. A store is four functions:
 
@@ -400,15 +441,17 @@ type OAuthStore = {
 }
 ```
 
-A key past its TTL must read as absent. `setIfAbsent` must be atomic and return `true` only for the first writer: it is what stops two racing requests from both using one code or refresh token. `memoryStore()` from `typed-bridge/oauth` works for tests and a single instance, and loses everything on restart.
+A key past its TTL must read as absent. `setIfAbsent` must be atomic and return `true` only for the first writer: it is what stops two racing requests from both using one code, or both answering one sign-in. `memoryStore()` from `typed-bridge/oauth` works for tests and a single instance, and loses everything on restart.
 
-With Postgres, one table holds it all:
+Access tokens, refresh tokens and codes reach the store only as SHA-256 hashes, so a copy of it holds no working token.
+
+With Postgres, one table holds it all. Add it as a migration:
 
 ```sql
 create table oauth_store (key text primary key, value jsonb not null, expires_at timestamptz);
 ```
 
-`bridge/oauth-store.ts`:
+`bridge/oauth-store.ts`, with the `pg` driver (`npm i pg` and `npm i -D @types/pg`):
 
 ```ts
 import { Pool } from 'pg'
@@ -446,7 +489,7 @@ export const postgresStore = (pool: Pool): OAuthStore => ({
 })
 ```
 
-Clear expired rows now and then: `delete from oauth_store where expires_at <= now()`.
+With an ORM, add the table as a model and run the same four queries through its raw SQL call. Don't build `setIfAbsent` from a read and then a write: two requests can both read before either writes.
 
 With MongoDB, store `{ _id: key, value, expiresAt }` and let the unique `_id` decide who wrote first. A TTL index (`{ expiresAt: 1 }, { expireAfterSeconds: 0 }`) removes old documents, but it runs only once a minute, so `get` must still check `expiresAt`:
 
@@ -478,40 +521,100 @@ async setIfAbsent(key, value, ttlSeconds) {
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `publicUrl` | required | The origin this server is reached at, such as `https://api.acme.com`. Must be https, except on localhost |
+| `publicUrl` | required | The origin this server is reached at, such as `https://api.acme.com`. Must be https, except on localhost. Every URL and cookie of the sign-in is built from it, whatever the proxy sends |
 | `secret` | required | At least 32 characters, the same on every instance. Signs the sign-in cookies |
 | `loginUrl` | required | Your sign-in and consent page. Gets `?request=<id>` |
-| `subject` | required | Maps your `oauth.*` middleware context to a stable user ID. Return nothing when nobody is signed in |
+| `subject` | required | Maps your `oauth.*` middleware context to a stable user ID, a non-empty string. Return nothing when nobody is signed in. May be async |
 | `store` | required | Where sign-in state lives, see above |
 | `scopes` | `['mcp']` | The scopes an MCP token carries |
 | `accessTokenTtl` | `3600` (1 hour) | Seconds an access token lives. Clients refresh it on their own |
 | `refreshTokenTtl` | 90 days | Seconds one sign-in lasts, see below |
-| `dcr` | `true` | Dynamic Client Registration: a client registers itself. Some clients support only this |
-| `cimd` | `true` | Client ID Metadata Documents: a client's ID is an https URL that describes it |
-| `accountLabels` | `true` | Serve labelled URLs, see [Connect two accounts](#connect-two-accounts) |
-| `trustProxy` | `false` | Set behind a proxy that terminates TLS, so the engine reads `X-Forwarded-Proto`. Only when the proxy sets that header itself |
+| `dcr` | `true` | Dynamic Client Registration: a client registers itself. Some clients support only this. It is open to anyone, see [Run it in production](#run-it-in-production) |
+| `cimd` | `true` | Client ID Metadata Documents: a client's ID is an https URL that describes it. The server downloads that document, so set `false` if it has no outbound https |
+| `accountLabels` | `true` | Serve labelled URLs, see [Connect two accounts](#connect-two-accounts). Always off when the MCP path is `'/'` |
 | `verifyStaticToken` | unset | Lets existing API keys in, see [below](#keep-api-keys-working) |
-| `jwks` | one key per instance | Signing keys. Only ID tokens use them, and MCP clients don't ask for those |
+| `jwks` | one key per instance | Signing keys, at least one of them a private RS256 key, checked at startup. Only ID tokens use them, and MCP clients don't ask for those |
 
-**How long a sign-in lasts.** A sign-in lasts `refreshTokenTtl`, counted from when the user authorized. Clients refresh their access token on their own, and refresh tokens rotate on every use, but refreshing doesn't extend the sign-in. Once it ends, the client asks the user to authorize again.
+**How long a sign-in lasts.** A sign-in lasts `refreshTokenTtl`, counted from when the user authorized. Clients refresh their access token on their own, but that doesn't extend the sign-in, and once it ends the client asks the user to authorize again. Each refresh also replaces the refresh token. The old one keeps working for 30 seconds, because clients refresh in parallel and retry lost answers; using it after that ends the sign-in, as someone may have copied it.
 
-`mcpOAuth` serves the engine under `/oauth`, plus the discovery documents under `/.well-known/`, so keep `/oauth` free for it.
+**Where a sign-in may go.** A client can only register a redirect that is https, http on this computer (`localhost`, `127.0.0.1`, `[::1]`), or an app's own URL scheme with a period in it (`com.example.app:`), plus the ones Cursor and Claude use. Plain http to any other host is refused, as the MCP spec requires, so a client such as n8n or LibreChat on your network needs TLS before it can connect.
 
-### Keep API keys working
+**What it serves.** `mcpOAuth` answers under `/oauth` and serves its discovery documents under `/.well-known/`, so keep both free. Its cookies are named `_tb_oauth_*` and are sent only to `/oauth`.
 
-`verifyStaticToken` runs before the token check on every MCP request. Return the user for a key you recognize, or `null` to fall through to OAuth, and pass the function to `mcpOAuth({ verifyStaticToken })`:
+### Run it in production
 
-```ts
-import { Request } from 'typed-bridge'
+- **Limit requests to `/oauth/` at your proxy.** Registration is open to anyone, and a registered client (up to 5 KB) is kept for good, because some clients remember their ID and never register again. A limiter you add to the `app` that `createBridge` returns runs too late. If all your clients support CIMD, set `dcr: false` instead.
+- **Pass the original `Host` on** when you set `allowedHosts`, which checks it. nginx sends its own by default. The sign-in needs no `X-Forwarded-*` header.
+- **Allow outbound https** for `cimd`. When a client's document can't be downloaded, the client gets a temporary 503 and your log says `OAUTH | client metadata document fetch failed`.
+- **Share the store and the `secret`** between instances.
+- **Delete expired rows now and then** in SQL: `delete from oauth_store where expires_at <= now()`. Client rows have no expiry; leave them.
 
-export const verifyStaticToken = async (req: Request) => {
-    const key = req.get('authorization')?.replace(/^Bearer /, '')
-    const owner = key?.startsWith('acme_') ? await apiKeys.findOwner(key) : null
-    return owner ? { subject: owner.userId } : null
+With nginx:
+
+```nginx
+limit_req_zone $binary_remote_addr zone=oauth:10m rate=1r/s;
+limit_req_status 429;
+
+server {
+    listen 443 ssl;
+    server_name api.acme.com;
+    ssl_certificate /etc/ssl/acme.pem;
+    ssl_certificate_key /etc/ssl/acme.key;
+
+    proxy_set_header Host $host;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /oauth/ {
+        limit_req zone=oauth burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+    }
 }
 ```
 
-Clients and scripts that send a fixed header keep working, on any URL. The call runs with `context.auth.via` set to `'static'`, and the scopes you return (default: `scopes`).
+### Keep API keys working
+
+`verifyStaticToken` runs before the token check on every MCP request, so clients and scripts that send a fixed header keep working, on any URL. Pass it to `mcpOAuth({ verifyStaticToken })`. `bridge/api-keys.ts`:
+
+```ts
+import { BridgeError, Request } from 'typed-bridge'
+import { apiKeys } from '../api-keys' // your app's own keys
+
+export const verifyStaticToken = async (req: Request) => {
+    const key = req.get('authorization')?.replace(/^Bearer /, '')
+    if (!key?.startsWith('acme_')) return null // not an API key: on to the OAuth check
+
+    const apiKey = await apiKeys.find(key)
+    if (!apiKey || apiKey.revoked) throw new BridgeError('This API key was revoked', 401)
+
+    // A key may be narrower than its owner. Its limit travels in `scopes`.
+    return {
+        subject: apiKey.ownerId,
+        scopes: apiKey.projectId ? ['mcp', `project:${apiKey.projectId}`] : ['mcp']
+    }
+}
+```
+
+Return `null` for anything that isn't your key. To refuse a key with your own message, throw a `BridgeError` with status 401 or 403; any other error is a logged 500.
+
+The call runs with `context.auth.via` set to `'static'`, and with the scopes you return (default: `scopes`). Typed Bridge doesn't check a key's scopes, so a limit only holds if your middleware enforces it. `auth.subject` is the key's owner, who may reach more than the key does, so look at the key first. `'*'` runs before every other middleware:
+
+```ts
+createMiddleware('*', async (req, res, { auth }) => {
+    if (auth?.via !== 'static') return
+
+    // A key limited to one project reaches that project's calls and nothing else
+    const limit = auth.scopes.find(scope => scope.startsWith('project:'))
+    if (limit && limit !== `project:${req.body?.projectId}`) {
+        res.status(403).send('This API key is limited to one project')
+        return { next: false }
+    }
+})
+```
+
+This guards MCP. Over HTTP `auth` is `undefined`, and your own key check applies there as before.
 
 ### Who is calling: `context.auth`
 
@@ -540,7 +643,7 @@ With `mcp.auth` set, a client needs only the URL. It finds the sign-in on its ow
 | Claude Code | `claude mcp add --transport http acme https://api.acme.com/bridge/mcp` | In Claude Code, run `/mcp`, pick `acme`, choose **Authenticate** |
 | Codex | `codex mcp add acme --url https://api.acme.com/bridge/mcp` | Starts by itself when Codex detects the sign-in; otherwise run `codex mcp login acme` |
 | claude.ai | **Customize → Connectors**, then **Add → Add custom connector**, and paste the URL. Keep the detected OAuth sign-in | Click **Connect**. On Team and Enterprise plans an owner adds the connector under **Organization settings → Connectors**, then each member connects |
-| Antigravity | In the agent panel, **… → MCP Servers → Manage MCP Servers → View raw config**, and add the entry below | Antigravity runs the sign-in itself |
+| Antigravity | Add the entry below to `~/.gemini/config/mcp_config.json`. In the IDE: **… → MCP Servers → Manage MCP Servers → View raw config** | In **Customizations → Installed**, click **Authenticate** next to the server, sign in, then paste the code it shows back into Antigravity (CLI: `/mcp`, then **Authenticate**) |
 
 Codex can also take the server in `~/.codex/config.toml`:
 
@@ -549,7 +652,7 @@ Codex can also take the server in `~/.codex/config.toml`:
 url = "https://api.acme.com/bridge/mcp"
 ```
 
-Antigravity's raw config:
+Antigravity's `mcp_config.json`:
 
 ```json
 {
@@ -572,9 +675,9 @@ claude mcp add --transport http acme-personal https://api.acme.com/bridge/mcp/pe
 
 Authorize each one and pick a different account on your sign-in page; `oauth.request` returns the label as `accountLabel`, so the page can show it. A label is 1 to 32 lowercase letters, digits or dashes, and only names the connection: any user can use any label. A token issued for one label is refused on another label and on the plain URL.
 
-Labels need a client that sends the MCP URL as the `resource` when it asks for a token (RFC 8707). The MCP spec requires this. A client that leaves it out gets a token for the plain URL, which a labelled URL refuses, so use the plain URL with that client.
+Labels need a client that sends the MCP URL as the `resource` when it asks for a token (RFC 8707). The MCP spec requires this. A client that leaves it out gets a token for the plain URL, which a labelled URL refuses, so use the plain URL with that client. They also need an MCP path of their own, such as the default `/mcp`: with `mcp.path: '/'` they are off.
 
-Add a read-only "who am I" entry, so an agent can tell which account each connection is on:
+Add a read-only "who am I" entry, so an agent can tell which account each connection is on. Register it as `user.whoami`, and the middleware from step 3 covers it:
 
 ```ts
 export const whoami = defineEntry({
@@ -582,12 +685,46 @@ export const whoami = defineEntry({
     description: 'The account this connection is signed in as',
     annotations: { readOnlyHint: true },
     res: z.object({ email: z.string(), label: z.string().nullable() }),
-    handler: async (_args, ctx: { userId: string; auth?: AuthIdentity }) => ({
-        email: (await db.users.findById(ctx.userId)).email,
-        label: ctx.auth?.label ?? null
-    })
+    handler: async (_args, ctx: context.user & { auth?: AuthIdentity }) => {
+        const user = await db.users.findById(ctx.userId)
+        if (!user) throw notFound('No such user')
+        return { email: user.email, label: ctx.auth?.label ?? null }
+    }
 })
 ```
+
+### In an Express app of your own
+
+`createBridge` returns its Express `app`, so most apps can add their own routes to that. To add the MCP endpoint and its sign-in to an app you already have, use `mountMCP`:
+
+```ts
+import { BridgeError, express, mountMCP } from 'typed-bridge'
+import bridge, { entries } from './bridge'
+import { oauth } from './bridge/oauth'
+import { sessions } from './sessions'
+
+const app = express()
+
+// On the root app, with the full path, before any body parser: it also answers
+// under /oauth and /.well-known, and reads those bodies itself
+mountMCP(app, bridge, entries, { path: '/bridge/mcp', auth: oauth })
+
+// The two calls your sign-in page makes, and no other entry. The page is on another
+// origin, so give this route your app's CORS settings too.
+app.post(['/bridge/oauth.request', '/bridge/oauth.decide'], express.json(), async (req, res) => {
+    const name = req.path.endsWith('decide') ? 'oauth.decide' : 'oauth.request'
+    const session = await sessions.find(req.get('authorization'))
+
+    try {
+        res.json(await bridge[name](req.body, { userId: session?.userId }))
+    } catch (error) {
+        if (!(error instanceof BridgeError)) return res.status(500).json({ error: 'Internal server error' })
+        res.status(error.status).json({ error: error.message })
+    }
+})
+```
+
+Tool calls still run your `createMiddleware` chain, so keep the `user.*` middleware from step 3. The route calls its two entries directly, which skips that chain, so it passes the context itself. To allow MCP bodies over 256 KB, add `app.use('/bridge/mcp', express.json({ limit: '1mb' }))` above `mountMCP`.
 
 ### Control how many tools the client sees
 
@@ -615,7 +752,7 @@ MCP and LLM tools are independent surfaces. Every entry is exposed to both by de
 // Your LLM app can call it, external MCP clients cannot
 export const remove = defineEntry({
     description: 'Remove a user',
-    args: z.object({ id: z.number().min(1) }),
+    args: z.object({ id: z.string().min(1) }),
     res: z.object({ ok: z.boolean() }),
     mcp: false,
     handler: async (args, ctx: context.admin) => { ... }
@@ -650,6 +787,7 @@ You choose per call, right where you build the tool list. No global state:
 
 ```ts
 import { getTools, handleToolCall } from 'typed-bridge'
+import bridge, { entries } from './bridge'
 
 // Build the tool list (openai | anthropic | json-schema). Omit toolMode to use the default, attach_all.
 const tools = getTools(entries, { format: 'openai' })
@@ -661,7 +799,7 @@ const result = await handleToolCall(bridge, entries, toolCall, { req })
 
 `handleToolCall` dispatches on the tool name, and runs only what the mode lists: in `attach_all` it refuses the discovery tools. A loop that uses `on_demand` passes it to both calls, `getTools(entries, { toolMode: 'on_demand', format })` and `handleToolCall(bridge, entries, toolCall, { req, toolMode: 'on_demand' })`. A single process can run one assistant in each mode.
 
-Your `createMiddleware` chain runs on these tool calls just like it does on HTTP and MCP. An LLM loop is your own code, so you pass the request in: `req` gives middleware the real request, with `req.path` set to the entry name and `req.body` to the tool's arguments, and `headers` alone works when you have no request. The middleware-derived context is merged on top of any `context` you also pass. A failed call throws a `BridgeError` with the message and status your middleware or handler chose; anything else becomes `Internal server error` and is logged. Send the message back to the model as the tool result.
+Your `createMiddleware` chain runs on these tool calls just like it does on HTTP and MCP. An LLM loop is your own code, so you pass the request in: `req` gives middleware the real request, with `req.path` set to the entry name and `req.body` to the tool's arguments, and `headers` alone works when you have no request. The middleware-derived context is merged on top of any `context` you also pass. A failed call throws a `BridgeError` with the message and status your middleware or handler chose; anything else becomes `Internal server error` and is logged. Send the message back to the model as the tool result; the original error is on `error.cause`, for your own logs. See [Errors](#errors).
 
 ### `attach_all` — every tool, up front (default)
 
@@ -684,7 +822,7 @@ const tools = getTools(entries, { toolMode: 'on_demand', format: 'openai' })
 // The model discovers, inspects, then calls:
 // 1. tool_search({ query: "user" })       → [{ name: "user_fetch", description: "..." }, ...]
 // 2. tool_describe({ name: "user_fetch" }) → { name, description, args, response }
-// 3. tool_use({ name: "user_fetch", arguments: { id: 1 } }) → { id: 1, name: "Alice" }
+// 3. tool_use({ name: "user_fetch", arguments: { id: "u_1" } }) → { id: "u_1", name: "Alice", ... }
 ```
 
 The model calls `tool_search` to discover what exists (names and descriptions only), `tool_describe` to get the full schema for the tool it needs, then `tool_use` to run it. Your token bill stays flat as your API grows.
@@ -709,7 +847,7 @@ tool_script({
 
 Why it matters: tool results fetched **inside** the script are not size-limited, so the model can pull a large dataset, reduce it in the sandbox, and return only the small projection it actually needs. Just the returned value counts against `maxToolOutputChars` — the raw data never enters the context window. This turns a query that would fail with _"Result too large"_ into a one-shot aggregate.
 
-It stays inside the same boundaries as every other tool call: each `callTool` runs your middleware/auth chain, as the same caller, and respects `mcp` / `llm` visibility. It can only call entries marked `annotations: { readOnlyHint: true }`, so a script can read and aggregate but never write. The sandbox has no access to `fs`, `net`, `process`, or host globals — its only capability is `callTool`. Runaway scripts are stopped by a wall-clock timeout, a memory cap, and a per-run limit on how many tools one script may call.
+It stays inside the same boundaries as every other tool call: each `callTool` runs your middleware/auth chain, as the same caller, respects `mcp` / `llm` visibility, and on MCP gets only the fields [`res` declares](#what-a-tool-returns). It can only call entries marked `annotations: { readOnlyHint: true }`, so a script can read and aggregate but never write. The sandbox has no access to `fs`, `net`, `process`, or host globals — its only capability is `callTool`.
 
 Turn it on and configure it via `tbConfig.script`:
 
@@ -721,9 +859,12 @@ tbConfig.script.maxToolCalls = 50 // callTool invocations per run; 0 disables th
 tbConfig.script.surfaces = ['llm', 'mcp'] // which surfaces expose it
 ```
 
-`maxToolCalls` bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered.
+- **`timeoutMs`** includes the time a script waits for its `callTool`s. Scripts run on your server's own thread, so one that only computes holds up every other request for that long, and several at once add up. Lower it if that is too long for your app.
+- **`memoryBytes`** comes on top of the 16 MB every sandbox starts with. It holds about a third of itself as fetched JSON, so about 20 MB with the default. Past that the script runs out of memory and ends with an error.
+- **`maxToolCalls`** bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered.
+- **Fixed limits:** the arguments of one `callTool` may be up to 256 KB, and runaway recursion ends as a "stack overflow" error.
 
-> Requires the `quickjs-emscripten` dependency (installed automatically). It's loaded lazily on the first script run, so it adds no startup cost.
+The first script compiles the sandbox, which takes about 30 ms. Later ones cost about 2 ms each, plus a fraction of a millisecond per `callTool`.
 
 ---
 
@@ -775,17 +916,18 @@ GraphQL is unmatched when clients need to shape their own queries across a compl
 
 ## Middleware when you need it
 
-Pattern based middleware runs before handlers and can inject context. The **same chain runs on all three surfaces** — HTTP requests, MCP tool calls, and LLM tool calls — matched by entry name (e.g. `user.fetch` matches `user.*`). On a tool call a middleware gets the HTTP request the call came in on (or the one an LLM loop passes in), with `req.path` set to the entry name and `req.body` to the tool's arguments. Over HTTP a middleware blocks by writing to `res`; on a tool call, `res.status(code).send(msg)` becomes the tool error `{ "error": msg, "status": code }`, so the model learns why. Other writes to `res` on a tool call, such as cookies and headers, do nothing:
+Pattern based middleware runs before handlers and can inject context. The **same chain runs on all three surfaces** — HTTP requests, MCP tool calls, and LLM tool calls — matched by entry name (e.g. `user.fetch` matches `user.*`). On a tool call a middleware gets the HTTP request the call came in on (or the one an LLM loop passes in), with `req.path` set to the entry name and `req.body` to the tool's arguments:
 
 ```ts
 import { createMiddleware } from 'typed-bridge'
 
 createMiddleware('user.*', async (req, res) => {
-    if (!req.headers.authorization) {
+    const user = await verifyToken(req.get('authorization'))
+    if (!user) {
         res.status(401).send('Unauthorized')
         return { next: false }
     }
-    return { context: { id: 1 } } // shape matches `context.user` from bridge/context.ts
+    return { context: { userId: user.id } } // shape matches `context.user` from bridge/context.ts
 })
 ```
 
@@ -794,6 +936,8 @@ A middleware returns one of:
 - `{ context }` — merge these values into the context and continue.
 - `{ next: false }` — stop here. Send a response first (`res.status(...).send(...)`); without one the caller gets a 403. The handler never runs.
 - nothing — continue with no context change.
+
+**Sending a response blocks the call too**, even without `{ next: false }`: `send`, `json`, `end` and `sendStatus` do it on every surface. On a tool call, the response becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and writes that send nothing, such as cookies and headers, do nothing. If a response finishes later, such as `sendFile` or a stream over HTTP, await it before you return, or the handler runs meanwhile.
 
 The third argument is `{ auth }`, the verified MCP caller, see [Who is calling](#who-is-calling-contextauth).
 
@@ -807,44 +951,47 @@ createMiddleware('*', async () => {
 })
 
 createMiddleware('user.*', async (req, res) => {
-    const token = req.headers.authorization
-    if (!token?.startsWith('Bearer ')) {
+    const user = await verifyToken(req.get('authorization'))
+    if (!user) {
         res.status(401).send('Unauthorized')
         return { next: false }
     }
-    return { context: { userId: Number(token.split(' ')[1]) } }
+    return { context: { userId: user.id } }
 })
 
 createMiddleware('user.remove', async (req, res) => {
-    if (req.headers['x-admin'] !== 'true') {
+    const user = await verifyToken(req.get('authorization'))
+    if (user?.role !== 'admin') {
         res.status(403).send('Admin access required')
         return { next: false }
     }
-    return { context: { isAdmin: true } }
+    return { context: { role: 'admin' } }
 })
 ```
 
-A call to `user.remove` runs all three in order — `*` → `user.*` → `user.remove` — and the handler's `ctx` is the merged `{ requestedAt, userId, isAdmin }`. A call to `user.fetch` runs only the first two and gets `{ requestedAt, userId }`. If any middleware returns `{ next: false }`, the chain stops immediately and the rest never run.
+A call to `user.remove` runs all three in order — `*` → `user.*` → `user.remove` — and the handler's `ctx` is the merged `{ requestedAt, userId, role }`. A call to `user.fetch` runs only the first two and gets `{ requestedAt, userId }`. If any middleware blocks, the chain stops immediately and the rest never run.
 
 ### Reusing logic across middlewares
 
 The pattern stacking above is automatic. When you instead want one middleware to *build on* another's logic, extract a plain function and call it — full control over order and short-circuiting:
 
 ```ts
+import { createMiddleware, Request, Response } from 'typed-bridge'
+
 const auth = async (req: Request, res: Response) => {
-    const user = verifyToken(req.headers['x-auth-token'] || '')
+    const user = await verifyToken(req.get('authorization'))
     if (!user) {
         res.status(401).send('Unauthorized')
         return { next: false as const }
     }
-    return { next: true as const, context: user }
+    return { next: true as const, context: { userId: user.id, role: user.role } }
 }
 
 createMiddleware('admin.*', async (req, res) => {
     const authRes = await auth(req, res)
     if (authRes.next === false) return authRes // 401 already sent
 
-    if (!authRes.context.role.includes('admin')) {
+    if (authRes.context.role !== 'admin') {
         res.status(403).send('Forbidden')
         return { next: false }
     }
@@ -852,6 +999,31 @@ createMiddleware('admin.*', async (req, res) => {
     return authRes // passes the authenticated user through as context
 })
 ```
+
+---
+
+## Errors
+
+Throw a `BridgeError` from a handler to refuse a call with your own message and status. `badRequest` (400), `forbidden` (403) and `notFound` (404) make the common ones:
+
+<!-- fragment -->
+```ts
+const order = await db.orders.findById(args.id)
+if (!order) throw notFound('No such order')
+if (order.ownerId !== ctx.userId) throw forbidden('This order belongs to another account')
+if (order.paid) throw new BridgeError('This order is already paid', 409)
+```
+
+| What went wrong | What the caller gets |
+| --- | --- |
+| A `BridgeError` | Its message and status |
+| Arguments that fail validation | 400 and `path: message` for the first 20 problems, then a count of the rest |
+| A body that can't be read, or is too large | 400 or 415, or a 413 |
+| Anything else: a bug, a driver error, a library's message | `Internal server error`, 500. The real error is logged in full and never sent |
+
+- **HTTP** answers with `{ "error": "<message>" }` and the status. A validation error is the plain text alone.
+- **MCP** returns a tool error holding `{ "error": "<message>", "status": 404 }`, for the model to read. A tool that doesn't exist, or is hidden, is a JSON-RPC error instead (`-32602`).
+- **`handleToolCall`** throws a `BridgeError` with the message and status, and the original error on `cause`.
 
 ---
 
@@ -867,15 +1039,21 @@ tbConfig.logs.argsOnError = true // Include handler args in error logs
 tbConfig.logs.contextOnError = true // Include resolved context in error logs
 tbConfig.responseDelay = 0 // Artificial delay in ms for testing loading states
 tbConfig.maxToolOutputChars = 100_000 // Cap MCP/LLM tool results (chars of JSON); default 100_000, set 0 to disable
-tbConfig.script.enabled = false // Expose the tool_script sandbox meta-tool (default false)
-tbConfig.script.timeoutMs = 5000 // Per-run wall-clock cap for tool_script
-tbConfig.script.memoryBytes = 64 * 1024 * 1024 // tool_script sandbox memory ceiling
-tbConfig.script.surfaces = ['llm', 'mcp'] // Surfaces that expose tool_script
+tbConfig.script.enabled = false // Expose the tool_script sandbox meta-tool, see its own settings above
 ```
+
+Args and context are logged on every failed call, cut at 10,000 characters each. Turn those two off if they can hold anything your logs shouldn't.
 
 > Tool exposure (`attach_all` vs `on_demand`) is **not** global — you pass `toolMode` to `getTools` and `handleToolCall` for your own loop, and as `mcp.toolMode` for the MCP server.
 
-`createBridge` also takes `bodyLimit`, the largest request body on HTTP and MCP (default `'4mb'`; a larger body gets a 413), and `cors`, passed to [`cors()`](https://github.com/expressjs/cors) (`WWW-Authenticate` and `Mcp-Protocol-Version` are always exposed). It returns the underlying Express `app` and `server`, so you can add routes, serve static files, or attach any Express middleware.
+`createBridge` also takes:
+
+- **`bodyLimit`** — the largest request body on HTTP and MCP, default `'256kb'`. A larger one gets a 413. An app that takes long texts or files sets its own, only as high as it needs: checking a body full of invalid values can take about 2 GB of memory per MB. On a server with 512 MB of memory, use `'100kb'`. A proxy in front has a limit of its own, 1 MB in nginx by default.
+- **`cors`** — passed to [`cors()`](https://github.com/expressjs/cors). `WWW-Authenticate` and `Mcp-Protocol-Version` are always exposed.
+
+It returns the underlying Express `app` and `server`, so you can add routes, serve static files, or attach any Express middleware. If the port is taken, the process ends with the error; listen with `server.on('error', ...)` to handle it yourself.
+
+On SIGINT or SIGTERM the server stops taking connections, gives running calls 8 seconds, closes the rest, then runs the function you passed to `onShutdown`. A second signal ends the process at once.
 
 ### Guarding tool output size
 
@@ -883,7 +1061,7 @@ The same function can serve a data-heavy response over HTTP and as an AI tool. A
 
 ```ts
 tbConfig.maxToolOutputChars = 250_000 // raise it
-tbConfig.maxToolOutputChars = 0       // or disable the cap entirely
+tbConfig.maxToolOutputChars = 0 // or disable the cap entirely
 ```
 
 The error names the recourse that actually exists for that call, rather than assuming one:
@@ -891,9 +1069,11 @@ The error names the recourse that actually exists for that call, rather than ass
 | Situation | What the model is told |
 | --- | --- |
 | `tool_script` is on for this surface and the entry is read-only | Retry with `tool_script` — fetch it in the sandbox, return only the reduced value |
-| Otherwise, the entry declares `args` | Narrow the query with filters or pagination |
+| Otherwise, the entry declares `args` | Read-only: narrow the query with filters or pagination. Any other: read the data with a narrower query, and don't repeat this call |
 | Otherwise, the entry declares no `args` | This tool cannot be narrowed — ask the operator to raise the cap (or to enable `tool_script`, for a read-only entry) |
 | The oversized value is a `tool_script` return | Reduce it further inside the script |
+
+An entry without `readOnlyHint` may have written something by the time its result turns out too large. Its error starts by saying that the call completed and must not be retried, so the model doesn't write twice.
 
 [`tool_script`](#tool_script--run-code-across-tools-in-one-step) is the general way through: it fetches the data in the sandbox (uncapped), reduces it, and returns only the aggregate, so the cap protects the context window without blocking the work. It is off by default and calls only read-only entries, so turn it on with `tbConfig.script.enabled` and mark data-heavy entries `readOnlyHint: true`.
 
@@ -905,48 +1085,76 @@ That leaves one dead end, by design: an entry with **no narrowing arguments** th
 
 1. Define the entry with `defineEntry` in `bridge/<module>/index.ts` (description, args, res, handler, plus `title`, `annotations` and any `mcp`/`llm` flags).
 2. Register it in `bridge/index.ts` with a direct mapping: `export const entries = { 'module.action': module.action }` then `export default defineBridge(entries)`.
-3. Add middleware if needed and import it in your server entry.
+3. Add middleware and import it in your server entry. An entry that no middleware matches is open.
 4. Regenerate the client.
 
 ---
 
 ## Migrating from 4.x
 
-5.0 moves to MCP SDK v2 and adds the [OAuth sign-in](#sign-in-with-oauth). These changes can break a 4.x app:
+5.0 moves to MCP SDK v2 and adds the [OAuth sign-in](#sign-in-with-oauth). These changes can break a 4.x app.
+
+**Setup**
 
 | Change in 5.0 | What to do |
 | --- | --- |
-| **`mountMCP` takes an options object.** `mountMCP(app, bridge, entries, path, toolMode)` is now `mountMCP(app, bridge, entries, { path, toolMode })` | Move the arguments into the object |
-| **`toolMode` defaults to `attach_all`**, on MCP and in `getTools`. `handleToolCall` takes a `toolMode` option too, default `attach_all`, and refuses `tool_search`, `tool_describe` and `tool_use` in that mode | Set `mcp: { toolMode: 'on_demand' }` to keep the 4.x MCP list. A loop that uses `on_demand` passes it to both `getTools` and `handleToolCall`. The top-level `toolMode` option of `createBridge` still works |
-| **`tool_script` is off by default**, and calls only entries marked `annotations: { readOnlyHint: true }` | Set `tbConfig.script.enabled = true`, and mark the entries scripts should read |
-| **Tool names use underscores** on MCP and LLM tools: `user.fetch` is `user_fetch` | Update prompts, allowlists and evals that name tools. HTTP routes and middleware patterns keep the dots, and `handleToolCall` and `callTool` accept both forms |
-| **Error text is filtered** on every surface. A `BridgeError` and a validation failure keep their text and status. Anything else, including an error that only carries a `status` property, becomes `Internal server error` with a 500 and is logged in full. Validation errors list every issue as `path: message`, joined with `; ` | Throw `BridgeError` (or `notFound`, `forbidden`, `badRequest`) for any message a caller should see |
-| **MCP tool errors carry the status**: `{ "error": "...", "status": 401 }`, was `{ "error": "..." }` | Update anything that parses them |
-| **MCP results are parsed with `res`** when it is a `z.object`. Undeclared keys are stripped, and a result that doesn't match becomes a tool error | Make `res` match what the handler returns |
-| **CORS** always exposes `WWW-Authenticate` and `Mcp-Protocol-Version`, and `createBridge` takes a `cors` option for `cors()` | Nothing; headers you add to `exposedHeaders` are kept |
-| **The body limit is 4 MB** on HTTP and MCP, was 100 KB | Set `bodyLimit` to keep a lower one |
-| **`mcp` without `entries` throws** at startup, instead of mounting nothing | Pass `entries` |
-| **`context.auth` is reserved.** Typed Bridge writes it after the middleware chain, so a value a middleware puts there is replaced, with `undefined` on HTTP | Rename your own `auth` context key |
-| **Middleware on tool calls gets the real request**, with `req.path` set to the entry name and `req.body` to the arguments. It was a stand-in with headers only | Check code that relied on an empty body on tool calls |
-| **A middleware that blocks without responding** gets a 403 (`Access denied`) on HTTP. In 4.x the request hung | Nothing |
 | **Node 22.12 or later** is required | Upgrade Node |
 | **No deep imports.** The package has an `exports` map, so `typed-bridge/dist/...` no longer resolves | Import from `typed-bridge` and `typed-bridge/oauth` |
+| **`mountMCP` takes an options object.** `mountMCP(app, bridge, entries, path, toolMode)` is now `mountMCP(app, bridge, entries, { path, toolMode })`, and the old call throws | Move the arguments into the object |
+| **`mcp` without `entries` throws** at startup, instead of mounting nothing | Pass `entries` |
+| **Colliding names throw** at startup: two entries with the same tool name (`user.fetch` and `user_fetch`), or one that reads as a built-in tool (`tool.search`) | Rename one, or hide it from both MCP and LLM |
+| **A taken port ends the process** with `EADDRINUSE`. 4.x printed "Server started" and exited with 0 | Nothing, or handle it with `server.on('error', ...)` |
+
+**MCP and LLM tools**
+
+| Change in 5.0 | What to do |
+| --- | --- |
+| **`toolMode` defaults to `attach_all`**, on MCP and in `getTools`. `handleToolCall` takes a `toolMode` option too, default `attach_all`, and refuses `tool_search`, `tool_describe` and `tool_use` in that mode | Set `mcp: { toolMode: 'on_demand' }` to keep the 4.x MCP list. A loop that uses `on_demand` passes it to both `getTools` and `handleToolCall`. The top-level `toolMode` option of `createBridge` still works |
+| **Tool names use underscores** on MCP and LLM tools: `user.fetch` is `user_fetch` | Update prompts, allowlists and evals that name tools. HTTP routes and middleware patterns keep the dots, and `handleToolCall` and `callTool` accept both forms |
+| **`tool_script` is off by default**, and calls only entries marked `annotations: { readOnlyHint: true }` | Set `tbConfig.script.enabled = true`, and mark the entries scripts should read |
+| **A script's `timeoutMs` includes the time it waits for its `callTool`s** | Raise it if your entries are slow |
+| **MCP results are parsed with `res`** when it is a `z.object`. Undeclared keys are stripped, and a result that doesn't match becomes a tool error. The tool gets an `outputSchema`, and its result comes as `structuredContent` next to the text | Make `res` match what the handler returns |
+| **Listed input schemas describe what the caller sends.** A field with a default is no longer required, `additionalProperties: false` is gone, and a union lists its fields instead of none | Update tests and snapshots of the schemas |
+| **An unknown or hidden MCP tool is a JSON-RPC error** (`-32602`), which clients throw. It was a result with `isError` | Update code that reads it |
+| **MCP tool errors carry the status**: `{ "error": "...", "status": 401 }`, was `{ "error": "..." }` | Update anything that parses them |
+| **`handleToolCall` throws a filtered error**, with the original on `error.cause` | Log `error.cause` |
+
+**Middleware and errors**
+
+| Change in 5.0 | What to do |
+| --- | --- |
+| **Error text is filtered** on every surface. A `BridgeError` and a validation failure keep their text and status. Anything else, including an error that only carries a `status` property, becomes `Internal server error` with a 500 and is logged in full | Throw `BridgeError` (or `notFound`, `forbidden`, `badRequest`) for any message a caller should see |
+| **Validation errors list the first 20 issues** as `path: message`, joined with `; `, and count the rest. HTTP gave the first one, tools gave Zod's JSON | Update anything that parses them |
+| **A middleware that sends a response blocks the call**, also without `{ next: false }`, whether through `send`, `json`, `end` or `sendStatus`. In 4.x the handler still ran over HTTP, and `end` and `sendStatus` didn't exist on tool calls | Don't send a response in a middleware that should let the call through |
+| **A middleware that blocks without responding** gets a 403 (`Access denied`) on HTTP. In 4.x the request hung | Nothing |
+| **Middleware on tool calls gets the real request**, with `req.path` set to the entry name and `req.body` to the arguments. It was a stand-in with headers only | Check code that relied on an empty body on tool calls |
+| **`Middleware['handler']` takes a third argument**, `{ auth }` | Pass it on where you call a typed handler yourself |
+| **`context.auth` is reserved.** Typed Bridge writes it after the middleware chain, so a value from a middleware, or in the `context` you pass to `handleToolCall`, is replaced, with `undefined` on HTTP | Rename your own `auth` context key |
+
+**HTTP and logs**
+
+| Change in 5.0 | What to do |
+| --- | --- |
+| **HTTP returns `false`, `0`, `''` and `null` as they are.** They used to arrive as `{}`. A handler that returns nothing still gives `{}` | Check callers that rely on `{}` for `null` |
+| **The body limit is 256 KB** on HTTP and MCP, was 100 KB, and a larger body gets a 413 | Set [`bodyLimit`](#configuration) if your app takes larger ones |
+| **A body the server can't read gets JSON**: `{ "error": "Can not parse request!" }` with a 400 or 415, or `{ "error": "Request body too large!" }` with a 413. Bad JSON was plain text, and the handler ran without its arguments for the rest | Update anything that reads the text |
+| **CORS** always exposes `WWW-Authenticate` and `Mcp-Protocol-Version`, and `createBridge` takes a `cors` option for `cors()` | Nothing; headers you add to `exposedHeaders` are kept |
+| **Nullable fields keep `\| null` in the generated client** when your `tsconfig.json` doesn't set `strict` | Regenerate the client and handle the `null`, or set `strict: false` |
+| **Log lines changed.** `ERROR` or `REFUSED` comes before `ARGS` and `CONTEXT`, which are one line each and cut at 10,000 characters. A request whose client left is logged as `aborted` | Update log parsers |
 
 ---
 
 ## Upgrading from v3
 
-v4 unifies the LLM and MCP tool paths behind two functions and a single `toolMode` option. The MCP server itself is unchanged — `mcp: true` still mounts `/bridge/mcp` — but `toolMode` now defaults to `on_demand`.
+v4 unified the LLM and MCP tool paths behind two functions and a single `toolMode` option. Make these changes first, then follow [Migrating from 4.x](#migrating-from-4x).
 
-| v3                                                  | v4                                                            |
+| v3                                                  | Now                                                          |
 | --------------------------------------------------- | ------------------------------------------------------------ |
 | `toolsFormat` option / `GET /bridge/tools` endpoint | Build the list in code: `getTools(entries, { toolMode, format })` |
 | `toLLMTools(entries, { format })`                   | `getTools(entries, { toolMode: 'attach_all', format })`      |
 | `getMetaTools({ format })`                          | `getTools(entries, { toolMode: 'on_demand', format })`       |
-| `handleMetaToolCall(...)` / direct `toolUse(...)`   | `handleToolCall(bridge, entries, toolCall, { context, surface })` |
+| `handleMetaToolCall(...)` / direct `toolUse(...)`   | `handleToolCall(bridge, entries, toolCall, { toolMode: 'on_demand', req })` |
 | `{ handler, ...types.fetch }` + separate `types.ts` | One `defineEntry({ ... })` object, mapped 1:1 in `entries`   |
-
-`handleToolCall` is mode-agnostic: it dispatches on the tool name, so the same loop runs whether you chose `attach_all` or `on_demand`.
 
 ---
 
