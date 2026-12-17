@@ -2,7 +2,7 @@ import { IncomingHttpHeaders } from 'node:http'
 import { Request } from 'express'
 import { z } from 'zod'
 import { config } from '../config'
-import { BridgeError, toOneLine, toPublicError } from '../error'
+import { BridgeError, hasWrongTag, toOneLine, toPublicError } from '../error'
 import { getOwn } from '../helpers'
 import { AuthIdentity, runMiddlewaresForTool, ToolCaller } from '../middleware'
 import { runScript } from './script'
@@ -189,10 +189,7 @@ function convertDateStrings(input: unknown, issues: readonly z.core.$ZodIssue[])
         return copy
     }
 
-    for (const path of datePathsOf(issues, ['input'])) {
-        const value = valueAt(root, path)
-        if (!ISO_DATE_STRING.safeParse(value).success) continue
-
+    for (const path of dateRepairOf(issues, ['input'], root).paths) {
         let source: object = root
         let copy = copyOf(root)
         for (const key of path.slice(0, -1)) {
@@ -200,21 +197,50 @@ function convertDateStrings(input: unknown, issues: readonly z.core.$ZodIssue[])
             Reflect.set(copy, key, copyOf(source))
             copy = copyOf(source)
         }
-        Reflect.set(copy, path[path.length - 1], new Date(String(value)))
+        Reflect.set(copy, path[path.length - 1], new Date(String(valueAt(root, path))))
     }
 
     return copies.size ? Reflect.get(copyOf(root), 'input') : input
 }
 
-// Where Zod wanted a date. A failed union keeps each variant's issues to itself, relative to the
-// union's own path.
-const datePathsOf = (issues: readonly z.core.$ZodIssue[], parentPath: readonly PropertyKey[]): PropertyKey[][] =>
-    issues.flatMap(issue => {
+type DateRepair = { paths: PropertyKey[][]; issuesLeft: number }
+
+// Where Zod wanted a date and got an ISO string, and how many issues are left once those are
+// converted. Only the closest variant of a failed union is repaired, because another one may want
+// the same field as a string. Of two that come as close, the one with more dates knows more of
+// what was sent. A variant's issues are relative to the union's own path.
+function dateRepairOf(
+    issues: readonly z.core.$ZodIssue[],
+    parentPath: readonly PropertyKey[],
+    root: unknown
+): DateRepair {
+    const repairs = issues.map((issue): DateRepair => {
         const path = [...parentPath, ...issue.path]
 
-        if (issue.code === 'invalid_union') return issue.errors.flatMap(variant => datePathsOf(variant, path))
-        return issue.code === 'invalid_type' && issue.expected === 'date' ? [path] : []
+        if (issue.code === 'invalid_union') {
+            const [closest] = issue.errors
+                .map(variant => ({ ...dateRepairOf(variant, path, root), wrongTag: hasWrongTag(variant) }))
+                .sort(
+                    (a, b) =>
+                        Number(a.wrongTag) - Number(b.wrongTag) ||
+                        a.issuesLeft - b.issuesLeft ||
+                        b.paths.length - a.paths.length
+                )
+            if (closest) return closest
+        }
+
+        const isDateString =
+            issue.code === 'invalid_type' &&
+            issue.expected === 'date' &&
+            ISO_DATE_STRING.safeParse(valueAt(root, path)).success
+        return isDateString ? { paths: [path], issuesLeft: 0 } : { paths: [], issuesLeft: 1 }
     })
+
+    return {
+        paths: repairs.flatMap(repair => repair.paths),
+        issuesLeft: repairs.reduce((total, repair) => total + repair.issuesLeft, 0)
+    }
+}
 
 const isIndexable = (value: unknown): value is Record<PropertyKey, unknown> =>
     typeof value === 'object' && value !== null
