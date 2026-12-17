@@ -359,4 +359,6 @@ const main = async () => {
     process.exit(failed > 0 ? 1 : 0)
 }
 
+// Until the last line of main(): a test that never settles would end the process early, with a 0
+process.exitCode = 1
 main()

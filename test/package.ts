@@ -225,4 +225,6 @@ function hasOwnTypes(name: string): boolean {
     return Boolean(manifest.types ?? manifest.typings)
 }
 
+// Until the last line of main(): a test that never settles would end the process early, with a 0
+process.exitCode = 1
 main()

@@ -483,4 +483,6 @@ async function exitOf(child: ServerProcess, timeoutMs: number): Promise<number |
     return exitCode
 }
 
+// Until the last line of main(): a test that never settles would end the process early, with a 0
+process.exitCode = 1
 main()
