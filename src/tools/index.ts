@@ -539,10 +539,10 @@ function acceptsUndefined(schema: z.core.$ZodType): boolean {
 
 // --- Wire names ---
 
-// The name a tool is listed and called by on MCP and LLM surfaces. The Anthropic API rejects
-// dots in tool names (Claude Code already rewrites them this way), so 'user.fetch' is listed
-// as 'user_fetch'. HTTP routes and middleware patterns keep the dotted entry key.
-export const toWireName = (entryKey: string): string => entryKey.replace(/\./g, '_')
+// The name a tool is listed and called by on MCP and LLM surfaces. The Anthropic and OpenAI APIs
+// refuse a whole request when one tool name has anything but letters, digits, `_` and `-`, so
+// 'user.fetch' is listed as 'user_fetch'. HTTP routes and middleware patterns keep the entry key.
+export const toWireName = (entryKey: string): string => entryKey.replace(/[^a-zA-Z0-9_-]/g, '_')
 
 /**
  * The entry a tool call on `surface` names, by its wire name or its entry key, or a "Tool not

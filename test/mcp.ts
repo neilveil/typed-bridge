@@ -431,6 +431,39 @@ async function main() {
         assert(message.includes('user_fetch'), `Expected a collision error naming user_fetch, got "${message}"`)
     })
 
+    // Anthropic and OpenAI refuse a whole request when one name has anything but these characters
+    await test('a character the model APIs refuse in a name is listed as an underscore, and both names work', async () => {
+        const named = (value: string) => defineEntry({ res: z.string(), handler: async () => value })
+        const names = {
+            'order:fetch': 'order_fetch',
+            'usu\u00e1rio.buscar': 'usu_rio_buscar',
+            'report/run now': 'report_run_now',
+            'team-list_all.v2': 'team-list_all_v2'
+        }
+        const nameEntries = Object.fromEntries(Object.keys(names).map(key => [key, named(key)]))
+        const nameBridge = defineBridge(nameEntries)
+
+        const listed = (getTools(nameEntries, { format: 'json-schema' }) as { name: string }[]).map(tool => tool.name)
+        assert(isDeepStrictEqual(listed, Object.values(names)), `Listed ${listed.join(', ')}`)
+
+        for (const [key, wireName] of Object.entries(names))
+            for (const name of [key, wireName]) {
+                const ran = await handleToolCall(nameBridge, nameEntries, { name, arguments: {} })
+                assert(ran === key, `${name} ran ${ran}`)
+            }
+
+        let message = ''
+        try {
+            defineBridge({ 'order:fetch': named(''), 'order.fetch': named('') })
+        } catch (error: unknown) {
+            message = String(error)
+        }
+        assert(
+            message.includes('"order:fetch" and "order.fetch" are both listed as the tool "order_fetch"'),
+            `Expected a collision error, got "${message}"`
+        )
+    })
+
     await test('attach_all (mcp surface): direct call to mcp:false entry is blocked', async () => {
         await expectReject(
             () =>
