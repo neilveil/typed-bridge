@@ -137,7 +137,7 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
             // Public, and read from no cookie, so a client running in any web page may use them. The
             // engine sends CORS headers for its token and revocation endpoints itself, and the
             // authorization endpoint must have none (RFC 9700 section 2.1).
-            app.use(['/.well-known/oauth-authorization-server', '/oauth/reg'], cors())
+            app.use(['/.well-known/oauth-authorization-server', '/oauth/.well-known', '/oauth/reg'], cors())
 
             mountAuthorizationServerMetadata(app, metadata)
             app.use('/oauth', forwardedFrom(publicUrl))
@@ -150,9 +150,15 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
 }
 
 // RFC 8414, at the path-insert form for the '/oauth' issuer and at the root, which some clients
-// try first. The engine's own '/oauth/.well-known/openid-configuration' stays as a fallback.
+// try first. Others fall back to the two under the issuer, where the engine would list scopes a
+// client has no use for.
 function mountAuthorizationServerMetadata(app: Application, metadata: OAuthMetadata): void {
-    const paths = ['/.well-known/oauth-authorization-server/oauth', '/.well-known/oauth-authorization-server']
+    const paths = [
+        '/.well-known/oauth-authorization-server/oauth',
+        '/.well-known/oauth-authorization-server',
+        '/oauth/.well-known/openid-configuration',
+        '/oauth/.well-known/oauth-authorization-server'
+    ]
 
     app.get(paths, (_req: Request, res: Response) => void res.json(metadata))
 }

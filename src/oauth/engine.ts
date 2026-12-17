@@ -232,8 +232,8 @@ function logFailedDocument(error: EngineError): void {
 }
 
 /**
- * RFC 8414 metadata, built here rather than by the engine: the engine derives endpoint URLs
- * from the request path, which for these well-known paths would drop '/oauth'.
+ * RFC 8414 metadata, built here rather than by the engine: the engine derives endpoint URLs from the
+ * request path, which for the well-known paths would drop '/oauth', and always lists its own scopes.
  */
 export function authorizationServerMetadata(provider: Provider, settings: EngineSettings): OAuthMetadata {
     return {
@@ -252,7 +252,10 @@ export function authorizationServerMetadata(provider: Provider, settings: Engine
         token_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
         revocation_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
         client_id_metadata_document_supported: settings.cimd,
-        authorization_response_iss_parameter_supported: true
+        authorization_response_iss_parameter_supported: true,
+        // Only an 'openid-configuration' needs these two
+        subject_types_supported: ['public'],
+        id_token_signing_alg_values_supported: ['RS256']
     }
 }
 

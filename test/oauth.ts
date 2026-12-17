@@ -12,7 +12,7 @@ import { IncomingMessage, OutgoingHttpHeaders, request as httpRequest, Server } 
 import { createServer as createTlsServer } from 'node:https'
 import { AddressInfo, createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
-import { format } from 'node:util'
+import { format, isDeepStrictEqual } from 'node:util'
 import { Client, StreamableHTTPClientTransport, UnauthorizedError } from '@modelcontextprotocol/client'
 import express from 'express'
 import ts from 'typescript'
@@ -1070,6 +1070,22 @@ async function main() {
             }
         })
 
+        // The path-insert form comes first for most clients, and these two are what others fall back to
+        await test('the discovery documents under the issuer say the same as the well-known ones', async () => {
+            for (const name of ['openid-configuration', 'oauth-authorization-server']) {
+                const response = await fetch(`${app.issuer}/.well-known/${name}`)
+                assert(response.headers.get('access-control-allow-origin') === '*', `${name}: not readable in a page`)
+                const metadata = await response.json()
+                assert(isDeepStrictEqual(metadata, app.metadata), `${name}: ${JSON.stringify(metadata)}`)
+                // What OpenID Connect Discovery requires on top of RFC 8414
+                assert(
+                    metadata.subject_types_supported?.join() === 'public' &&
+                        metadata.id_token_signing_alg_values_supported?.join() === 'RS256',
+                    `${name}: not a valid openid-configuration`
+                )
+            }
+        })
+
         await test('a client in a web page can read the metadata and register, but not call the authorization endpoint', async () => {
             const origin = 'http://localhost:6274'
             const preflight = (url: string, method: string) =>
@@ -2034,10 +2050,10 @@ async function main() {
             assert(tokens.body.token_type === 'Bearer', `token_type ${tokens.body.token_type}`)
         })
 
-        await test("the engine's own discovery document does not offer DPoP", async () => {
+        await test('the discovery document does not offer DPoP', async () => {
             const discovery = await (await fetch(`${app.issuer}/.well-known/openid-configuration`)).json()
-            assert(discovery.issuer === app.issuer, `Not the engine's metadata: ${JSON.stringify(discovery)}`)
-            assert(!('dpop_signing_alg_values_supported' in discovery), 'The engine advertises DPoP')
+            assert(discovery.issuer === app.issuer, `Not our metadata: ${JSON.stringify(discovery)}`)
+            assert(!('dpop_signing_alg_values_supported' in discovery), 'It advertises DPoP')
         })
 
         await test('a token bound to a DPoP key is refused as a plain Bearer token', async () => {
