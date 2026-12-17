@@ -205,7 +205,7 @@ Flip one flag and your backend becomes a [Model Context Protocol](https://modelc
 createBridge(bridge, 8080, '/bridge', { entries, mcp: true })
 ```
 
-Typed Bridge is a **remote (HTTP) MCP server**, and a **stateless** one: every tool call is a self-contained request with no session handshake, so it scales horizontally and holds no per-client memory. It serves both current protocol versions, `2025-11-25` and `2026-07-28`, on the same endpoint. The trade-off is no server-initiated notifications (progress updates, pushed tool-list changes); for request/response tool calling, nothing is lost. A call that runs long gets a keepalive every 15 seconds, so clients and proxies that give up after 60 silent seconds keep waiting.
+Typed Bridge is a **remote (HTTP) MCP server**, and a **stateless** one: every tool call is a self-contained request with no session handshake, so it scales horizontally and holds no per-client memory. It serves both current protocol versions, `2025-11-25` and `2026-07-28`, on the same endpoint. The trade-off is no server-initiated notifications (progress updates, pushed tool-list changes). A call that runs long gets a keepalive every 15 seconds, so clients and proxies that give up after 60 silent seconds keep waiting. Clients still cap a call: Claude Code stops waiting after 5 minutes without progress (raise it with the server's `timeout` in ms, or `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`), and Codex after `tool_timeout_sec` (300 s in current versions). The call still finishes on your server, but the model is told it failed. For work that can take longer, start a job and give it a status tool.
 
 ### Configure the server
 
@@ -242,7 +242,7 @@ To add the endpoint to an Express app of your own, call `mountMCP(app, bridge, e
 
 ### Tool names, titles and hints
 
-Each entry becomes a tool named after its key, with every character other than `a-z`, `A-Z`, `0-9`, `_` and `-` turned into an underscore: `user.fetch` is the tool `user_fetch`, and `order:fetch` is `order_fetch`. Model APIs refuse any other character in a tool name, so the same name is used on MCP and in `getTools`. They also limit its length: OpenAI to 64 characters, Anthropic to 128. HTTP routes and middleware patterns keep the key as it is, and `handleToolCall` accepts either form. Two keys that map to one name (`user.fetch` and `user_fetch`, or `order:fetch` and `order.fetch`) throw at startup, and so does a name that belongs to a built-in tool (`tool_search`, `tool_describe`, `tool_use`, `tool_script`). An entry hidden from both MCP and LLM may use any name.
+Each entry becomes a tool named after its key, with every character other than `a-z`, `A-Z`, `0-9`, `_` and `-` turned into an underscore: `user.fetch` is the tool `user_fetch`, and `order:fetch` is `order_fetch`. Model APIs refuse any other character in a tool name, so the same name is used on MCP and in `getTools`. They also limit its length: OpenAI to 64 characters, Anthropic to 128. HTTP routes and middleware patterns keep the key as it is, and `handleToolCall` accepts either form. Over HTTP, a key must use only characters a URL keeps as they are (ASCII letters, digits, `.`, `_`, `-` and `:`). Any other key, such as one with `á` or a space, gets a 404 there, so keep it for MCP and LLM. Two keys that map to one name (`user.fetch` and `user_fetch`, or `order:fetch` and `order.fetch`) throw at startup, and so does a name that belongs to a built-in tool (`tool_search`, `tool_describe`, `tool_use`, `tool_script`). An entry hidden from both MCP and LLM may use any name.
 
 Give an entry a `title` and `annotations`. Clients show the title, and use the hints to decide which calls need the user's approval:
 
@@ -445,7 +445,11 @@ type OAuthStore = {
 }
 ```
 
-A key past its TTL must read as absent. `setIfAbsent` must be atomic and return `true` only for the first writer: it is what stops two racing requests from both using one code, or both answering one sign-in. `memoryStore()` from `typed-bridge/oauth` works for tests and a single instance, and loses everything on restart.
+- **A key stays for exactly its TTL,** or for good without one. Past its TTL it must read as absent. A store that evicts keys early breaks sign-ins.
+- **`get` must see every write that has finished,** so run all four functions on the primary. A read replica that lags even 20 ms fails every sign-in.
+- **`setIfAbsent` must be atomic** and return `true` only for the first writer: it is what stops two racing requests from both using one code, or both answering one sign-in.
+
+`memoryStore()` from `typed-bridge/oauth` works for tests and a single instance, and loses everything on restart.
 
 Access tokens, refresh tokens and codes reach the store only as SHA-256 hashes, so a copy of it holds no working token.
 
@@ -521,6 +525,8 @@ async setIfAbsent(key, value, ttlSeconds) {
 }
 ```
 
+Use a Redis that never evicts: `maxmemory-policy noeviction`, with room for [the rows each refresh keeps](#run-it-in-production). When it is full, sign-ins and refreshes fail with a logged error until it has room again, and nothing saved is lost. Managed Redis (ElastiCache, Azure Cache, Memorystore) defaults to `volatile-lru`, which drops sign-in rows when memory fills: users are signed out with nothing logged, and a spent refresh token can work again. Don't share it with a cache.
+
 **Options**
 
 | Option | Default | What it does |
@@ -530,7 +536,7 @@ async setIfAbsent(key, value, ttlSeconds) {
 | `loginUrl` | required | Your sign-in and consent page. Gets `?request=<id>` |
 | `subject` | required | Maps your `oauth.*` middleware context to a stable user ID, a non-empty string. Return nothing when nobody is signed in. May be async |
 | `store` | required | Where sign-in state lives, see above |
-| `scopes` | `['mcp']` | The scopes an MCP token carries. Every sign-in gets all of them, whatever the client asks for, and your sign-in page shows them. Adding or renaming a scope makes every user sign in again; removing one doesn't. Leave `offline_access` out: clients get a refresh token without it, and the server refuses to start with it |
+| `scopes` | `['mcp']` | The scopes an MCP token carries. Every sign-in gets all of them, whatever the client asks for, and your sign-in page shows them. Adding or renaming a scope makes every user sign in again; removing one doesn't. Claude Code then asks for the new sign-in under `/mcp`. Codex only shows the server as unavailable with `HTTP 403 Forbidden` until the user runs `codex mcp login <name>`. Leave `offline_access` out: clients get a refresh token without it, and the server refuses to start with it |
 | `accessTokenTtl` | `3600` (1 hour) | Seconds an access token lives. Clients refresh it on their own |
 | `refreshTokenTtl` | 90 days | Seconds one sign-in lasts, see below |
 | `dcr` | `true` | Dynamic Client Registration: a client registers itself. Some clients support only this. It is open to anyone, see [Run it in production](#run-it-in-production) |
@@ -543,23 +549,25 @@ async setIfAbsent(key, value, ttlSeconds) {
 
 **Where a sign-in may go.** A client can only register a redirect that is https, http on this computer (`localhost`, `127.0.0.1`, `[::1]`), or an app's own URL scheme with a period in it (`com.example.app:`), plus the ones Cursor and Claude use. Plain http to any other host is refused, as the MCP spec requires, so a client such as n8n or LibreChat on your network needs TLS before it can connect.
 
-An authorization request with a mistake in it, or with `prompt=none`, ends on an error page on your domain, and goes back to the client only when its redirect is http on this computer. So nobody can use a link on your domain to send people to a site of their own. A user who declines on your sign-in page is still sent back to the client.
+An authorization request with a mistake in it, or with `prompt=none`, ends on a plain-text error page on your domain that loads nothing from another site, and goes back to the client only when its redirect is http on this computer. So nobody can use a link on your domain to send people to a site of their own. A user who declines on your sign-in page is still sent back to the client.
 
 **What it serves.** `mcpOAuth` answers under `/oauth` and serves its discovery documents under `/.well-known/`, so keep both free. Its cookies are named `_tb_oauth_*` and are sent only to `/oauth`.
 
 ### Run it in production
 
-- **Limit requests to `/oauth/` at your proxy.** Registration is open to anyone, and a registered client (up to 5 KB) is kept for good, because some clients remember their ID and never register again. A limiter you add to the `app` that `createBridge` returns runs too late. If all your clients support CIMD, set `dcr: false` instead.
-- **Pass the original `Host` on** when you set `allowedHosts`, which checks it. nginx sends its own by default. The sign-in needs no `X-Forwarded-*` header.
+- **Limit requests to `/oauth/` at your proxy.** Registration is open to anyone, and a registered client (up to 5 KB) is kept for good, because some clients remember their ID and never register again. A limiter you add to the `app` that `createBridge` returns runs too late. Token refreshes from hosted clients such as claude.ai and ChatGPT, or from one office, arrive from a few addresses, so give `/oauth/token` a looser limit of its own. If all your clients support CIMD, set `dcr: false` instead.
+- **Pass the original `Host` on** when you set `allowedHosts`, which checks it. nginx sends its own by default. The sign-in needs no `X-Forwarded-*` header, but a rate limiter in your app that keys on the caller's address needs `X-Forwarded-For`, see [Middleware](#middleware-when-you-need-it).
 - **Allow outbound https** for `cimd`. When a client's document can't be downloaded, the client gets a temporary 503 and your log says `OAUTH | client metadata document fetch failed`.
 - **Share the store and the `secret`** between instances.
 - **Keep class names if you bundle.** A minifier that renames `oidc-provider`'s classes breaks every sign-in, so `mcpOAuth` refuses to start. Use `esbuild --keep-names` or terser's `keep_classnames`, or leave `oidc-provider` out of the bundle.
+- **Size the store for refreshes.** Each refresh keeps two rows, about 1 KB in Postgres or 700 bytes of Redis memory, for `refreshTokenTtl` after that refresh, also after a revoke, so the cleanup below doesn't remove them. A client that refreshes every hour keeps about 2,000 refreshes' worth, about 2 MB in Postgres for each user who stays connected. A shorter `refreshTokenTtl` lowers this.
 - **Delete expired rows now and then** in SQL: `delete from oauth_store where expires_at <= now()`. Client rows have no expiry; leave them.
 
 With nginx:
 
 ```nginx
 limit_req_zone $binary_remote_addr zone=oauth:10m rate=1r/s;
+limit_req_zone $binary_remote_addr zone=oauth_token:10m rate=20r/s;
 limit_req_status 429;
 
 server {
@@ -569,6 +577,7 @@ server {
     ssl_certificate_key /etc/ssl/acme.key;
 
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -576,6 +585,11 @@ server {
 
     location /oauth/ {
         limit_req zone=oauth burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location = /oauth/token {
+        limit_req zone=oauth_token burst=100 nodelay;
         proxy_pass http://127.0.0.1:8080;
     }
 }
@@ -890,7 +904,7 @@ The model calls `tool_search` to discover what exists (names and descriptions on
 
 ### `tool_script` — run code across tools in one step
 
-A meta-tool, off by default, that lets the model write a small JavaScript snippet that runs server-side in a WASM sandbox and calls your **read-only** tools via `await callTool(name, args)`:
+An experimental meta-tool: it may change or be removed in a minor release. Off by default, it lets the model write a small JavaScript snippet that runs server-side in a WASM sandbox and calls your **read-only** tools via `await callTool(name, args)`:
 
 <!-- fragment -->
 ```ts
@@ -919,7 +933,7 @@ tbConfig.script.surfaces = ['llm', 'mcp'] // which surfaces expose it
 ```
 
 - **`timeoutMs`** counts from when the call arrives, and includes the time a script waits for its `callTool`s. When it is up, no further call starts, but an entry that is already running finishes on the server. Scripts run on your server's own thread, so one that only computes holds up every other request for that long. Scripts that arrive together share that time, but a caller who keeps sending them can hold up the server again and again. Lower it if that is too long for your app.
-- **`memoryBytes`** comes on top of the 16 MB every sandbox starts with. It holds about a third of itself as fetched JSON, so about 20 MB with the default. Past that the script runs out of memory and ends with an error. At most 10 scripts run at once, and the next one gets a 429. Each can take `memoryBytes` plus 16 MB, 800 MB in all with the default, on top of what your server needs itself, so size the server for that or lower `memoryBytes`.
+- **`memoryBytes`** comes on top of the 16 MB every sandbox starts with. It holds about a third of itself as fetched JSON, so about 20 MB with the default. Past that the script runs out of memory and ends with an error. At most 10 scripts run at once, and the next one gets a 429. Each can take `memoryBytes` plus 16 MB, 800 MB in all with the default. Node counts none of it against its own heap, which can take a few hundred MB more while it checks an invalid body (see [`bodyLimit`](#configuration)). So with the defaults give the server at least 1.5 GB, or set `memoryBytes` to 32 MB on a server with 1 GB.
 - **`maxToolCalls`** bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Ten scripts at once can make ten times as many calls. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered. With `0`, nothing bounds the calls a script makes before its time is up, or the memory your server needs for them.
 - **Fixed limits:** the arguments of the calls a script is waiting for may be up to 256 KB together, and a tool name up to 1,000 characters. Runaway recursion ends as a "stack overflow" error.
 - **The returned value** must be one JSON can hold. A function, a BigInt or an object that contains itself ends the script with an error that says so.
@@ -999,22 +1013,34 @@ A middleware returns one of:
 - `{ next: false }` — stop here. Send a response first (`res.status(...).send(...)`); without one the caller gets a 403. The handler never runs.
 - nothing — continue with no context change.
 
-**Sending a response blocks the call too**, even without `{ next: false }`, whichever way the middleware sends it. A middleware gets Express's own response on every surface, so every response method works. On a tool call nothing is sent. The answer becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and cookies and headers go nowhere. There, an answer that is no 4xx or 5xx, a redirect included, reads as a 403, and `res.on('finish')` fires when the call is done, with `res.statusCode` set to the status the call ended with. An error a middleware throws after it answered is logged and doesn't change the answer. If a response finishes later, such as `sendFile` or a stream, await it before you return, or the handler runs meanwhile.
+**Sending a response blocks the call too**, even without `{ next: false }`, whichever way the middleware sends it. A middleware gets Express's own response on every surface, so every response method works. On a tool call nothing is sent. The answer becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and cookies and headers go nowhere. There, an answer that is no 4xx or 5xx, a redirect included, reads as a 403, and so does ending the connection, such as `res.destroy(err)` or a `pipeline` whose source fails. `res.on('finish')` fires when the call is done, with `res.statusCode` set to the status the call ended with. An error a middleware throws after it answered is logged and doesn't change the answer. If a response finishes later, such as `sendFile` or a stream, await it before you return, or the handler runs meanwhile.
 
-An Express middleware, such as a rate limiter, works on every surface too. Wrap it in a promise that ends when it calls `next`:
+An Express middleware, such as a rate limiter or a token check, works on every surface too. Wrap it in a promise that ends when it calls `next`:
 
 ```ts
+import { STATUS_CODES } from 'node:http'
 import { rateLimit } from 'express-rate-limit'
-import { createMiddleware, type NextFunction, type Request, type Response } from 'typed-bridge'
+import { BridgeError, createMiddleware, statusOf, type NextFunction, type Request, type Response } from 'typed-bridge'
 
 type ExpressMiddleware = (req: Request, res: Response, next: NextFunction) => unknown
 
+// An error passed to `next` with a 4xx status, such as express-jwt's 401, refuses the call
+// with that status. Anything else stays a fault.
+const toRefusal = (error: unknown) => {
+    const status = statusOf(error)
+    return status && status < 500 ? new BridgeError(STATUS_CODES[status] ?? 'Refused', status) : error
+}
+
 // When the middleware answers instead of calling `next`, its answer refuses the call: a 429 here
 const fromExpress = (middleware: ExpressMiddleware) => (req: Request, res: Response) =>
-    new Promise<void>((resolve, reject) => middleware(req, res, error => (error ? reject(error) : resolve())))
+    new Promise<void>((resolve, reject) =>
+        middleware(req, res, error => (error ? reject(toRefusal(error)) : resolve()))
+    )
 
 createMiddleware('*', fromExpress(rateLimit({ windowMs: 60_000, limit: 100 })))
 ```
+
+Behind a proxy, every caller arrives from the proxy's address, so all of them share this one limit. Have the proxy send `X-Forwarded-For`, as the nginx sample in [Run it in production](#run-it-in-production) does, and trust it on the `app` that `createBridge` returns: `app.set('trust proxy', 'loopback')` when the proxy runs on the same machine, or the number of proxies in front of the app. Set both or neither: trusting the proxy without that header lets a caller choose its own address.
 
 The third argument is `{ auth }`, the verified MCP caller, see [Who is calling](#who-is-calling-contextauth).
 
@@ -1228,7 +1254,7 @@ That leaves one dead end, by design: an entry with **no narrowing arguments** th
 | **CORS** always exposes `WWW-Authenticate` and `Mcp-Protocol-Version`, and `createBridge` takes a `cors` option for `cors()` | Nothing; headers you add to `exposedHeaders` are kept |
 | **Nullable fields keep `\| null` in the generated client** when your `tsconfig.json` doesn't set `strict` | Regenerate the client and handle the `null`, or set `strict: false` |
 | **A stopping server waits 8 seconds.** After SIGINT or SIGTERM, calls still running after that are cut off, and a second signal ends the process at once. 4.x waited for every call to finish | Move longer work into a background job, or make it safe to repeat |
-| **Log lines changed.** `ERROR` or `REFUSED` comes before `ARGS` and `CONTEXT`, which are one line each and cut at 10,000 characters. A `REFUSED` line is always one line: line breaks and control characters in it become a space. A request whose client left is logged as `aborted` | Update log parsers |
+| **Log lines changed.** `ERROR` or `REFUSED` comes before `ARGS` and `CONTEXT`, which are cut at 10,000 characters. A `REFUSED`, `ARGS` or `CONTEXT` line is always one line: line breaks and control characters in it become a space. An MCP request the SDK refuses as malformed logs one `MCP | REFUSED ::` line, without a stack. A request whose client left is logged as `aborted` | Update log parsers |
 
 ---
 
