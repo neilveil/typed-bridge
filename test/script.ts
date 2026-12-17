@@ -42,6 +42,9 @@ const test = async (name: string, fn: () => Promise<void> | void) => {
     }
 }
 
+// For a test whose check depends on the Node it runs on: says which check ran, above the test's result
+const note = (text: string) => console.log(`     ${process.version}: ${text}`)
+
 const assert = (condition: boolean, message: string) => {
     if (!condition) throw new Error(message)
 }
@@ -127,11 +130,12 @@ const unhandledDuring = async (run: () => Promise<unknown>): Promise<string> => 
     return unhandled.join(', ')
 }
 
-// How often a promise that had already settled was rejected again while `run` ran. Node answers each
-// time with code of its own, and on a stack a script has used up, that code overflows and Node prints
-// the server's stack trace to stderr. Node tells a program only through a deprecated event, so this
-// first checks that it still does: otherwise a test of it would pass without looking.
-const rejectedAgainDuring = async (run: () => Promise<unknown>): Promise<number> => {
+// How often a promise that had already settled was rejected again while `run` ran. Up to Node 24, Node
+// answers each time with code of its own, and on a stack a script has used up, that code overflows and
+// Node prints the server's stack trace to stderr. Node tells a program only through a deprecated event,
+// so a probe checks first that it still does. Where it doesn't, the count is `undefined`, not a 0 that
+// would pass without looking. Node 26 stopped running that code, and removed the event with it.
+const rejectedAgainDuring = async (run: () => Promise<unknown>): Promise<number | undefined> => {
     let rejectedAgain = 0
     const onSettledAgain = (type: string) => {
         if (type === 'reject') rejectedAgain++
@@ -156,7 +160,8 @@ const rejectedAgainDuring = async (run: () => Promise<unknown>): Promise<number>
         Reflect.set(process, 'noDeprecation', noDeprecation)
     }
 
-    assert(rejectedAgain > 0, 'Node no longer reports a promise rejected after it settled, so nothing was checked')
+    // Not even the probe was reported
+    if (rejectedAgain === 0) return undefined
     return rejectedAgain - 1
 }
 
@@ -786,6 +791,12 @@ async function main() {
                 failureOf(() => runOver(limitEntries, callsFromFullSandbox))
             )
         )
+        if (rejectedAgain === undefined) {
+            note('runs no code for a promise rejected after it settled, so there is nothing to count')
+            return
+        }
+
+        note('runs code for a promise rejected after it settled, so each time is counted')
         assert(rejectedAgain === 0, `The run was ended ${rejectedAgain} more times`)
     })
 
@@ -1009,19 +1020,33 @@ async function main() {
         assert(logged.length === 0, `It logged "${logged[0]?.join(' ')}"`)
     })
 
-    // Node reads JSON of any depth, but can't write it back: the surface that sent such a value on failed
-    // with a 500, and logged it as a fault of the server
+    // Node reads JSON of any depth. Up to Node 24 it can't write it back: the surface that sent such a value
+    // on failed with a 500, and logged it as a fault of the server. Node 26 writes it, so the value comes back.
     await test("a return value too deep for the server to send on is the script's recursion", async () => {
-        const deep = `'['.repeat(40000) + ']'.repeat(40000)`
-        const thrown = await runOver(limitEntries, `JSON.stringify = () => ${deep}; return 1`).catch(
-            (error: unknown) => error
-        )
-        assert(
-            thrown instanceof BridgeError &&
-                thrown.status === 400 &&
-                thrown.message === 'InternalError: stack overflow',
-            `Expected a 400 "stack overflow", got ${thrown instanceof Error ? thrown.message : 'a value'}`
-        )
+        const depth = 40000
+        const result = await runOver(
+            limitEntries,
+            `JSON.stringify = () => '['.repeat(${depth}) + ']'.repeat(${depth}); return 1`
+        ).catch((error: unknown) => error)
+
+        if (writesJsonNested(depth)) {
+            note(`writes JSON ${depth} arrays deep, so the value comes back whole`)
+            assert(
+                nestedArraysIn(result) === depth,
+                `Expected ${depth} nested arrays, got ${result instanceof Error ? result.message : 'another value'}`
+            )
+        } else {
+            note(`can't write JSON ${depth} arrays deep, so the script is told it recursed too deep`)
+            assert(
+                result instanceof BridgeError &&
+                    result.status === 400 &&
+                    result.message === 'InternalError: stack overflow',
+                `Expected a 400 "stack overflow", got ${result instanceof Error ? result.message : 'a value'}`
+            )
+        }
+
+        const sum = await runOver(limitEntries, `return 1 + 1`)
+        assert(sum === 2, `The next script got ${JSON.stringify(sum)}, not 2`)
     })
 
     await test('every value JSON can hold is returned as it is', async () => {
@@ -1163,6 +1188,30 @@ async function main() {
 function collectGarbage(): void {
     setFlagsFromString('--expose-gc')
     runInNewContext('gc')()
+}
+
+// Whether this Node can write JSON of arrays nested this deep. Up to Node 24 it runs out of stack a few
+// thousand deep; Node 26 has no such limit.
+function writesJsonNested(depth: number): boolean {
+    try {
+        JSON.stringify(JSON.parse('['.repeat(depth) + ']'.repeat(depth)))
+        return true
+    } catch (error: unknown) {
+        if (error instanceof RangeError) return false
+        throw error
+    }
+}
+
+// How many arrays a value holds, each the only item of the one before, down to an empty one; -1 for any
+// other shape. A loop, since a recursive walk would overflow on the depth it checks.
+function nestedArraysIn(value: unknown): number {
+    let depth = 0
+    let current: unknown = value
+    while (Array.isArray(current) && current.length === 1) {
+        depth++
+        current = current[0]
+    }
+    return Array.isArray(current) && current.length === 0 ? depth + 1 : -1
 }
 
 // Until the last line of main(): a test that never settles would end the process early, with a 0
