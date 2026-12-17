@@ -1656,6 +1656,26 @@ async function runErrorTests() {
             }
         })
 
+        // `{ op: 'move' }` was told that `op` must be "clear", the one thing about it that was right
+        await test('a failed union speaks for the variant whose tag was sent, also when another is shorter', async () => {
+            const edit = z.union([
+                z.object({ op: z.literal('clear') }),
+                z.object({ op: z.literal('move'), to: z.string(), after: z.string() })
+            ])
+            const cases: [Record<string, unknown>, string][] = [
+                [{ op: 'move', to: 5, after: 'x' }, 'to: Invalid input: expected string, received number'],
+                [
+                    { op: 'move' },
+                    'to: Invalid input: expected string, received undefined; ' +
+                        'after: Invalid input: expected string, received undefined'
+                ]
+            ]
+            for (const [args, expected] of cases) {
+                const { message } = (await rejectionOf(() => parsedBy(edit, args))) as BridgeError
+                assert(message === expected, `${JSON.stringify(args)}: expected "${expected}", got "${message}"`)
+            }
+        })
+
         await test('issues inside failed unions count towards the 20 listed', async () => {
             const error = await callLLM('pay.all', { payments: Array(30).fill({ kind: 'card' }) })
             const listed = error.message.split('; ')
@@ -3615,6 +3635,13 @@ async function rejectionOf(fn: () => Promise<unknown>): Promise<unknown> {
         return error
     }
     throw new Error('Expected a rejection, but the call resolved successfully')
+}
+
+// The arguments a handler gets for what a caller sent
+function parsedBy(args: z.ZodType, input: Record<string, unknown>): Promise<unknown> {
+    const testEntries = { 'args.parse': defineEntry({ args, res: z.any(), handler: async parsed => parsed }) }
+
+    return handleToolCall(defineBridge(testEntries), testEntries, { name: 'args.parse', arguments: input })
 }
 
 // One tool from a tools/list response, by name

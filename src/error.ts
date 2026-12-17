@@ -116,7 +116,7 @@ const toSpecificIssues = (issue: ValidationIssue): ValidationIssue[] => {
         .map(variantIssues => (Array.isArray(variantIssues) ? variantIssues.filter(isValidationIssue) : []))
         .map(variantIssues => variantIssues.flatMap(toSpecificIssues))
         .filter(variantIssues => variantIssues.length && !variantIssues.some(isWrongKind))
-        .sort((a, b) => a.length - b.length)
+        .sort((a, b) => Number(hasWrongTag(a)) - Number(hasWrongTag(b)) || a.length - b.length)
     if (!closest) return [issue]
 
     return closest.map(nested => ({ ...nested, path: [...issue.path, ...nested.path] }))
@@ -128,6 +128,14 @@ const WRONG_KIND_CODES: unknown[] = ['invalid_type', 'invalid_value', 'invalid_u
 
 const isWrongKind = (issue: ValidationIssue): boolean =>
     !issue.path.length && WRONG_KIND_CODES.includes(Reflect.get(issue, 'code'))
+
+// Whether a literal field, such as `kind: 'card'`, refused what was sent. It tells the variants
+// apart, so the caller means another one, however little else is wrong with this one.
+export const hasWrongTag = (issues: readonly ValidationIssue[]): boolean =>
+    issues.some(issue => {
+        const values: unknown = Reflect.get(issue, 'values')
+        return issue.path.length === 1 && Array.isArray(values) && values.length === 1
+    })
 
 // The `type` body-parser gives its errors ('entity.too.large', 'charset.unsupported', …)
 const BODY_ERROR_TYPE = /^(entity|charset|encoding|request|parameters|querystring)\./
