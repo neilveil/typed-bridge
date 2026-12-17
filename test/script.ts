@@ -460,6 +460,16 @@ async function main() {
             )
     })
 
+    // A sandbox addresses sizes with 32 bits, in which 4 GB is 0
+    await test('a memoryBytes larger than a sandbox can get still runs scripts', async () => {
+        for (const memoryBytes of [4 * 2 ** 30, Infinity]) {
+            const result = await withLimits({ memoryBytes }, () =>
+                runOver(limitEntries, `return await callTool('ok', {})`)
+            )
+            assert(result === 'ok', `${memoryBytes}: got ${JSON.stringify(result)}`)
+        }
+    })
+
     await test('a tool result the sandbox has no room for is "out of memory", at once', async () => {
         const { message, elapsedMs } = await failureOf(() =>
             runOver(

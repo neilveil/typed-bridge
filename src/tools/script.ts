@@ -71,7 +71,6 @@ export async function runScript(
     const { timeoutMs, memoryBytes } = config.script
 
     const vm = (await loadQuickJS(memoryBytes)).newContext()
-    vm.runtime.setMemoryLimit(memoryBytes)
     vm.runtime.setMaxStackSize(GUEST_STACK_BYTES)
 
     const deadline = Date.now() + timeoutMs
@@ -150,8 +149,8 @@ type ToolAnswer = { ok: boolean; text: string }
 /**
  * A QuickJS of its own for each run, which costs about 2 ms and makes the limits hold:
  *
- * - QuickJS counts little of what a script allocates, so the real cap on memory is the size its
- *   WebAssembly memory can grow to.
+ * - QuickJS's own memory limit is not used: it counts little of what a script allocates. The cap
+ *   on memory is the size its WebAssembly memory can grow to.
  * - A script that breaks the sandbox, or was cut off in the middle of it, breaks only its own.
  */
 async function loadQuickJS(memoryBytes: number): Promise<QuickJSWASMModule> {
