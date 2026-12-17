@@ -2439,6 +2439,102 @@ async function runResponseTests() {
                 assert(responseRuns === 0, 'HTTP: the handler ran')
             })
 
+        // A guard can drop a caller through the request too. On a tool call the response goes nowhere,
+        // but the request is still the caller's: that of MCP, or the one an app's LLM loop passes in.
+        await test('a middleware that ends the connection through the request refuses the call', async () => {
+            // An app's own route that runs a tool call of its LLM loop with its request, as the readme shows
+            let loopAnswer: Promise<{ status?: number; error?: string }> = Promise.resolve({})
+            const chatApp = express()
+            chatApp.post('/chat', async (req, res) => {
+                loopAnswer = handleToolCall(
+                    responseBridge,
+                    responseEntries,
+                    { name: 'response_run', arguments: {} },
+                    { req }
+                ).then(
+                    () => ({ status: 200 }),
+                    (error: unknown) =>
+                        error instanceof BridgeError ? { status: error.status, error: error.message } : {}
+                )
+                res.json(await loopAnswer)
+            })
+            const chat = await listen(chatApp)
+
+            const surfaces: Record<string, () => Promise<unknown>> = {
+                HTTP: () => postRaw(`${origin}/bridge/response.run`, '{}'),
+                MCP: () => callTool(`${origin}/bridge/mcp`, 'response_run'),
+                'LLM loop': () => postRaw(`${chat.origin}/chat`, '{}')
+            }
+            const drops: Record<string, (req: express.Request) => unknown> = {
+                'req.socket.destroy()': req => req.socket.destroy(),
+                'req.socket.end()': req => req.socket.end()
+            }
+
+            try {
+                for (const [way, drop] of Object.entries(drops))
+                    for (const [surface, call] of Object.entries(surfaces)) {
+                        responseRuns = 0
+                        useResponse = req => drop(req)
+                        const { result: outcome } = await captureErrors(() =>
+                            callWithoutCrash(async () => {
+                                const answer = await call().then(
+                                    () => 'an answer',
+                                    () => 'no answer'
+                                )
+                                // The handler would run right after the middleware, so give it that moment
+                                await new Promise(resolve => setTimeout(resolve, 50))
+                                return answer
+                            })
+                        )
+
+                        const what = `${surface}, ${way}`
+                        assert(!outcome.crashes.length, `${what}: the process would have ended`)
+                        assert(outcome.answer === 'no answer', `${what}: the dropped caller got ${outcome.answer}`)
+                        assert(responseRuns === 0, `${what}: the handler ran`)
+                        if (surface === 'LLM loop') {
+                            const refusal = await loopAnswer
+                            assert(isDeepStrictEqual(refusal, ACCESS_DENIED), `${what}: got ${JSON.stringify(refusal)}`)
+                        }
+
+                        useResponse = () => {}
+                        await call()
+                        assert(responseRuns === 1, `${what}: the next call did not run`)
+                    }
+            } finally {
+                chat.server.close()
+            }
+        })
+
+        // Such as a loop that answers at once and works on. Only a connection that ends during a middleware
+        // refuses the call.
+        await test("an LLM loop's call runs after the loop's own request has closed", async () => {
+            const loopApp = express()
+            const closedRequest = new Promise<express.Request>(resolve =>
+                loopApp.post('/start', (req, res) => {
+                    req.socket.once('close', () => resolve(req))
+                    res.set('connection', 'close').json({ started: true })
+                })
+            )
+            const loop = await listen(loopApp)
+
+            try {
+                await postRaw(`${loop.origin}/start`, '{}')
+                const req = await closedRequest
+
+                responseRuns = 0
+                useResponse = () => {}
+                const outcome = await handleToolCall(
+                    responseBridge,
+                    responseEntries,
+                    { name: 'response_run', arguments: {} },
+                    { req }
+                ).catch((error: unknown) => error)
+                assert(responseRuns === 1, `The handler ran ${responseRuns} times: ${String(outcome)}`)
+            } finally {
+                loop.server.close()
+            }
+        })
+
         // Express passes these to `req.next`, which on MCP ended the MCP request itself
         await test('an answer Express has no way to send refuses the call', async () => {
             const { result: statuses } = await captureErrors(async () => {

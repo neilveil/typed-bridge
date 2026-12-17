@@ -73,9 +73,14 @@ export const runMiddlewares = async (
         .sort((a, b) => getPatternSpecificity(a.pattern) - getPatternSpecificity(b.pattern))
 
     for (const middleware of matching) {
+        // On a tool call the response goes nowhere, but a real request still holds the caller's connection,
+        // and a middleware can end it there. Only an end during the middleware counts: an LLM loop may go on
+        // after its own request has closed.
+        const wasConnected = isConnected(req)
         const result = await middleware.handler(req, res, { auth })
 
-        if (result?.next === false || res.headersSent || isClosed(res))
+        const dropped = wasConnected && !isConnected(req)
+        if (result?.next === false || res.headersSent || isClosed(res) || dropped)
             return { blocked: true, context: { ...context, auth } }
 
         if (result?.context) context = { ...context, ...result.context }
@@ -223,3 +228,6 @@ export const runMiddlewaresForTool = async (
 // The connection the answer would go out on is gone or closing, so nobody is left to take a result.
 // A response still queued behind an earlier one on its connection has no socket yet.
 const isClosed = (res: Response): boolean => res.destroyed || res.socket?.writable === false
+
+// A request that came in without one, from an LLM loop that passes only headers, has no connection
+const isConnected = (req: Request): boolean => req.socket?.writable === true
