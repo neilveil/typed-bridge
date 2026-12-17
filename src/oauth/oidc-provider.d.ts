@@ -77,6 +77,8 @@ declare module 'oidc-provider' {
 
     export default class Provider {
         constructor(issuer: string, configuration: Record<string, unknown>)
+        // The request being handled, for code the engine passes no context to, such as the adapter
+        static readonly ctx: KoaContextWithOIDC | undefined
         readonly issuer: string
         proxy: boolean
         callback(): (req: IncomingMessage, res: ServerResponse) => void

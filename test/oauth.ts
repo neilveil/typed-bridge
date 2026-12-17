@@ -623,12 +623,13 @@ const exchangeCode = (app: TestApp, client: Registered, signedIn: SignIn, header
         headers
     )
 
-const refresh = (app: TestApp, client: Registered, refreshToken: string, resource?: string) =>
+const refresh = (app: TestApp, client: Registered, refreshToken: string, resource?: string, scope?: string) =>
     tokenRequest(app, {
         grant_type: 'refresh_token',
         refresh_token: refreshToken,
         client_id: client.client_id,
-        ...(resource && { resource })
+        ...(resource && { resource }),
+        ...(scope !== undefined && { scope })
     })
 
 // A valid DPoP proof (RFC 9449) for one token request, signed with a key made for it
@@ -1581,6 +1582,29 @@ async function main() {
             }
         })
 
+        // Some clients keep what they asked for, not what they were granted, and send it on every refresh
+        await test('a client that repeats the scopes of its sign-in on a refresh gets a token that works', async () => {
+            const client = await register(app)
+            for (const [scope, prompt] of [
+                ['mcp'],
+                ['openid'],
+                ['openid mcp'],
+                ['admin'],
+                ['admin mcp'],
+                ['offline_access'],
+                ['offline_access mcp'],
+                ['offline_access mcp', 'consent']
+            ]) {
+                const signedIn = await signIn(app, new Browser(), client, 'alice', { scope, prompt })
+                let tokens = await exchangeCode(app, client, signedIn)
+                for (const turn of ['first', 'second']) {
+                    tokens = await refresh(app, client, tokens.body.refresh_token, app.mcpUrl, scope)
+                    const { status } = await whoami(app.mcpUrl, tokens.body.access_token)
+                    assert(status === 200, `${scope}, ${turn} refresh: ${status} with ${JSON.stringify(tokens.body)}`)
+                }
+            }
+        })
+
         await test('with several scopes configured: none asked for grants them all, one asked for grants one', async () => {
             const scopedApp = await startApp({ scopes: ['read', 'write'] })
             try {
@@ -1599,6 +1623,20 @@ async function main() {
                     const { status } = await whoami(scopedApp.mcpUrl, tokens.body.access_token)
                     assert(status === access, `Asked for ${scope}, and the endpoint answered ${status}`)
                 }
+
+                // RFC 6749 section 6: a refresh can ask for less than was granted, never for more
+                const signedIn = await signIn(scopedApp, new Browser(), client, 'alice', { scope: 'read' })
+                const granted = await exchangeCode(scopedApp, client, signedIn)
+                const more = await refresh(scopedApp, client, granted.body.refresh_token, undefined, 'read write')
+                assert(more.body.error === 'invalid_scope', `Asked for more: ${JSON.stringify(more.body)}`)
+
+                const all = await exchangeCode(
+                    scopedApp,
+                    client,
+                    await signIn(scopedApp, new Browser(), client, 'alice', { scope: null })
+                )
+                const less = await refresh(scopedApp, client, all.body.refresh_token, undefined, 'read')
+                assert(less.body.scope === 'read', `Asked for less: ${JSON.stringify(less.body)}`)
             } finally {
                 scopedApp.close()
             }

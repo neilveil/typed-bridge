@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { OAuthMetadata } from '@modelcontextprotocol/server'
-import Provider, { ClientMetadata, errors, KoaContextWithOIDC } from 'oidc-provider'
+import Provider, { Adapter, AdapterPayload, ClientMetadata, errors, KoaContextWithOIDC } from 'oidc-provider'
 import { config } from '../config'
 import { labelOfResource, MCPResource } from '../mcp/auth'
 import { storeAdapter } from './adapter'
@@ -44,7 +44,7 @@ export function createEngine(settings: EngineSettings): Provider {
     const testFetch = clientMetadataTestFetch()
 
     const provider = new Provider(settings.issuer, {
-        adapter: storeAdapter(settings.store),
+        adapter: engineAdapter(settings),
         // Only ID tokens are signed, and MCP clients don't ask for them. Never the engine's
         // public development keys.
         jwks: settings.jwks ?? generateSigningKeys(),
@@ -190,6 +190,29 @@ export function createEngine(settings: EngineSettings): Provider {
     })
 
     return provider
+}
+
+// The store, plus the one thing the engine has no option for. A refresh may only name scopes its
+// sign-in granted (RFC 6749 section 6), and some clients repeat what they asked for instead: 'openid',
+// say, which opens nothing here, or a scope nobody knows. Only the configured ones count, and a refresh
+// that names none gets what was granted. This is the place for it, because the engine reads the
+// refresh token right before it checks the scopes, and lets an adapter at the request.
+function engineAdapter({ store, scopes }: EngineSettings): new (model: string) => Adapter {
+    return class EngineAdapter extends storeAdapter(store) {
+        constructor(private readonly modelName: string) {
+            super(modelName)
+        }
+
+        async find(id: string): Promise<AdapterPayload | undefined> {
+            const params = this.modelName === 'RefreshToken' ? Provider.ctx?.oidc.params : undefined
+            if (params?.scope) {
+                const known = params.scope.split(' ').filter(scope => scopes.includes(scope))
+                params.scope = known.join(' ') || undefined
+            }
+
+            return super.find(id)
+        }
+    }
 }
 
 // What the engine's errors carry. A failed download keeps the reason in `cause.cause`.
