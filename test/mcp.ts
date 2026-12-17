@@ -20,7 +20,7 @@ import { gzipSync } from 'node:zlib'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { AuthInfo, OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server'
 import { z } from 'zod'
-import { createBridge } from '../src/bridge'
+import { createBridge, CreateBridgeOptions } from '../src/bridge'
 import { config } from '../src/config'
 import { BridgeError } from '../src/error'
 import { MCPOptions, mountMCP } from '../src/mcp'
@@ -54,13 +54,14 @@ type MCPResponse = {
     body?: {
         result?: {
             tools?: ListedTool[]
-            serverInfo?: { name?: string; version?: string; title?: string }
+            serverInfo?: { name?: string; version?: string; title?: string; icons?: unknown[] }
             instructions?: string
             supportedVersions?: string[]
             resultType?: string
             content?: { type: string; text: string }[]
             structuredContent?: Record<string, unknown>
             isError?: boolean
+            cacheScope?: string
             _meta?: Record<string, { name?: string; version?: string; title?: string }>
         }
         error?: { code: number; message: string }
@@ -651,11 +652,15 @@ async function main() {
 
     await runDenialTests()
 
+    await runSurfaceTests()
+
     await runResultTests()
 
     await runIdentityTests()
 
     await runMountTests()
+
+    await runOptionTests()
 
     await runResourceServerTests()
 
@@ -821,6 +826,19 @@ async function main() {
     await test('a request from an Origin outside allowedOrigins gets 403', async () => {
         const response = await mcpPost(guardedUrl, listTools, { origin: 'https://evil.example.com' })
         assert(response.status === 403, `Expected 403, got ${response.status}`)
+    })
+
+    // A desktop app's pages can have a random host under a scheme of their own
+    await test('allowedOrigins takes a whole scheme, and nothing outside it', async () => {
+        const { server, url } = await startMCPServer({ allowedOrigins: ['vscode-webview://*'] })
+        try {
+            const webview = await mcpPost(url, listTools, { origin: 'vscode-webview://1f2e3d' })
+            const website = await mcpPost(url, listTools, { origin: 'https://1f2e3d' })
+            assert(webview.status === 200, `The scheme's own origin: expected 200, got ${webview.status}`)
+            assert(website.status === 403, `Another scheme: expected 403, got ${website.status}`)
+        } finally {
+            server.close()
+        }
     })
 
     await test('a request whose Host is outside allowedHosts gets 403', async () => {
@@ -1177,16 +1195,18 @@ async function runSafetyAndSchemaTests() {
     })
 
     await test('a name that two entries on one surface share, or a reserved one, still stops startup', () => {
-        const visible = defineEntry({ llm: false, res: z.string(), handler: async () => '' })
+        for (const hiddenFrom of ['llm', 'mcp']) {
+            const visible = defineEntry({ [hiddenFrom]: false, res: z.string(), handler: async () => '' })
 
-        for (const names of [['badge.fetch', 'badge_fetch'], ['tool.search']]) {
-            let message = ''
-            try {
-                defineBridge(Object.fromEntries(names.map(name => [name, visible])))
-            } catch (error: unknown) {
-                message = String(error)
+            for (const names of [['badge.fetch', 'badge_fetch'], ['tool.search']]) {
+                let message = ''
+                try {
+                    defineBridge(Object.fromEntries(names.map(name => [name, visible])))
+                } catch (error: unknown) {
+                    message = String(error)
+                }
+                assert(message.includes(names[0]), `${hiddenFrom}: false: no error naming ${names[0]}: "${message}"`)
             }
-            assert(message.includes(names[0]), `Expected an error naming ${names[0]}, got "${message}"`)
         }
     })
 
@@ -1224,11 +1244,21 @@ async function runSafetyAndSchemaTests() {
             `A key the variants disagree on: ${JSON.stringify(save.properties.op)}`
         )
         assert(isDeepStrictEqual(save.properties.to, { type: 'string' }), 'A nested union lost its fields')
+
+        const variant = z.object({ id: z.string() })
+        const agreed = toToolInputSchema(z.union([variant, variant.extend({ note: z.string() })])) as ListedSchema
+        assert(
+            isDeepStrictEqual(agreed.properties.id, { type: 'string' }),
+            `A key the variants agree on: ${JSON.stringify(agreed.properties.id)}`
+        )
     })
 
-    await test('a nullable or intersected args root is listed with its fields, not as a no-args tool', () => {
+    await test('a nullable, reused or intersected args root is listed with its fields, not as a no-args tool', () => {
         const nullable = toToolInputSchema(rootEntries['note.add'].args) as ListedSchema
         assert(isDeepStrictEqual(nullable.required, ['text']), `nullable: got ${JSON.stringify(nullable)}`)
+
+        const reused = toToolInputSchema(rootEntries['user.save'].args) as ListedSchema
+        assert(isDeepStrictEqual(reused.required, ['name']), `a $ref: got ${JSON.stringify(reused)}`)
 
         const intersected = toToolInputSchema(rootEntries['page.list'].args) as ListedSchema
         assert(
@@ -1290,12 +1320,19 @@ async function runSafetyAndSchemaTests() {
     })
 
     await test('a z.date() arg accepts an ISO string, nested in an array too', async () => {
+        const reminders = [
+            '2026-02-28T09:00:00.000Z',
+            '2026-02-27',
+            // Models write both: the user's own offset, and no offset at all
+            '2026-02-26T09:00:00+05:30',
+            '2026-02-25T09:00:00'
+        ]
         const result = (await handleToolCall(shapeBridge, shapeEntries, {
             name: 'event.schedule',
-            arguments: { at: '2026-03-01T10:00:00Z', reminders: ['2026-02-28T09:00:00.000Z', '2026-02-27'] }
+            arguments: { at: '2026-03-01T10:00:00Z', reminders }
         })) as { year: number; reminderCount: number }
         assert(result.year === 2026, `Expected year 2026, got ${result.year}`)
-        assert(result.reminderCount === 2, `Expected 2 reminders, got ${result.reminderCount}`)
+        assert(result.reminderCount === 4, `Expected 4 reminders, got ${result.reminderCount}`)
     })
 
     await test('a z.date() arg accepts an ISO string inside a union', async () => {
@@ -1352,14 +1389,12 @@ async function runSafetyAndSchemaTests() {
     })
 
     await test('a z.date() arg still rejects a string that is not an ISO date', async () => {
-        await expectReject(
-            () =>
-                handleToolCall(shapeBridge, shapeEntries, {
-                    name: 'event.schedule',
-                    arguments: { at: 'next tuesday' }
-                }),
-            'at: '
-        )
+        // JavaScript reads the second as 4 March, and the third as 2 March
+        for (const at of ['next tuesday', '03/04/2026', '2026-02-30'])
+            await expectReject(
+                () => handleToolCall(shapeBridge, shapeEntries, { name: 'event.schedule', arguments: { at } }),
+                'at: '
+            )
     })
 
     await test('an unhandled throw becomes "Internal server error" with status 500', async () => {
@@ -1491,6 +1526,9 @@ async function runErrorTests() {
                 assert(text.endsWith('; and 4980 more'), `Expected "; and 4980 more", got "…${text.slice(-40)}"`)
                 assert(text.length < 2048, `Expected under 2 KB, got ${text.length} characters`)
             }
+
+            const allListed = (await callLLM('bulk.save', { rows: Array(20).fill('x') })).message
+            assert(allListed.includes('rows/19: ') && !allListed.includes(' more'), `Got "…${allListed.slice(-60)}"`)
         })
 
         // The key is part of every item's path, so 20 issues repeated it 20 times
@@ -1548,6 +1586,19 @@ async function runErrorTests() {
 
             const { result: invalid } = await captureErrors(() => callLLM('bulk.save', { rows: 'x' }))
             assert(invalid.cause instanceof z.ZodError, `Expected the ZodError, got ${String(invalid.cause)}`)
+        })
+
+        await test('tbConfig.logs.error = false silences tool calls too', async () => {
+            config.logs.error = false
+            try {
+                const { logs } = await captureErrors(async () => {
+                    await callMCP('db.fail', {})
+                    await callMCP('bulk.save', { rows: ['x'] })
+                })
+                assert(logs.length === 0, `Logged ${JSON.stringify(logs)}`)
+            } finally {
+                config.logs.error = true
+            }
         })
 
         await test('a bad argument on a tool call leaves one log line, as on HTTP', async () => {
@@ -1620,19 +1671,19 @@ async function runErrorTests() {
     // Only the body parser's own errors are about the body. An app's error reaching the same
     // handler, status or not, belongs to the app's error handler.
     await test("an error from the app's own middleware is not answered as a bad body", async () => {
-        const app = express()
-        app.use((_req, _res, next) =>
-            next(Object.assign(new Error('Key expired'), { status: 401, type: 'auth_error' }))
-        )
-        mountMCP(app, errorBridge, errorEntries)
-        app.use(((error, _req, res, _next) => res.status(error.status).send('app')) as express.ErrorRequestHandler)
+        for (const appError of [{ status: 401, type: 'auth_error' }, { status: 400 }]) {
+            const app = express()
+            app.use((_req, _res, next) => next(Object.assign(new Error('Key expired'), appError)))
+            mountMCP(app, errorBridge, errorEntries)
+            app.use(((error, _req, res, _next) => res.status(error.status).send('app')) as express.ErrorRequestHandler)
 
-        const { server: appServer, origin: appOrigin } = await listen(app)
-        try {
-            const response = await postRaw(`${appOrigin}/mcp`, '{}')
-            assert(response.status === 401 && response.text === 'app', `Got ${response.status} ${response.text}`)
-        } finally {
-            appServer.close()
+            const { server: appServer, origin: appOrigin } = await listen(app)
+            try {
+                const { status, text } = await postRaw(`${appOrigin}/mcp`, '{}')
+                assert(status === appError.status && text === 'app', `Got ${status} ${text}`)
+            } finally {
+                appServer.close()
+            }
         }
     })
 }
@@ -1705,11 +1756,11 @@ async function runDenialTests() {
     // An auth middleware often wraps everything in try/catch, which also catches the denial on a
     // tool surface. As on HTTP, the first answer stands and the handler never runs.
     await test("a denial the middleware's own try/catch swallows still blocks, with its status", async () => {
-        let handlerRuns = 0
+        let runCount = 0
         const entry = defineEntry({
             res: z.object({ ok: z.boolean() }),
             handler: async () => {
-                handlerRuns++
+                runCount++
                 return { ok: true }
             }
         })
@@ -1739,7 +1790,230 @@ async function runDenialTests() {
                 `${name}: ${error.status} ${error.message}`
             )
         }
-        assert(handlerRuns === 0, `The handler ran ${handlerRuns} times`)
+        assert(runCount === 0, `The handler ran ${runCount} times`)
+    })
+
+    // On HTTP this one goes out as a 200, but a model would read that as the result
+    await test('an answer without a status refuses a tool call with a 403', async () => {
+        const plainEntries = { 'plain.answer': defineEntry({ res: z.string(), handler: async () => 'ran' }) }
+        createMiddleware('plain.answer', async (_req, res) => void res.json({ reason: 'closed' }))
+
+        const error = (await rejectionOf(() =>
+            handleToolCall(defineBridge(plainEntries), plainEntries, { name: 'plain.answer', arguments: {} })
+        )) as BridgeError
+        assert(error.status === 403 && error.message === '{"reason":"closed"}', `${error.status} ${error.message}`)
+    })
+}
+
+// --- The middleware chain and visibility, whichever surface a call comes from ---
+
+// Every handler that ran below, and the context it got
+const handlerRuns: { name: string; context: any }[] = []
+
+const recordingEntry = (name: string, flags: { llm?: boolean } = {}) =>
+    defineEntry({
+        description: `Records a run of ${name}`,
+        args: z.object({}),
+        res: z.object({ ok: z.boolean() }),
+        ...flags,
+        handler: async (_args, context: any) => {
+            handlerRuns.push({ name, context })
+            return { ok: true }
+        }
+    })
+
+const surfaceEntries = {
+    ...Object.fromEntries(
+        ['chain.edit', 'chain.editAll', 'superchain.edit', 'chainXedit', 'request.seen', 'a.deep.nested.name'].map(
+            name => [name, recordingEntry(name)]
+        )
+    ),
+    'private.sync': recordingEntry('private.sync', { llm: false }),
+    // What a database driver or an HTTP client throws: its own status, a list that only looks like
+    // Zod's, and a text nobody should see
+    'library.fail': defineEntry({
+        args: z.object({}),
+        res: z.object({}),
+        handler: async () => {
+            throw Object.assign(new Error(DRIVER_ERROR.message), { status: 418, issues: ['SSL off'] })
+        }
+    })
+}
+
+async function runSurfaceTests() {
+    console.log('\n--- Middleware order, patterns and visibility ---\n')
+
+    const surfaceBridge = defineBridge(surfaceEntries)
+    const { server, origin } = await startBridgeServer(surfaceBridge, surfaceEntries, true)
+    const callLLM = (name: string, options: Parameters<typeof handleToolCall>[3] = {}) =>
+        handleToolCall(surfaceBridge, surfaceEntries, { name, arguments: {} }, options)
+    const callEverywhere: Record<string, (name: string) => Promise<unknown>> = {
+        HTTP: name => postRaw(`${origin}/bridge/${name}`, '{}'),
+        MCP: name => callTool(`${origin}/bridge/mcp`, name),
+        LLM: name => callLLM(name)
+    }
+
+    // The specific one is registered first, so only sorting can make it run last
+    const order: string[] = []
+    createMiddleware('chain.edit', async () => {
+        order.push('specific')
+        return { context: { role: 'editor', canEdit: true } }
+    })
+    createMiddleware('chain.*', async () => {
+        order.push('broad')
+        return { context: { role: 'member', team: 'acme' } }
+    })
+
+    const contextOf = async (surface: string, name: string) => {
+        handlerRuns.length = 0
+        await callEverywhere[surface](name)
+        assert(handlerRuns[0]?.name === name, `${surface}: ${name} did not run`)
+        const { role, team, canEdit } = handlerRuns[0].context
+        return { role, team, canEdit }
+    }
+
+    try {
+        await test('a broad middleware runs before a specific one, which wins a key they share', async () => {
+            for (const surface of Object.keys(callEverywhere)) {
+                order.length = 0
+                const context = await contextOf(surface, 'chain.edit')
+                assert(order.join() === 'broad,specific', `${surface}: ran ${order.join()}`)
+                assert(
+                    isDeepStrictEqual(context, { role: 'editor', team: 'acme', canEdit: true }),
+                    `${surface}: got ${JSON.stringify(context)}`
+                )
+            }
+        })
+
+        // A pattern that also matched a longer name would hand one entry the rights of another
+        await test('a pattern matches a whole entry name, and its dot only a dot', async () => {
+            const none = { role: undefined, team: undefined, canEdit: undefined }
+            for (const [name, expected] of [
+                ['chain.editAll', { role: 'member', team: 'acme', canEdit: undefined }],
+                ['superchain.edit', none],
+                ['chainXedit', none]
+            ] as const) {
+                const context = await contextOf('LLM', name)
+                assert(isDeepStrictEqual(context, expected), `${name}: got ${JSON.stringify(context)}`)
+            }
+        })
+
+        await test("a library error's own status and text stay private on every surface", async () => {
+            const { result: answers } = await captureErrors(async () => {
+                const http = await postRaw(`${origin}/bridge/library.fail`, '{}')
+                const llm = (await rejectionOf(() => callLLM('library.fail'))) as BridgeError
+                return {
+                    HTTP: { status: http.status, error: JSON.parse(http.text).error },
+                    MCP: toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'library_fail')),
+                    LLM: { status: llm.status, error: llm.message }
+                }
+            })
+            for (const [surface, { status, error }] of Object.entries(answers))
+                assert(status === 500 && error === 'Internal server error', `${surface}: got ${status} ${error}`)
+        })
+
+        await test('a middleware gets the real request on MCP, and get() ignores case without one', async () => {
+            const seen: unknown[] = []
+            createMiddleware('request.seen', async req => {
+                seen.push([req.method, req.get('X-Tenant'), req.get('Referrer')])
+            })
+
+            await mcpPost(
+                `${origin}/bridge/mcp`,
+                { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'request_seen', arguments: {} } },
+                { 'x-tenant': 'acme', referer: 'https://app.example.com/' }
+            )
+            // An LLM loop has no request of its own, only the headers it was given
+            await callLLM('request.seen', { headers: { 'x-tenant': 'globex', referer: 'https://app.example.com/' } })
+
+            assert(
+                isDeepStrictEqual(seen, [
+                    ['POST', 'acme', 'https://app.example.com/'],
+                    [undefined, 'globex', 'https://app.example.com/']
+                ]),
+                `Got ${JSON.stringify(seen)}`
+            )
+        })
+
+        await test('a middleware may set cookies, headers and locals on a tool call, which answers nothing', async () => {
+            createMiddleware('a.deep.*', async (_req, res) => {
+                res.locals.seen = true
+                res.cookie('session', 'renewed').clearCookie('old').set('x-a', '1').header('x-b', '2')
+                res.setHeader('x-c', '3')
+            })
+            handlerRuns.length = 0
+            await callLLM('a.deep.nested.name')
+            assert(handlerRuns.length === 1, 'The call was refused')
+        })
+
+        await test('every dot of a nested entry name is replaced, and the tool is callable by that name', async () => {
+            const names = (getTools(surfaceEntries, { format: 'json-schema' }) as { name: string }[]).map(t => t.name)
+            assert(names.includes('a_deep_nested_name'), `Listed ${names.join(', ')}`)
+            handlerRuns.length = 0
+            await callLLM('a_deep_nested_name')
+            assert(handlerRuns[0]?.name === 'a.deep.nested.name', 'Not callable by its wire name')
+        })
+
+        await test('llm: false hides an entry from every LLM tool, by either name, but not from MCP', async () => {
+            const listed = JSON.stringify(getTools(surfaceEntries))
+            assert(!listed.includes('private_sync'), 'Listed for an LLM')
+
+            const metaCall = (name: string, args: Record<string, unknown>) =>
+                handleToolCall(surfaceBridge, surfaceEntries, { name, arguments: args }, onDemand)
+            const found = await metaCall('tool_search', { query: 'private sync' })
+            assert(!JSON.stringify(found).includes('private_sync'), `Found: ${JSON.stringify(found)}`)
+
+            handlerRuns.length = 0
+            for (const name of ['private.sync', 'private_sync'])
+                for (const call of [
+                    () => callLLM(name),
+                    () => metaCall('tool_describe', { name }),
+                    () => metaCall('tool_use', { name, arguments: {} })
+                ])
+                    await expectReject(call, `Tool not found: ${name}`)
+            assert(handlerRuns.length === 0, 'A hidden entry ran')
+
+            await callTool(`${origin}/bridge/mcp`, 'private_sync')
+            assert(handlerRuns.length === 1, 'Hidden from MCP too')
+        })
+    } finally {
+        server.close()
+    }
+
+    await test('on MCP, a missing tool named inside tool_use is a tool error the model can read', async () => {
+        const { server: onDemandServer, url } = await startMCPServer({ toolMode: 'on_demand' }, surfaceEntries)
+        try {
+            const missing = await callTool(url, 'tool_use', { name: 'nope' })
+            assert(missing.body?.result?.isError === true, `Got ${JSON.stringify(missing.body)}`)
+            assert(
+                isDeepStrictEqual(toolErrorOf(missing), { error: 'Tool not found: nope', status: 404 }),
+                `Got ${JSON.stringify(toolErrorOf(missing))}`
+            )
+        } finally {
+            onDemandServer.close()
+        }
+    })
+
+    // A client may run a read-only tool without asking, and tool_use can run any write
+    await test('only the discovery tools that read are listed as read-only', async () => {
+        const { server: onDemandServer, url } = await startMCPServer({ toolMode: 'on_demand' }, surfaceEntries)
+        try {
+            const response = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+            const readOnlyHints = (response.body?.result?.tools ?? []).map(tool => [
+                tool.name,
+                tool.annotations?.readOnlyHint
+            ])
+            assert(
+                isDeepStrictEqual(readOnlyHints, [
+                    ['tool_search', true],
+                    ['tool_describe', true],
+                    ['tool_use', false]
+                ]),
+                `Got ${JSON.stringify(readOnlyHints)}`
+            )
+        } finally {
+            onDemandServer.close()
+        }
     })
 }
 
@@ -1963,6 +2237,12 @@ async function runReturnedResultTests() {
         await test('a field res does not declare is stripped, on a direct call and through tool_use', async () => {
             for (const { json } of await callBothWays('account_get'))
                 assert(isDeepStrictEqual(json, { id: 1 }), `Got ${JSON.stringify(json)}`)
+        })
+
+        // Only MCP promises a client the shape of `res`
+        await test("an LLM loop gets the handler's result as it is", async () => {
+            const result = await handleToolCall(accountBridge, accountEntries, { name: 'account_get' })
+            assert(isDeepStrictEqual(result, accountRow), `Got ${JSON.stringify(result)}`)
         })
 
         await test('a stripped field does not count towards the output cap', async () => {
@@ -2448,6 +2728,95 @@ async function runMountTests() {
     })
 }
 
+async function runOptionTests() {
+    console.log('\n--- createBridge options ---\n')
+
+    const toolNames = async (url: string) =>
+        (await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).body?.result?.tools?.map(t => t.name)
+
+    await test("mcp: '/path' is served there, not under the bridge path", async () => {
+        for (const path of ['/agents/mcp', '/agents/mcp/']) {
+            const { server, origin } = await startBridgeServer(identityBridge, identityEntries, path)
+            try {
+                const names = await toolNames(`${origin}/agents/mcp`)
+                assert(names?.length === 2, `${path}: listed ${names}`)
+                const { status, text } = await postRaw(`${origin}/agents/mcp`, '{"jsonrpc":')
+                assert(status === 400 && text.includes('-32700'), `${path}: a bad body got ${status} ${text}`)
+                const underBridge = await postRaw(`${origin}/bridge/agents/mcp`, '{}')
+                assert(underBridge.status === 404, `${path}: also under the bridge path: ${underBridge.status}`)
+            } finally {
+                server.close()
+            }
+        }
+    })
+
+    await test("4.x's toolMode option works in every form of mcp, and mcp.toolMode wins over it", async () => {
+        const forms: [boolean | string | MCPOptions, string, string][] = [
+            [true, '/bridge/mcp', 'tool_search'],
+            ['/agents', '/agents', 'tool_search'],
+            [{}, '/bridge/mcp', 'tool_search'],
+            [{ toolMode: 'attach_all' }, '/bridge/mcp', 'identity_whoami']
+        ]
+        for (const [mcp, path, expected] of forms) {
+            const { server, origin } = await startBridgeServer(identityBridge, identityEntries, mcp, {
+                toolMode: 'on_demand'
+            })
+            try {
+                const names = await toolNames(`${origin}${path}`)
+                assert(names?.[0] === expected, `${JSON.stringify(mcp)}: listed ${names}`)
+            } finally {
+                server.close()
+            }
+        }
+    })
+
+    await test("the cors option applies, and keeps the app's exposed headers next to ours", async () => {
+        for (const exposedHeaders of [['X-Total', 'X-Page'], 'X-Total,X-Page']) {
+            const { server, origin } = await startBridgeServer(identityBridge, identityEntries, true, {
+                cors: { origin: 'https://app.example.com', exposedHeaders }
+            })
+            try {
+                const { headers: answered } = await fetch(`${origin}/bridge/health`)
+                const allowed = answered.get('access-control-allow-origin')
+                assert(allowed === 'https://app.example.com', `Allowed ${allowed}`)
+                const exposed = answered.get('access-control-expose-headers')
+                assert(exposed === 'X-Total,X-Page,WWW-Authenticate,Mcp-Protocol-Version', `Exposed ${exposed}`)
+            } finally {
+                server.close()
+            }
+        }
+    })
+
+    await test("an entry whose name starts like the MCP path gets HTTP's answer to a bad body", async () => {
+        const { server, origin } = await startBridgeServer(identityBridge, identityEntries, true)
+        try {
+            const { status, text } = await postRaw(`${origin}/bridge/mcpServers.list`, '{"rows":')
+            assert(status === 400 && text === '{"error":"Can not parse request!"}', `Got ${status} ${text}`)
+        } finally {
+            server.close()
+        }
+    })
+
+    // The list depends on nothing but the app, yet it is fetched with one caller's credentials
+    await test('only the client itself may cache tools/list, and icons reach serverInfo', async () => {
+        const icons = [{ src: 'https://app.example.com/icon.png' }]
+        const { server, url } = await startMCPServer({ icons }, identityEntries)
+        try {
+            const listed = await mcpPost(
+                url,
+                { jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: MODERN_ENVELOPE } },
+                { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/list' }
+            )
+            assert(listed.body?.result?.cacheScope === 'private', `Got ${JSON.stringify(listed.body).slice(0, 200)}`)
+
+            const { serverInfo } = (await mcpPost(url, INITIALIZE)).body?.result ?? {}
+            assert(isDeepStrictEqual(serverInfo?.icons, icons), `Got ${JSON.stringify(serverInfo)}`)
+        } finally {
+            server.close()
+        }
+    })
+}
+
 const metadataUrlOf = (resourcePath: string) => `${PUBLIC_URL}/.well-known/oauth-protected-resource${resourcePath}`
 
 async function runResourceServerTests() {
@@ -2663,15 +3032,177 @@ async function runResourceServerTests() {
         }
     })
 
-    await test('a publicUrl with a path is refused at startup', () => {
-        const app = express()
-        let message = ''
-        try {
-            mountMCP(app, identityBridge, identityEntries, { auth: stubAuth({ publicUrl: `${PUBLIC_URL}/api` }) })
-        } catch (error: unknown) {
-            message = (error as Error).message
+    await test('a publicUrl with a path, a query or a hash is refused at startup', () => {
+        for (const suffix of ['/api', '/?tenant=1', '/#top']) {
+            const app = express()
+            let message = ''
+            try {
+                mountMCP(app, identityBridge, identityEntries, { auth: stubAuth({ publicUrl: PUBLIC_URL + suffix }) })
+            } catch (error: unknown) {
+                message = (error as Error).message
+            }
+            assert(message.includes('must be an origin'), `${suffix}: expected a startup error, got "${message}"`)
         }
-        assert(message.includes('must be an origin'), `Expected a startup error, got "${message}"`)
+    })
+
+    await test('a publicUrl that ends in a slash names the same resource as one that does not', async () => {
+        const { server, url } = await startMCPServer({ auth: stubAuth({ publicUrl: `${PUBLIC_URL}/` }) })
+        try {
+            const challenge = (await fetch(url, { method: 'POST' })).headers.get('www-authenticate') || ''
+            assert(challenge.includes(`resource_metadata="${metadataUrlOf('/mcp')}"`), `Challenge: ${challenge}`)
+
+            const metadata = await fetch(`${new URL(url).origin}/.well-known/oauth-protected-resource/mcp`)
+            const { resource } = (await metadata.json()) as { resource: string }
+            assert(resource === `${PUBLIC_URL}/mcp`, `resource is ${resource}`)
+        } finally {
+            server.close()
+        }
+    })
+
+    await runGateTests()
+}
+
+async function runGateTests() {
+    const callWhoami = async (url: string, name: string, args: object, extraHeaders: Record<string, string>) => {
+        seenContexts.length = 0
+        const params = { name, arguments: args }
+        const response = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'tools/call', params }, extraHeaders)
+        return { response, auth: seenContexts.at(-1)?.auth }
+    }
+
+    await test('the Host and Origin checks also guard an endpoint with sign-in, labels included', async () => {
+        const { server, url } = await startMCPServer(
+            { auth: stubAuth(), allowedHosts: ['127.0.0.1'], allowedOrigins: ['https://app.example.com'] },
+            identityEntries
+        )
+        try {
+            for (const path of ['', '/work']) {
+                const foreignHost = await postWithHost(`${url}${path}`, 'attacker.example.com', INITIALIZE)
+                assert(foreignHost === 403, `/mcp${path}: a foreign Host got ${foreignHost}`)
+                const foreignOrigin = await mcpPost(`${url}${path}`, INITIALIZE, { origin: 'https://evil.example.com' })
+                assert(foreignOrigin.status === 403, `/mcp${path}: a foreign Origin got ${foreignOrigin.status}`)
+                const ours = await mcpPost(`${url}${path}`, INITIALIZE, { origin: 'https://app.example.com' })
+                assert(ours.status === 401, `/mcp${path}: our own Origin got ${ours.status}`)
+            }
+        } finally {
+            server.close()
+        }
+    })
+
+    // A client answers a 401 by throwing its tokens away, so an outage would sign everyone out
+    await test('a token store that is down is a 500 without a challenge, and is logged', async () => {
+        const { server, url } = await startMCPServer(
+            {
+                auth: stubAuth({
+                    verifyAccessToken: async () => {
+                        throw DRIVER_ERROR
+                    }
+                })
+            },
+            identityEntries
+        )
+        try {
+            const { result, logs } = await captureErrors(async () => {
+                const response = await fetch(url, { method: 'POST', headers: { authorization: 'Bearer plain' } })
+                return { status: response.status, headers: response.headers, text: await response.text() }
+            })
+            assert(result.status === 500, `Expected 500, got ${result.status}`)
+            assert(!result.headers.has('www-authenticate'), 'A challenge on a 500')
+            assert(!result.text.includes('postgres'), `The error leaked: ${result.text}`)
+            assert(logs.length === 1 && logs[0].includes(DRIVER_ERROR.message), `Logged ${JSON.stringify(logs)}`)
+
+            // A missing or wrong token is the client's everyday answer, not a fault
+            const { logs: refusalLogs } = await captureErrors(() => mcpPost(url, INITIALIZE, { authorization: '' }))
+            assert(refusalLogs.length === 0, `Logged a plain 401: ${refusalLogs}`)
+        } finally {
+            server.close()
+        }
+    })
+
+    await test('context.auth holds only what the gate checked', async () => {
+        const staticCallers: Record<string, { subject: string; scopes?: string[] }> = {
+            reader: { subject: 'report-bot', scopes: ['read'] },
+            nobody: { subject: '' }
+        }
+        const { server, url } = await startMCPServer(
+            {
+                auth: stubAuth({
+                    // A verifier that passes the token's own claims along
+                    verifyAccessToken: async () =>
+                        stubToken(`${PUBLIC_URL}/mcp/work`, {
+                            extra: { subject: 'alice', via: 'static', label: 'personal' }
+                        }),
+                    verifyStaticToken: async req => staticCallers[String(req.headers['x-api-key'])] ?? null
+                })
+            },
+            identityEntries
+        )
+        try {
+            const reader = await callWhoami(url, 'identity_whoami', {}, { 'x-api-key': 'reader', authorization: '' })
+            assert(
+                isDeepStrictEqual(reader.auth, { via: 'static', subject: 'report-bot', scopes: ['read'] }),
+                `A key with scopes of its own: ${JSON.stringify(reader.auth)}`
+            )
+
+            const nobody = await callWhoami(url, 'identity_whoami', {}, { 'x-api-key': 'nobody', authorization: '' })
+            assert(nobody.response.status === 401, `A key that names nobody: ${nobody.response.status}`)
+
+            const { auth } = await callWhoami(`${url}/work`, 'identity_whoami', {}, { authorization: 'Bearer x' })
+            assert(auth?.via === 'oauth' && auth.label === 'work', `The token's own claims: ${JSON.stringify(auth)}`)
+        } finally {
+            server.close()
+        }
+    })
+
+    await test('tool_use runs the entry as the caller the gate let in', async () => {
+        const { server, url } = await startMCPServer({ auth: stubAuth(), toolMode: 'on_demand' }, identityEntries)
+        try {
+            const { auth } = await callWhoami(
+                `${url}/work`,
+                'tool_use',
+                { name: 'identity_whoami', arguments: {} },
+                { authorization: 'Bearer work' }
+            )
+            assert(auth?.subject === 'alice' && auth.label === 'work', `Ran as ${JSON.stringify(auth)}`)
+        } finally {
+            server.close()
+        }
+    })
+
+    await test("a client in a web page can read each resource's metadata, which names the server", async () => {
+        for (const [options, expectedName] of [
+            [{ name: 'acme', title: 'Acme' }, 'Acme'],
+            [{ name: 'acme' }, 'acme'],
+            [{}, undefined]
+        ] as const) {
+            const { server, url } = await startMCPServer({ ...options, auth: stubAuth() }, identityEntries)
+            try {
+                for (const path of ['/mcp', '/mcp/work']) {
+                    const metadataUrl = `${new URL(url).origin}/.well-known/oauth-protected-resource${path}`
+                    const preflight = await fetch(metadataUrl, {
+                        method: 'OPTIONS',
+                        headers: {
+                            origin: 'http://localhost:6274',
+                            'access-control-request-method': 'GET',
+                            'access-control-request-headers': 'mcp-protocol-version'
+                        }
+                    })
+                    assert(
+                        preflight.status === 204 &&
+                            preflight.headers.get('access-control-allow-origin') === '*' &&
+                            preflight.headers.get('access-control-allow-headers') === 'mcp-protocol-version',
+                        `${path}: preflight ${preflight.status} ${JSON.stringify([...preflight.headers])}`
+                    )
+
+                    const { resource_name: name } = (await (await fetch(metadataUrl)).json()) as {
+                        resource_name?: string
+                    }
+                    assert(name === expectedName, `${path}: resource_name ${name}, expected ${expectedName}`)
+                }
+            } finally {
+                server.close()
+            }
+        }
     })
 }
 
@@ -2713,12 +3244,13 @@ function toolErrorOf(response: MCPResponse): { error?: string; status?: number }
 async function startBridgeServer(
     testBridge: ReturnType<typeof defineBridge>,
     testEntries: Parameters<typeof defineBridge>[0],
-    mcp?: boolean | MCPOptions
+    mcp?: CreateBridgeOptions['mcp'],
+    options: Pick<CreateBridgeOptions, 'toolMode' | 'cors'> = {}
 ): Promise<{ server: Server; origin: string }> {
     config.logs.request = false
     config.logs.response = false
 
-    const { server } = createBridge(testBridge, 0, '/bridge', { entries: testEntries, mcp })
+    const { server } = createBridge(testBridge, 0, '/bridge', { entries: testEntries, mcp, ...options })
     if (!server.listening) await new Promise<void>(resolve => server.once('listening', () => resolve()))
 
     const address = server.address()
