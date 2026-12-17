@@ -135,7 +135,7 @@ async function main() {
     tbConfig.logs.request = false
     tbConfig.logs.response = false
 
-    const { server, origin } = await startBridge()
+    const { server, app, origin } = await startBridge()
     const call = (entry: string, body: unknown) => post(`${origin}/bridge/${entry}`, JSON.stringify(body))
 
     console.log('\n--- Logs of a failed call ---\n')
@@ -444,6 +444,30 @@ async function main() {
         assert(!!answerTo('call.hang')?.includes(':: aborted |'), `call.hang: got "${answerTo('call.hang')}"`)
     })
 
+    // A caller can put anything in X-Forwarded-For, field separators included, so the log shows the
+    // address Express trusts, the same one a rate limiter keys on
+    await test('the REQ line shows the address Express trusts, not one the caller sent', async () => {
+        const forged = '10.9.8.7 | /bridge/user.delete | 203.0.113.5'
+        const loggedAddress = async (forwardedFor: string) => {
+            tbConfig.logs.request = true
+            const { logs } = await captureLogs(() =>
+                post(`${origin}/bridge/result.zero`, '{}', { 'x-forwarded-for': forwardedFor })
+            ).finally(() => (tbConfig.logs.request = false))
+
+            return logs.find(line => line.startsWith('REQ'))?.split(' | /bridge/result.zero | ')[1]
+        }
+
+        // Without `trust proxy`, the address of the connection, which is this test's own
+        const direct = await loggedAddress(forged)
+        assert(['127.0.0.1', '::ffff:127.0.0.1'].includes(direct ?? ''), `Without trust proxy: logged "${direct}"`)
+
+        // With the readme's setting, behind its nginx block, which adds the address it saw after the
+        // caller's own value
+        app.set('trust proxy', 'loopback')
+        const proxied = await loggedAddress(`${forged}, 192.0.2.44`).finally(() => app.set('trust proxy', false))
+        assert(proxied === '192.0.2.44', `With trust proxy: logged "${proxied}"`)
+    })
+
     stop(server)
 
     console.log('\n--- A taken port ---\n')
@@ -575,9 +599,9 @@ async function main() {
 async function startBridge(options: Parameters<typeof createBridge>[3] = {}) {
     // The start banner is noise here
     const { result } = await captureLogs(async () => {
-        const { server } = createBridge(defineBridge(entries), 0, '/bridge', { entries, mcp: true, ...options })
+        const { app, server } = createBridge(defineBridge(entries), 0, '/bridge', { entries, mcp: true, ...options })
         await once(server, 'listening')
-        return { server, origin: `http://127.0.0.1:${await portOf(server)}` }
+        return { server, app, origin: `http://127.0.0.1:${await portOf(server)}` }
     })
 
     return result

@@ -998,7 +998,7 @@ const fromExpress = (middleware: ExpressMiddleware) => (req: Request, res: Respo
 createMiddleware('*', fromExpress(rateLimit({ windowMs: 60_000, limit: 100 })))
 ```
 
-Behind a proxy, every caller arrives from the proxy's address, so all of them share this one limit. Have the proxy send `X-Forwarded-For`, as the nginx sample in [Run it in production](#run-it-in-production) does, and trust it on the `app` that `createBridge` returns: `app.set('trust proxy', 'loopback')` when the proxy runs on the same machine, or the number of proxies in front of the app. Set both or neither: trusting the proxy without that header lets a caller choose its own address.
+Behind a proxy, every caller arrives from the proxy's address, so all of them share this one limit, and the `REQ` log line shows that address for each. Have the proxy send `X-Forwarded-For`, as the nginx sample in [Run it in production](#run-it-in-production) does, and trust it on the `app` that `createBridge` returns: `app.set('trust proxy', 'loopback')` when the proxy runs on the same machine, or the number of proxies in front of the app. Set both or neither: trusting the proxy without that header lets a caller choose its own address.
 
 The third argument is `{ auth }`, the verified MCP caller, see [Who is calling](#who-is-calling-contextauth).
 
@@ -1206,6 +1206,7 @@ That leaves one dead end, by design: an entry with **no narrowing arguments**. T
 | **Nullable fields keep `\| null` in the generated client** when your `tsconfig.json` doesn't set `strict` | Regenerate the client and handle the `null`, or set `strict: false` |
 | **A stopping server waits 8 seconds.** After SIGINT or SIGTERM, calls still running after that are cut off, and a second signal ends the process at once. 4.x waited for every call to finish | Move longer work into a background job, or make it safe to repeat |
 | **Log lines changed.** `ERROR` or `REFUSED` comes before `ARGS` and `CONTEXT`, which are cut at 10,000 characters. A `REFUSED`, `ARGS` or `CONTEXT` line is always one line: line breaks and control characters in it become a space. An MCP request the SDK refuses as malformed logs one `MCP | REFUSED ::` line, without a stack. A request whose client left is logged as `aborted` | Update log parsers |
+| **The `REQ` line shows `req.ip`**, the address Express's `trust proxy` setting picks. 4.x showed the first `X-Forwarded-For` entry, which any caller can set, so behind a proxy without `trust proxy` the line now shows the proxy's address | Behind a proxy, set `trust proxy` as [Middleware](#middleware-when-you-need-it) says |
 
 ---
 

@@ -121,11 +121,9 @@ export const createBridge = (
     app.use((req, res, next) => {
         const _req: any = req
 
-        const xForwardedFor = req.headers['x-forwarded-for']
-
-        let ip = Array.isArray(xForwardedFor)
-            ? xForwardedFor[0]
-            : (xForwardedFor || '').split(', ')[0] || req.socket.remoteAddress || ''
+        // The caller writes X-Forwarded-For, so only Express's `trust proxy` decides which entry is
+        // real. Without it, this is the connection's own address
+        let ip = req.ip ?? ''
 
         if (ip === '::1') ip = '127.0.0.1'
 
