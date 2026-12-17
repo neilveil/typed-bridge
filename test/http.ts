@@ -21,6 +21,10 @@ import { formatForLog } from '../src/helpers'
 // How often the handler of `admin.remove` ran
 let adminRemovals = 0
 
+// How often the handler of `left.remove` ran, and whether its guard has returned
+let leftRemovals = 0
+let hasLeftGuardReturned = false
+
 const entries = {
     'log.notFound': defineEntry({
         args: z.object({ id: z.number() }),
@@ -74,6 +78,13 @@ const entries = {
             return { removed: true }
         }
     }),
+    'left.remove': defineEntry({
+        res: z.any(),
+        handler: async () => {
+            leftRemovals++
+            return { removed: true }
+        }
+    }),
     'call.hang': defineEntry({ res: z.any(), handler: () => new Promise<never>(() => {}) }),
     'call.slow': defineEntry({
         res: z.string(),
@@ -92,6 +103,12 @@ createMiddleware('log.*', async () => {
 // A guard that tells entries apart by the last part of the path, as the readme allows
 createMiddleware('admin.*', async req => {
     if (req.path.split('/').pop() === 'admin.remove') return { next: false }
+})
+
+// A slow check, such as a token lookup, whose caller gives up before it returns
+createMiddleware('left.*', async (_req, res) => {
+    await once(res, 'close')
+    hasLeftGuardReturned = true
 })
 
 const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
@@ -387,6 +404,17 @@ async function main() {
 
         clients.forEach(client => client.destroy())
         await until(async () => (await activeRequests()) === 0, 'the count to go back down')
+    })
+
+    // Nobody is left to read the result, so a write must not run for nobody
+    await test('a caller that leaves while a middleware runs never reaches the handler', async () => {
+        const client = hangingCall(`${origin}/bridge/left.remove`)
+        await sleep(50)
+        client.destroy()
+
+        await until(() => hasLeftGuardReturned, 'the guard to return')
+        await sleep(20)
+        assert(leftRemovals === 0, `The handler ran ${leftRemovals} times`)
     })
 
     await test('the RES line has its own request ID, and says when the client left', async () => {

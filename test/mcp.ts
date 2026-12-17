@@ -2339,7 +2339,8 @@ let useResponse: (req: express.Request, res: express.Response) => unknown = () =
 const ACCESS_DENIED = { status: 403, error: 'Access denied' }
 
 // Each way a middleware can end the connection of a call, such as a guard that drops a caller or a
-// stream whose source fails, and what a tool call is answered. Over HTTP the caller gets no result.
+// stream whose source fails, and what a tool call is answered. Over HTTP the caller gets no result,
+// and on every surface the call doesn't run.
 const CONNECTION_ENDS: Record<string, { end: (res: express.Response) => unknown; refusal: typeof ACCESS_DENIED }> = {
     'res.destroy()': { end: res => res.destroy(), refusal: ACCESS_DENIED },
     'res.destroy(error)': { end: res => res.destroy(new Error('upstream aborted')), refusal: ACCESS_DENIED },
@@ -2589,12 +2590,15 @@ async function runResponseTests() {
                     assert((await callEverywhere[surface]()) === 200, `${surface}: the next call failed`)
                 }
 
+                responseRuns = 0
                 useResponse = (_req, res) => end(res)
                 const { result: http } = await captureErrors(() =>
                     callWithoutCrash(() => postRaw(`${origin}/bridge/response.run`, '{}').catch(() => undefined))
                 )
                 assert(!http.crashes.length, `HTTP: the process would have ended: ${String(http.crashes[0])}`)
                 assert(!http.answer?.text.includes('"ok":true'), 'HTTP: the result arrived')
+                // A guard that drops an abusive caller this way must stop a write on HTTP as well
+                assert(responseRuns === 0, 'HTTP: the handler ran')
             })
 
         // Express passes these to `req.next`, which on MCP ended the MCP request itself

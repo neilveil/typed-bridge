@@ -54,8 +54,9 @@ export const createMiddleware = (pattern: string, handler: Middleware['handler']
 // Run every middleware whose pattern matches `name`, ordered broad → specific. Each
 // middleware's returned context is shallow-merged on top of the previous (so a more
 // specific middleware wins on a shared key). Returns the merged context, or signals a
-// block when a middleware returns `{ next: false }` or answers the request itself: a guard
-// that only calls `res.sendStatus(401)` has refused, so nothing after it may run.
+// block when a middleware returns `{ next: false }`, answers the request itself or ends its
+// connection: a guard that only calls `res.sendStatus(401)` or drops the caller has refused,
+// so nothing after it may run.
 // Surface-agnostic: the HTTP path passes the real Express req/res; tool surfaces pass a
 // derived req and a response that goes nowhere.
 // `auth` is written last, so neither a caller nor a middleware can set `context.auth`.
@@ -74,7 +75,8 @@ export const runMiddlewares = async (
     for (const middleware of matching) {
         const result = await middleware.handler(req, res, { auth })
 
-        if (result?.next === false || res.headersSent) return { blocked: true, context: { ...context, auth } }
+        if (result?.next === false || res.headersSent || isClosed(res))
+            return { blocked: true, context: { ...context, auth } }
 
         if (result?.context) context = { ...context, ...result.context }
     }
@@ -202,9 +204,7 @@ export const runMiddlewaresForTool = async (
         const chain = runMiddlewares(name, req, res, caller.auth)
         const result = await Promise.race([chain, closed, failed])
 
-        // On HTTP, a middleware that cuts the connection leaves the caller without a result too
-        const isConnected = res.socket?.writable
-        if (result && !result.blocked && isConnected) return { context: result.context, finish }
+        if (result && !result.blocked) return { context: result.context, finish }
     } catch (error: unknown) {
         if (!res.headersSent) {
             await finish(toPublicError(error).status)
@@ -219,3 +219,7 @@ export const runMiddlewaresForTool = async (
     await finish(403)
     throw toDenial()
 }
+
+// The connection the answer would go out on is gone or closing, so nobody is left to take a result.
+// A response still queued behind an earlier one on its connection has no socket yet.
+const isClosed = (res: Response): boolean => res.destroyed || res.socket?.writable === false
