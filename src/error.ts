@@ -94,7 +94,7 @@ const MAX_ISSUE_CHARS = 1000
 
 // `path: message` per issue, so the caller sees which field to fix without the raw issue JSON
 const flattenIssues = (issues: ValidationIssue[]): string => {
-    const specificIssues = issues.flatMap(toSpecificIssues)
+    const specificIssues = issues.flatMap(issue => toSpecificIssues(issue, []))
     const hiddenCount = specificIssues.length - MAX_LISTED_ISSUES
 
     const listed = specificIssues.slice(0, MAX_LISTED_ISSUES).map(issue => {
@@ -106,21 +106,35 @@ const flattenIssues = (issues: ValidationIssue[]): string => {
 }
 
 // A failed union says only "Invalid input". What the caller can act on is why each variant
-// refused the value, so the variant that came closest speaks for it. One that takes another kind
-// of value altogether never does: its rule would read as the only one there is.
-const toSpecificIssues = (issue: ValidationIssue): ValidationIssue[] => {
+// refused the value, so the variant that came closest speaks for it, and so on for each union further
+// down in that one. The path is built on the way down, so each issue is copied once.
+const toSpecificIssues = (issue: ValidationIssue, parentPath: PropertyKey[]): ValidationIssue[] => {
+    const path = [...parentPath, ...issue.path]
+    const closest = closestVariantOf(issue)
+
+    return closest ? closest.flatMap(nested => toSpecificIssues(nested, path)) : [{ ...issue, path }]
+}
+
+// The variant with the fewest issues, where a union further down counts as one. Zod shares that
+// union's issues between all the variants above it, so resolving it for each of them doubled the work
+// at every level: a call of 451 bytes took 30 seconds. A variant that takes another kind of value
+// altogether never speaks: its rule would read as the only one there is.
+const closestVariantOf = (issue: ValidationIssue): ValidationIssue[] | undefined => {
     const variants: unknown = Reflect.get(issue, 'errors')
-    if (!Array.isArray(variants)) return [issue]
+    if (!Array.isArray(variants)) return undefined
 
     const [closest] = variants
         .map(variantIssues => (Array.isArray(variantIssues) ? variantIssues.filter(isValidationIssue) : []))
-        .map(variantIssues => variantIssues.flatMap(toSpecificIssues))
+        .map(variantIssues => variantIssues.flatMap(resolveWholeValueUnion))
         .filter(variantIssues => variantIssues.length && !variantIssues.some(isWrongKind))
         .sort((a, b) => Number(hasWrongTag(a)) - Number(hasWrongTag(b)) || a.length - b.length)
-    if (!closest) return [issue]
-
-    return closest.map(nested => ({ ...nested, path: [...issue.path, ...nested.path] }))
+    return closest
 }
+
+// A union with no path of its own is the variant's whole value, such as one `.or()` made, so its
+// closest variant stands in for it before the variants are compared
+const resolveWholeValueUnion = (issue: ValidationIssue): ValidationIssue[] =>
+    (!issue.path.length && closestVariantOf(issue)) || [issue]
 
 // What Zod answers when the value as a whole is not what a variant takes. A nested union still
 // among them has no variant left to speak for it.

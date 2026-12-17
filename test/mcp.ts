@@ -1630,6 +1630,13 @@ const paymentSchema = z.union([
     z.object({ kind: z.literal('bank'), iban: z.string() })
 ])
 
+// A document tree whose variants share a field. When one fails, Zod shares the issues further down
+// between the variants above it.
+const docNode: z.ZodType = z.union([
+    z.object({ text: z.string(), children: z.array(z.lazy(() => docNode)) }),
+    z.object({ heading: z.number(), children: z.array(z.lazy(() => docNode)) })
+])
+
 // What an app throws when a status comes from somewhere else: an upstream response, a config value
 const UNUSABLE_STATUSES: unknown[] = [0, 200, 404.5, 999, '404', null]
 
@@ -1661,6 +1668,11 @@ const errorEntries = {
     },
     'pay.all': defineEntry({
         args: z.object({ payments: z.array(paymentSchema) }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    }),
+    'doc.save': defineEntry({
+        args: z.object({ root: docNode }),
         res: z.object({ ok: z.boolean() }),
         handler: async () => ({ ok: true })
     }),
@@ -1813,6 +1825,35 @@ async function runErrorTests() {
             const listed = error.message.split('; ')
             assert(listed.length === 21, `Expected 20 issues and a count, got ${listed.length} parts`)
             assert(listed[20] === 'and 40 more', `Expected "and 40 more", got "${listed[20]}"`)
+        })
+
+        // Each variant's issues were resolved again for every variant above them: a call of 451 bytes held
+        // up the server for 30 seconds
+        await test('a failed recursive union is answered at once, however deep or wide', async () => {
+            const chain = (depth: number): object =>
+                depth ? { children: [chain(depth - 1)] } : { text: 5, children: [] }
+            const tree = (depth: number): object =>
+                depth ? { children: [tree(depth - 1), tree(depth - 1)] } : { text: 5, children: [] }
+
+            // Every node lacks its text, and a leaf has a number for it
+            for (const [root, notListed] of [
+                [chain(22), 3],
+                [tree(10), 2027]
+            ] as const) {
+                const startTime = Date.now()
+                const { message } = await callLLM('doc.save', { root })
+                const elapsed = Date.now() - startTime
+
+                assert(elapsed < 500, `Took ${elapsed} ms`)
+                assert(
+                    message.startsWith(
+                        'root/text: Invalid input: expected string, received undefined; ' +
+                            'root/children/0/text: Invalid input: expected string, received undefined; '
+                    ),
+                    `Got "${message.slice(0, 160)}"`
+                )
+                assert(message.endsWith(`; and ${notListed} more`), `Got "…${message.slice(-40)}"`)
+            }
         })
 
         await test('a ZodError built in a handler is a 400 with its text, not a 500', async () => {
