@@ -98,10 +98,16 @@ export const runMiddlewares = async (
 const createToolReq = (name: string, args: unknown, caller: ToolCaller): Request => {
     const base = caller.req ?? headerOnlyRequest(caller.headers || {})
 
+    // Each call gets its own headers, as on HTTP, so a middleware that rewrites one in place changes
+    // it for this call only, also in a batch of calls on one MCP request. The answer is read back as
+    // text and never sent, so the call accepts it only uncompressed.
+    const headers = { ...base.headers, 'accept-encoding': 'identity' }
+
     // `path` is a getter on Express's request prototype, so it is defined, not assigned
     return Object.create(base, {
         path: { value: name, enumerable: true },
-        body: { value: args, enumerable: true, writable: true }
+        body: { value: args, enumerable: true, writable: true },
+        headers: { value: headers, enumerable: true, writable: true }
     })
 }
 

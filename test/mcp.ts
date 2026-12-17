@@ -10,6 +10,7 @@
  * Run: `npm run test:mcp`
  */
 
+import compression from 'compression'
 import express from 'express'
 import { request as httpRequest, Server } from 'node:http'
 import { createReadStream, readFileSync } from 'node:fs'
@@ -2647,6 +2648,78 @@ async function runResponseTests() {
             const mcp = toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run'))
             assert(isDeepStrictEqual(mcp, ACCESS_DENIED), `MCP: got ${JSON.stringify(mcp)}`)
             assert(responseRuns === 0, `The handler ran ${responseRuns} times`)
+        })
+
+        // Some auth middleware rewrites a header in place, such as one that strips "Bearer ". The calls of one
+        // MCP batch share its request, and each must still see the header as the client sent it.
+        await test('a header a middleware changes stays changed for its own call only, also in a batch', async () => {
+            const seen: unknown[] = []
+            useResponse = (req, res) => {
+                const authorization = req.headers.authorization
+                seen.push(authorization)
+                if (!authorization?.startsWith('Bearer ')) return res.status(401).send('No token')
+                req.headers.authorization = authorization.slice('Bearer '.length)
+            }
+            responseRuns = 0
+
+            const batch = [1, 2, 3].map(id => ({
+                jsonrpc: '2.0',
+                id,
+                method: 'tools/call',
+                params: { name: 'response_run', arguments: {} }
+            }))
+            const response = await fetch(`${origin}/bridge/mcp`, {
+                method: 'POST',
+                headers: {
+                    'content-type': 'application/json',
+                    accept: 'application/json, text/event-stream',
+                    authorization: 'Bearer 1'
+                },
+                body: JSON.stringify(batch)
+            })
+            await response.text()
+
+            assert(seen.join() === 'Bearer 1,Bearer 1,Bearer 1', `The middleware saw ${seen.join()}`)
+            assert(responseRuns === 3, `The handler ran ${responseRuns} times`)
+        })
+
+        // compression() answers in gzip when the request allows it, and a tool call reads the answer back as text
+        await test('a refusal reaches the model as text from behind a middleware that compresses', async () => {
+            useResponse = async (req, res) => {
+                await new Promise<void>((resolve, reject) =>
+                    compression({ threshold: 0 })(req, res, error => (error ? reject(error) : resolve()))
+                )
+                res.status(401).send('Login required')
+            }
+            const gzip = { 'accept-encoding': 'gzip' }
+
+            const http = await postRaw(`${origin}/bridge/response.run`, '{}', gzip)
+            const mcp = toolErrorOf(
+                await mcpPost(
+                    `${origin}/bridge/mcp`,
+                    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'response_run', arguments: {} } },
+                    gzip
+                )
+            )
+            const llm = await rejectionOf(() =>
+                handleToolCall(
+                    responseBridge,
+                    responseEntries,
+                    { name: 'response_run', arguments: {} },
+                    { headers: gzip }
+                )
+            )
+            const answers = {
+                HTTP: { status: http.status, error: http.text },
+                MCP: mcp,
+                LLM: llm instanceof BridgeError ? { status: llm.status, error: llm.message } : {}
+            }
+
+            for (const [surface, answer] of Object.entries(answers))
+                assert(
+                    isDeepStrictEqual(answer, { status: 401, error: 'Login required' }),
+                    `${surface}: got ${JSON.stringify(answer)}`
+                )
         })
     } finally {
         server.close()
