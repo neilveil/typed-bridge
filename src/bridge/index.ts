@@ -91,9 +91,6 @@ export const createBridge = (
     app.use(express.json({ limit: bodyLimit }))
     app.use(express.urlencoded({ extended: true, limit: bodyLimit }))
 
-    // A bad body on the MCP path is answered by the MCP endpoint itself, as JSON-RPC
-    app.use(handleBodyError(mcpMount?.path ?? null))
-
     // Typed bridge middleware
     let totalRequests = 0
     let activeRequests = 0
@@ -164,6 +161,9 @@ export const createBridge = (
 
     // MCP endpoint
     if (mcpMount) mountMCPEndpoint(app, bridge, mcpMount.entries, mcpMount.path, mcpMount.options, bodyLimitBytes)
+
+    // After the MCP endpoint, which answers a bad body sent to its own URLs in JSON-RPC
+    app.use(handleBodyError)
 
     app.use(path, bridgeHandler(bridge))
 
@@ -309,17 +309,10 @@ function toBytes(limit: string | number): number {
     return Math.floor(Number(match[1]) * BYTE_UNITS[(match[2] || 'b').toLowerCase()])
 }
 
-// A body the parser refused is the caller's to fix, so it is answered like any other refusal.
-// Requests under the MCP path are left to the MCP endpoint, which answers in JSON-RPC.
-const handleBodyError =
-    (mcpPath: string | null) =>
-    (error: unknown, req: Request, res: Response, next: NextFunction): void => {
-        const status = bodyErrorStatus(error)
+// A body the parser refused is the caller's to fix, so it is answered like any other refusal
+const handleBodyError = (error: unknown, _req: Request, res: Response, next: NextFunction): void => {
+    const status = bodyErrorStatus(error)
+    if (!status) return next(error)
 
-        if (!status || (mcpPath && isUnderPath(req.path, mcpPath))) return next(error)
-
-        res.status(status).json({ error: status === 413 ? 'Request body too large!' : 'Can not parse request!' })
-    }
-
-const isUnderPath = (requestPath: string, basePath: string): boolean =>
-    requestPath === basePath || requestPath.startsWith(basePath.endsWith('/') ? basePath : basePath + '/')
+    res.status(status).json({ error: status === 413 ? 'Request body too large!' : 'Can not parse request!' })
+}

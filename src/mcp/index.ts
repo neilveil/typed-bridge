@@ -157,8 +157,10 @@ export function mountMCPEndpoint(
     const resource = resourceOf(options.auth, mountPath, options)
     app.all(mountPath, ...guards, mcpAuthGate(options.auth, resource, false), serve)
 
-    if (resource.accountLabels)
+    if (resource.accountLabels) {
+        app.use(`${mountPath}/:label`, handleMCPBodyError)
         app.all(`${mountPath}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
+    }
 }
 
 // DNS-rebinding and cross-site protection, each off until the app names what it trusts
@@ -322,9 +324,12 @@ const toolErrorResult = ({ message, status }: BridgeError): CallToolResult => ({
     isError: true
 })
 
-const handleMCPBodyError = (error: unknown, _req: Request, res: Response, next: NextFunction): void => {
+const handleMCPBodyError = (error: unknown, req: Request, res: Response, next: NextFunction): void => {
     const status = bodyErrorStatus(error)
-    if (!status) return next(error)
+
+    // `app.use` also sends what is only under the endpoint's path here, which can be every entry of the
+    // bridge. `req.path` is what comes after that path.
+    if (!status || req.path !== '/') return next(error)
 
     const rpcError =
         status === 413

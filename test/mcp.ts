@@ -2775,6 +2775,51 @@ async function runMountTests() {
         }
     })
 
+    // Every entry's URL is then under the endpoint's
+    await test("at or above the bridge's path, the endpoint leaves a bad body sent to an entry to HTTP", async () => {
+        const mounts: [string | MCPOptions, string][] = [
+            [{ path: '/' }, '/bridge'],
+            ['/bridge', '/bridge'],
+            ['/', '/']
+        ]
+        for (const [mcp, endpoint] of mounts) {
+            const { server, origin } = await startBridgeServer(identityBridge, identityEntries, mcp)
+            try {
+                const name = JSON.stringify(mcp)
+                const cut = await postRaw(`${origin}/bridge/identity.whoami`, '{"rows":')
+                assert(
+                    cut.status === 400 && cut.text === '{"error":"Can not parse request!"}',
+                    `${name}, an entry: got ${cut.status} ${cut.text}`
+                )
+
+                const large = await postRaw(`${origin}/bridge/identity.whoami`, `"${'x'.repeat(300_000)}"`)
+                assert(
+                    large.status === 413 && large.text === '{"error":"Request body too large!"}',
+                    `${name}, an entry: got ${large.status} ${large.text}`
+                )
+
+                const rpc = await postRaw(`${origin}${endpoint}`, '{"jsonrpc":')
+                assert(rpc.status === 400 && rpc.text.includes('-32700'), `${name}: got ${rpc.status} ${rpc.text}`)
+            } finally {
+                server.close()
+            }
+        }
+    })
+
+    await test('a bad body gets JSON-RPC on an account label, and not on what is under it', async () => {
+        const { server, origin } = await startBridgeServer(identityBridge, identityEntries, { auth: stubAuth() })
+        try {
+            for (const path of ['/bridge/mcp/work', '/bridge/mcp/work/']) {
+                const { status, text } = await postRaw(`${origin}${path}`, '{"jsonrpc":')
+                assert(status === 400 && text.includes('-32700'), `${path}: got ${status} ${text}`)
+            }
+            const { status, text } = await postRaw(`${origin}/bridge/mcp/work/more`, '{"jsonrpc":')
+            assert(status === 400 && text === '{"error":"Can not parse request!"}', `Under it: got ${status} ${text}`)
+        } finally {
+            server.close()
+        }
+    })
+
     await test('with a trailing slash in its path, the endpoint still answers a bad body in JSON-RPC', async () => {
         const { server, origin } = await startBridgeServer(identityBridge, identityEntries, { path: '/mcp/' })
         try {
