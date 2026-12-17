@@ -181,7 +181,7 @@ async function runInSandbox(
             return copyString(vm, handle)
         })
 
-        return json === undefined ? undefined : JSON.parse(json)
+        return json === undefined ? undefined : parseReturned(json)
     } catch (error: unknown) {
         // Whatever an interrupted script ends in, time is what it ran out of
         throw Date.now() > deadline ? timeoutError(timeoutMs) : toScriptError(error)
@@ -194,6 +194,16 @@ async function runInSandbox(
 }
 
 const timeoutError = (timeoutMs: number): BridgeError => new BridgeError(`Script timed out after ${timeoutMs} ms`)
+
+// The script made this text with its own JSON.stringify, which it can replace. Valid JSON too deep for
+// Node's stack still fails as the script's recursion.
+const parseReturned = (json: string): unknown => {
+    try {
+        return JSON.parse(json)
+    } catch (error: unknown) {
+        throw error instanceof SyntaxError ? new BridgeError('The script returned a value that is not JSON') : error
+    }
+}
 
 // What the parts of one run share
 type ScriptRun = {

@@ -909,6 +909,29 @@ async function main() {
             await expectReject(() => runOver(limitEntries, `return ${value}`), expected)
     })
 
+    // The script turns its value into JSON with its own JSON.stringify, which it can replace. Reading that
+    // text failed with a 500, and logged a stack that carried the script's line breaks.
+    await test("a return value that isn't JSON when it leaves the sandbox is refused, and nothing is logged", async () => {
+        const logged: unknown[][] = []
+        const { error: logError } = console
+        console.error = (...values: unknown[]) => void logged.push(values)
+        let thrown: unknown
+        try {
+            thrown = await runOver(limitEntries, `JSON.stringify = () => 'x\\nERROR | forged'; return 1`).catch(
+                (error: unknown) => error
+            )
+        } finally {
+            console.error = logError
+        }
+        assert(
+            thrown instanceof BridgeError &&
+                thrown.status === 400 &&
+                thrown.message === 'The script returned a value that is not JSON',
+            `Expected a 400 that says why, got ${String(thrown)}`
+        )
+        assert(logged.length === 0, `It logged "${logged[0]?.join(' ')}"`)
+    })
+
     await test('every value JSON can hold is returned as it is', async () => {
         const values: [string, unknown][] = [
             [`'text'`, 'text'],
