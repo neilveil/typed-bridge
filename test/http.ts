@@ -61,6 +61,11 @@ const entries = {
     'result.emptyText': defineEntry({ res: z.string(), handler: async () => '' }),
     'result.null': defineEntry({ res: z.null(), handler: async () => null }),
     'result.undefined': defineEntry({ res: z.void(), handler: async () => undefined }),
+    // Over the size compression() starts at
+    'result.large': defineEntry({
+        res: z.object({ text: z.string() }),
+        handler: async () => ({ text: 'x'.repeat(5000) })
+    }),
     'body.length': defineEntry({
         args: z.object({ text: z.string() }),
         res: z.number(),
@@ -224,6 +229,32 @@ async function main() {
             assert(status === 200, `Expected 200, got ${status}`)
             assert(text === expected, `Expected ${expected}, got ${text}`)
         })
+
+    // Gzip holds back what it is given until it has enough, so the keepalives of a long MCP call would
+    // never reach the client, which then gives up after 60 seconds
+    await test('an MCP answer is an event stream that is never gzipped, on both protocol versions', async () => {
+        const http = await post(`${origin}/bridge/result.large`, '{}', GZIP)
+        assert(http.contentEncoding === 'gzip', `HTTP: expected gzip, got ${http.contentEncoding}`)
+
+        for (const version of ['2025-11-25', '2026-07-28']) {
+            const { contentType, contentEncoding, text } = await post(
+                `${origin}/bridge/mcp`,
+                mcpToolCall('result_large', {}, version),
+                {
+                    ...GZIP,
+                    ...MCP_ACCEPT,
+                    'mcp-protocol-version': version,
+                    'mcp-method': 'tools/call',
+                    'mcp-name': 'result_large'
+                }
+            )
+            assert(text.includes('x'.repeat(5000)), `${version}: no result in ${text.slice(0, 200)}`)
+            assert(
+                contentType === 'text/event-stream' && !contentEncoding,
+                `${version}: got ${contentType} in ${contentEncoding}`
+            )
+        }
+    })
 
     console.log('\n--- Refused arguments ---\n')
 
@@ -528,7 +559,7 @@ async function post(
     url: string,
     body: BodyInit,
     headers: Record<string, string> = {}
-): Promise<{ status: number; contentType: string | null; text: string }> {
+): Promise<{ status: number; contentType: string | null; contentEncoding: string | null; text: string }> {
     const response = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...headers },
@@ -538,14 +569,26 @@ async function post(
     return {
         status: response.status,
         contentType: response.headers.get('content-type'),
+        contentEncoding: response.headers.get('content-encoding'),
         text: await response.text()
     }
 }
 
 const MCP_ACCEPT = { accept: 'application/json, text/event-stream' }
 
-const mcpToolCall = (name: string, args: unknown) =>
-    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+const GZIP = { 'accept-encoding': 'gzip' }
+
+// A 2026-07-28 request carries the protocol version, the client and its capabilities in each `_meta`
+const mcpToolCall = (name: string, args: unknown, version = '2025-11-25') => {
+    const _meta = {
+        'io.modelcontextprotocol/protocolVersion': version,
+        'io.modelcontextprotocol/clientInfo': { name: 'test', version: '0.0.0' },
+        'io.modelcontextprotocol/clientCapabilities': {}
+    }
+    const params = version === '2025-11-25' ? { name, arguments: args } : { name, arguments: args, _meta }
+
+    return JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params })
+}
 
 // Calls body.length over MCP with a text of `size` characters
 const callMCPTool = (url: string, size: number) =>
