@@ -165,7 +165,7 @@ const user = await bridge['user.fetch']({ id: 'u_1' })
 
 Results travel as JSON. `null` and `false` arrive as they are, and a handler that returns nothing gives `{}`. A `Date` arrives as an ISO string although the client's type says `Date`, so declare it in `res` as `z.iso.datetime()` and return `date.toISOString()`. A refused or failed call throws an `Error` whose message is the response body, see [Errors](#errors).
 
-The client's argument types are the values your handler receives. With a `.transform()`, a codec or `z.stringbool()` in `args`, the client asks for the converted value and the server refuses it, so convert inside the handler instead. The client also requires fields that have a `.default()`, so pass them. A `z.date()` argument works: pass a `Date`.
+The client's argument types are the values your handler receives. With a `.transform()`, a codec or `z.stringbool()` in `args`, the client asks for the converted value and the server refuses it, so convert inside the handler instead. The client also requires fields that have a `.default()`, so pass them. A `z.date()` argument works: pass a `Date`. Inside a plain `z.union` the server refuses it, so use `z.discriminatedUnion` there, see [What a tool returns](#what-a-tool-returns).
 
 ### Sending headers (auth and more)
 
@@ -275,7 +275,7 @@ Everything else goes out as the handler returned it, undeclared keys included, s
 - **Other shapes on MCP.** A `res` that is an array, a union, nullable or optional, or that holds a transform, a pipe or a codec, has no `outputSchema` and is not parsed.
 - **HTTP responses and LLM tool calls.** They are never parsed with `res`.
 
-`outputSchema` leaves out rules that clients check differently from Zod, such as patterns, string formats, `minLength` and `multipleOf`. Your server still checks `res` in full. A union or an intersection as `args` is listed as one flat object, because model APIs refuse anything else, and Zod still checks the real schema on each call. Give union variants a tag and use `z.discriminatedUnion`, above all when a variant holds a `z.date()`: an ISO string becomes a date there, and in a `z.date()` that is `.nullable()` or `.optional()`, but never inside a plain `z.union` or `.or()`, which refuses it. Where no tag fits, take `z.iso.datetime()` and convert the string in the handler. Don't put `.catch()` on a `z.date()` argument: the ISO string counts as invalid, so the handler always gets the fallback.
+`outputSchema` leaves out rules that clients check differently from Zod, such as patterns, string formats, `minLength` and `multipleOf`. Your server still checks `res` in full. A union or an intersection as `args` is listed as one flat object, because model APIs refuse anything else, and Zod still checks the real schema on each call. Give union variants a tag and use `z.discriminatedUnion`, above all when a variant holds a `z.date()`. An ISO string becomes a date for a `z.date()` argument, also in a discriminated union and when it is `.nullable()` or `.optional()`, but never inside a plain `z.union` or `.or()`: the call is refused. Where no tag fits, take `z.iso.datetime()` and convert the string in the handler. Don't put `.catch()` on a `z.date()` argument: the ISO string counts as invalid, so the handler always gets the fallback.
 
 ### Auth that actually works
 
