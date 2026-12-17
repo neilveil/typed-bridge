@@ -71,6 +71,7 @@ const DEFAULT_PATH = '/mcp'
 // JSON-RPC error codes for failures answered before any Server sees the request. -32000 is
 // the spec's "implementation-defined server error" slot, which the SDK also uses for a 413.
 const PARSE_ERROR = -32700
+const INVALID_REQUEST = -32600
 const BODY_TOO_LARGE = -32000
 
 // The tool list only changes on deploy, so a client may reuse it for a while. 'private':
@@ -152,7 +153,12 @@ export function mountMCPEndpoint(
 
     // `express.json()` has already drained the request stream, so the parsed body is handed
     // over as-is. The handler ignores Express's `next`.
-    const serve = (req: Request, res: Response) => expressRequestStore.run(req, () => nodeHandler(req, res, req.body))
+    const serve = (req: Request, res: Response) => {
+        if (!isRequestableHost(req))
+            return void res.status(400).json(jsonRpcError(INVALID_REQUEST, 'Invalid Host header'))
+
+        return expressRequestStore.run(req, () => nodeHandler(req, res, req.body))
+    }
 
     // A body the app's parser refused never reaches the handler; answer it in JSON-RPC, which
     // is all an MCP client can read.
@@ -171,6 +177,13 @@ export function mountMCPEndpoint(
         app.use(`${mountPath}/:label`, handleMCPBodyError)
         app.all(`${mountPath}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
     }
+}
+
+// The MCP SDK builds a web-standard Request from the Host header and the path. A Host that is no host, or
+// names a user, failed there as a fault: a 500, and a stack in the log for every such request.
+const isRequestableHost = (req: Request): boolean => {
+    const url = URL.parse(`http://${req.headers.host ?? 'localhost'}${req.url}`)
+    return !!url && !url.username && !url.password
 }
 
 // DNS-rebinding and cross-site protection, each off until the app names what it trusts

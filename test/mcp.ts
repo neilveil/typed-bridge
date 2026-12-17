@@ -773,9 +773,9 @@ async function main() {
 
     await test('a request whose Host is outside allowedHosts gets 403', async () => {
         // fetch() drops a custom Host header, so this goes through node:http
-        const status = await postWithHost(guardedUrl, 'attacker.example.com', listTools)
+        const { status } = await postWithHost(guardedUrl, 'attacker.example.com', listTools)
         assert(status === 403, `Expected 403, got ${status}`)
-        assert((await postWithHost(guardedUrl, '127.0.0.1', listTools)) === 200, 'A listed Host should pass')
+        assert((await postWithHost(guardedUrl, '127.0.0.1', listTools)).status === 200, 'A listed Host should pass')
     })
 
     guardedServer.close()
@@ -1506,6 +1506,9 @@ const STACK_FRAME = /\bat .+:\d+:\d+/
 
 const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
 
+// What MCP answers a request whose Host header is no host a URL can have
+const INVALID_HOST_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Host header"},"id":null}'
+
 // What an app throws when a status comes from somewhere else: an upstream response, a config value. A
 // redirect among them would answer HTTP with a 302 that goes nowhere, and a model can't follow one.
 const UNUSABLE_STATUSES: unknown[] = [0, 200, 301, 302, 404.5, 999, '404', null]
@@ -1809,6 +1812,12 @@ async function runErrorTests() {
             return void (await mcpPost(`${origin}/bridge/mcp`, message, headers))
         }
 
+        // An MCP request with this Host header, and the status and body it is answered with
+        const sendWithHost = async (host: string) => {
+            const { status, text } = await postWithHost(`${origin}/bridge/mcp`, host, INITIALIZE)
+            return `${status} ${text}`
+        }
+
         // The MCP SDK's refusals repeat what the client sent, which is what an app keeps out of its log
         await test("tbConfig.logs.error = false silences tool calls and the MCP SDK's refusals too", async () => {
             config.logs.error = false
@@ -1882,6 +1891,24 @@ async function runErrorTests() {
                 send: () => sendModern({ ...calling, 'mcp-name': 'bulk_save' }, 'tools/call', { name: FORGED }),
                 lines: ['MCP | REFUSED :: ']
             },
+            // The MCP SDK puts the Host in a URL, and one that is no host failed as a fault with its stack. As
+            // with allowedHosts, a refused Host is not logged.
+            'MCP, a Host header with a percent sign that starts no escape': {
+                send: () => sendWithHost('x%zz'),
+                answer: `400 ${INVALID_HOST_ANSWER}`,
+                lines: []
+            },
+            'MCP, a Host header with a space': {
+                send: () => sendWithHost('a b'),
+                answer: `400 ${INVALID_HOST_ANSWER}`,
+                lines: []
+            },
+            // A URL may name a user before its host, but a request's URL may not
+            'MCP, a Host header with a user name': {
+                send: () => sendWithHost('a@b'),
+                answer: `400 ${INVALID_HOST_ANSWER}`,
+                lines: []
+            },
             'MCP, a key in the tool arguments': {
                 send: async () => (await callMCP('bulk.byName', { [FORGED]: 'x' })).error,
                 answer: `${FORGED}: Invalid input: expected array, received string`,
@@ -1910,7 +1937,7 @@ async function runErrorTests() {
                     `Logged ${logged}`
                 )
                 assert(
-                    logs.some(line => line.includes(holds)),
+                    !lines.length || logs.some(line => line.includes(holds)),
                     `Expected a line with ${JSON.stringify(holds)}, logged ${logged}`
                 )
                 // A refusal is expected, and a stack under each one buries the real faults
@@ -4193,7 +4220,7 @@ async function runGateTests() {
         )
         try {
             for (const path of ['', '/work']) {
-                const foreignHost = await postWithHost(`${url}${path}`, 'attacker.example.com', INITIALIZE)
+                const { status: foreignHost } = await postWithHost(`${url}${path}`, 'attacker.example.com', INITIALIZE)
                 assert(foreignHost === 403, `/mcp${path}: a foreign Host got ${foreignHost}`)
                 const foreignOrigin = await mcpPost(`${url}${path}`, INITIALIZE, { origin: 'https://evil.example.com' })
                 assert(foreignOrigin.status === 403, `/mcp${path}: a foreign Origin got ${foreignOrigin.status}`)
@@ -4475,8 +4502,12 @@ async function mcpPost(
     }
 }
 
-// POSTs with an explicit Host header and resolves with the status
-function postWithHost(url: string, host: string, payload: Record<string, unknown>): Promise<number> {
+// POSTs with an explicit Host header and resolves with the answer
+function postWithHost(
+    url: string,
+    host: string,
+    payload: Record<string, unknown>
+): Promise<{ status: number; text: string }> {
     const body = JSON.stringify(payload)
 
     return new Promise((resolve, reject) => {
@@ -4492,8 +4523,10 @@ function postWithHost(url: string, host: string, payload: Record<string, unknown
                 }
             },
             response => {
-                response.resume()
-                resolve(response.statusCode ?? 0)
+                let text = ''
+                response.setEncoding('utf8')
+                response.on('data', (chunk: string) => (text += chunk))
+                response.on('end', () => resolve({ status: response.statusCode ?? 0, text }))
             }
         )
         request.on('error', reject)
