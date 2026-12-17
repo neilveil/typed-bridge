@@ -341,15 +341,14 @@ function rootObjectOf(args: z.ZodType): ObjectSchema {
     // `z.any()` and the like, which JSON Schema has no fields for: the entry does take arguments
     if (!objectSchema) return { type: 'object' }
 
-    // Recursive and shared schemas are listed once here, if a field refers to them
-    return JSON.stringify(objectSchema).includes('"$ref":"#/$defs/') ? { ...objectSchema, $defs } : objectSchema
+    return withDefinitions(objectSchema, $defs)
 }
 
 // The object shapes a value of `schema` can take. Anything else in a union (a null, a string) can't
 // be a tool's arguments, so it is left out.
 function objectVariantsOf(schema: JSONSchema | undefined, $defs: Record<string, JSONSchema>): ObjectSchema[] {
     if (!schema) return []
-    if (schema.$ref) return objectVariantsOf($defs[schema.$ref.replace('#/$defs/', '')], $defs)
+    if (schema.$ref) return objectVariantsOf($defs[definitionNameOf(schema.$ref)], $defs)
     if (isObjectSchema(schema)) return [schema]
 
     if (schema.allOf) {
@@ -402,7 +401,7 @@ export function schemaToJSONSchema(
     schema: z.ZodType,
     io: 'input' | 'output' = 'output',
     adjust?: (node: SchemaNode) => void
-) {
+): JSONSchema {
     const jsonSchema: any = z.toJSONSchema(schema, {
         io,
         unrepresentable: 'any',
@@ -423,8 +422,26 @@ export function schemaToJSONSchema(
 
     delete jsonSchema['$schema']
 
-    return jsonSchema
+    return inlineRoot(jsonSchema)
 }
+
+// Zod lists a schema with an id as a reference to its definition, also where that is the whole
+// schema. A tool needs an object there, and without one a result isn't stripped to `res` either.
+function inlineRoot(schema: JSONSchema): JSONSchema {
+    const { $ref, $defs, ...rest } = schema
+    const definition = $ref && $defs?.[definitionNameOf($ref)]
+    if (!definition) return schema
+
+    return inlineRoot(withDefinitions({ ...definition, ...rest }, $defs))
+}
+
+// Recursive and shared schemas are listed once, next to the root, if a field refers to them
+const withDefinitions = <T extends JSONSchema>(schema: T, $defs: JSONSchema['$defs']): T =>
+    JSON.stringify(schema).includes('"$ref":"#/$defs/') ? { ...schema, $defs } : schema
+
+// A reference is a JSON Pointer, which writes a slash in a name as `~1`, and `~` as `~0`
+const definitionNameOf = ($ref: string): string =>
+    $ref.replace('#/$defs/', '').replaceAll('~1', '/').replaceAll('~0', '~')
 
 // Read on every structured call, and an entry's `res` never changes
 const outputSchemas = new WeakMap<z.ZodType, { schema: ObjectSchema | undefined }>()

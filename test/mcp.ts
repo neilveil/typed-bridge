@@ -1297,6 +1297,13 @@ async function runSafetyAndSchemaTests() {
             `a $ref, with nothing left that refers to it: got ${JSON.stringify(reused)}`
         )
 
+        // Zod writes the slash of an id as `~1` in a reference to it
+        const named = z.object({ name: z.string() }).meta({ id: 'test/Name' })
+        for (const args of [named, named.optional(), z.union([named, named.extend({ age: z.number() })])]) {
+            const listed = toToolInputSchema(args) as ListedSchema
+            assert(isDeepStrictEqual(listed.required, ['name']), `an id with a slash: got ${JSON.stringify(listed)}`)
+        }
+
         const intersected = toToolInputSchema(rootEntries['page.list'].args) as ListedSchema
         assert(
             isDeepStrictEqual(Object.keys(intersected.properties), ['cursor', 'team', 'user']) &&
@@ -2606,6 +2613,33 @@ async function runResultTests() {
         assert(isDeepStrictEqual(schema, expected), `Got ${JSON.stringify(schema)}`)
     })
 
+    await test('a res with an id is listed with its fields at the root, and every reference still resolves', () => {
+        const folder = z
+            .object({
+                name: z.string(),
+                get folders() {
+                    return z.array(folder)
+                }
+            })
+            .meta({ id: 'test/Folder' })
+        const cases: [z.ZodType, unknown, unknown][] = [
+            [z.object({ id: z.number() }).meta({ id: 'test/Row' }).describe('A row'), { id: 1 }, { id: 'x' }],
+            [
+                folder,
+                { name: 'a', folders: [{ name: 'b', folders: [] }] },
+                { name: 'a', folders: [{ name: 5, folders: [] }] }
+            ]
+        ]
+        for (const [res, valid, invalid] of cases) {
+            const schema = toToolOutputSchema(res)
+            assert(schema?.type === 'object' && !!schema.properties, `Got ${JSON.stringify(schema)}`)
+
+            const validate = new AjvJsonSchemaValidator().getValidator(schema)
+            assert(validate(valid).valid, `${JSON.stringify(valid)} is refused by ${JSON.stringify(schema)}`)
+            assert(!validate(invalid).valid, `${JSON.stringify(invalid)} is accepted by ${JSON.stringify(schema)}`)
+        }
+    })
+
     await runReturnedResultTests()
 }
 
@@ -2633,6 +2667,17 @@ const readOnly = { annotations: { readOnlyHint: true } }
 const accountEntries = {
     'account.get': defineEntry({ ...readOnly, res: accountSchema, handler: async () => accountRow }),
     'account.large': defineEntry({ ...readOnly, res: accountSchema, handler: async () => largeRow }),
+    // Zod lists a schema with an id as a reference to it, also where it is the whole of `res`
+    'account.named': defineEntry({
+        ...readOnly,
+        res: accountSchema.meta({ id: 'test/Account' }),
+        handler: async () => accountRow
+    }),
+    'account.described': defineEntry({
+        ...readOnly,
+        res: accountSchema.meta({ id: 'test/OtherAccount' }).describe('An account'),
+        handler: async () => accountRow
+    }),
     'account.verify': defineEntry({
         ...readOnly,
         res: accountSchema.refine(async account => account.id === 1),
@@ -2679,8 +2724,9 @@ async function runReturnedResultTests() {
 
     try {
         await test('a field res does not declare is stripped, on a direct call and through tool_use', async () => {
-            for (const { json } of await callBothWays('account_get'))
-                assert(isDeepStrictEqual(json, { id: 1 }), `Got ${JSON.stringify(json)}`)
+            for (const name of ['account_get', 'account_named', 'account_described'])
+                for (const { json } of await callBothWays(name))
+                    assert(isDeepStrictEqual(json, { id: 1 }), `${name}: got ${JSON.stringify(json)}`)
         })
 
         // Only MCP promises a client the shape of `res`
