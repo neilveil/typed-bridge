@@ -796,7 +796,15 @@ async function main() {
             [{ store: undefined }, 'store needs get, set, delete and setIfAbsent'],
             [{ store: incompleteStore }, 'store needs get, set, delete and setIfAbsent'],
             [{ accessTokenTtl: 0 }, 'accessTokenTtl must be a positive whole number'],
-            [{ refreshTokenTtl: 1.5 }, 'refreshTokenTtl must be a positive whole number']
+            [{ refreshTokenTtl: 1.5 }, 'refreshTokenTtl must be a positive whole number'],
+            [{ scopes: 'mcp' }, 'scopes must be a list'],
+            [{ scopes: [] }, 'scopes must be a list'],
+            [{ scopes: ['mcp', 7] }, 'scopes must be a list'],
+            [{ scopes: ['mcp', ''] }, 'scopes must be a list'],
+            [{ scopes: ['mcp admin'] }, 'scopes must be a list'],
+            [{ scopes: ['mcp\n'] }, 'scopes must be a list'],
+            [{ scopes: ['"mcp"'] }, 'scopes must be a list'],
+            [{ scopes: ['mcp', 'offline_access'] }, "scopes can't include 'offline_access'"]
         ] as const) {
             let message = ''
             try {

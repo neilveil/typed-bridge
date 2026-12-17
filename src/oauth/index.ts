@@ -24,7 +24,8 @@ export type MCPOAuthOptions = {
     // when nobody is signed in.
     subject: (context: any) => string | null | undefined | Promise<string | null | undefined>
     store: OAuthStore
-    // The scopes an MCP token carries. Default ['mcp'].
+    // The scopes an MCP token carries. Default ['mcp']. 'offline_access' can't be one of them:
+    // clients get a refresh token without it.
     scopes?: string[]
     // Seconds. Default 3600.
     accessTokenTtl?: number
@@ -53,6 +54,7 @@ export type MCPOAuthOptions = {
  */
 export type MCPOAuth = MCPAuth & { entries: OAuthEntries }
 
+const DEFAULT_SCOPES = ['mcp']
 const DEFAULT_ACCESS_TOKEN_TTL = 3600
 const DEFAULT_REFRESH_TOKEN_TTL = 90 * 24 * 60 * 60
 
@@ -63,7 +65,7 @@ const DEFAULT_REFRESH_TOKEN_TTL = 90 * 24 * 60 * 60
  */
 export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
     const publicUrl = checkOptions(options)
-    const scopes = options.scopes ?? ['mcp']
+    const scopes = options.scopes ?? DEFAULT_SCOPES
     const accessTokenTtl = options.accessTokenTtl ?? DEFAULT_ACCESS_TOKEN_TTL
     const accountLabels = options.accountLabels ?? true
 
@@ -203,6 +205,15 @@ function checkOptions(options: MCPOAuthOptions): string {
     )
         throw new Error('mcpOAuth: store needs get, set, delete and setIfAbsent')
 
+    const scopes: unknown = options.scopes ?? DEFAULT_SCOPES
+    if (!(Array.isArray(scopes) && scopes.length && scopes.every(isScopeName)))
+        throw new Error("mcpOAuth: scopes must be a list of scope names like ['mcp'], without spaces or quotes")
+
+    // The engine only grants it to a client that sends `prompt=consent`, and the endpoint refuses a
+    // token that lacks any of the configured scopes
+    if (scopes.includes('offline_access'))
+        throw new Error("mcpOAuth: scopes can't include 'offline_access'. Clients get a refresh token without it.")
+
     for (const name of ['accessTokenTtl', 'refreshTokenTtl'] as const) {
         const ttl = options[name]
         if (ttl !== undefined && !(Number.isInteger(ttl) && ttl > 0))
@@ -211,6 +222,9 @@ function checkOptions(options: MCPOAuthOptions): string {
 
     return publicUrl.origin
 }
+
+// The characters RFC 6749 section 3.3 allows
+const isScopeName = (scope: unknown): boolean => typeof scope === 'string' && /^[\x21\x23-\x5B\x5D-\x7E]+$/.test(scope)
 
 // The engine's default algorithm for ID tokens. Without a key for it, it refuses every client.
 function canSignRS256(key: { kty?: string; d?: string; alg?: string; use?: string }): boolean {

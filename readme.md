@@ -526,7 +526,7 @@ async setIfAbsent(key, value, ttlSeconds) {
 | `loginUrl` | required | Your sign-in and consent page. Gets `?request=<id>` |
 | `subject` | required | Maps your `oauth.*` middleware context to a stable user ID, a non-empty string. Return nothing when nobody is signed in. May be async |
 | `store` | required | Where sign-in state lives, see above |
-| `scopes` | `['mcp']` | The scopes an MCP token carries |
+| `scopes` | `['mcp']` | The scopes an MCP token carries. Leave `offline_access` out: clients get a refresh token without it, and the server refuses to start with it |
 | `accessTokenTtl` | `3600` (1 hour) | Seconds an access token lives. Clients refresh it on their own |
 | `refreshTokenTtl` | 90 days | Seconds one sign-in lasts, see below |
 | `dcr` | `true` | Dynamic Client Registration: a client registers itself. Some clients support only this. It is open to anyone, see [Run it in production](#run-it-in-production) |
