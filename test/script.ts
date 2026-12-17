@@ -14,6 +14,7 @@ import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { z } from 'zod'
 import { config } from '../src/config'
+import { BridgeError } from '../src/error'
 import { createMiddleware } from '../src/middleware'
 import { BridgeEntries, defineBridge, defineEntry, handleToolCall } from '../src/tools'
 import { entries } from '../src/demo/bridge'
@@ -561,6 +562,57 @@ async function main() {
         }
     })
 
+    // Each script takes memory of its own, so a few dozen at once used to end the process
+    await test('ten scripts run at once, the next is refused, and their places come free again', async () => {
+        const gate = Promise.withResolvers<string>()
+        const gated = { gated: readEntry(() => gate.promise) }
+        const running = Array.from({ length: 10 }, () => runOver(gated, `return await callTool('gated', {})`))
+
+        const refused: unknown = await Promise.race([
+            runOver(gated, `return 'ran'`).catch((error: unknown) => error),
+            wait(SECOND_MS)
+        ])
+        gate.resolve('open')
+        const results = await Promise.all(running)
+
+        assert(refused instanceof BridgeError, `The eleventh was not refused: ${JSON.stringify(refused)}`)
+        const { status, message } = refused as BridgeError
+        assert(
+            status === 429 && message === 'Too many scripts are running. Try again in a moment.',
+            `Unexpected refusal ${status} "${message}"`
+        )
+        assert(
+            results.every(result => result === 'open'),
+            `The ten running scripts gave ${JSON.stringify(results)}`
+        )
+
+        // However a script ends, its place is free again
+        for (let run = 0; run < 11; run++) await expectReject(() => runOver(gated, `throw new Error('boom')`), 'boom')
+        assert((await runOver(gated, `return 'ran'`)) === 'ran', 'No script runs after the ten have ended')
+    })
+
+    await test('ten endless scripts started together are over after one timeout, not ten', async () => {
+        const startedAt = Date.now()
+        await withLimits({ timeoutMs: 300 }, () =>
+            Promise.all(
+                Array.from({ length: 10 }, () => expectReject(() => runOver(limitEntries, `for (;;);`), 'timed out'))
+            )
+        )
+        const elapsedMs = Date.now() - startedAt
+        assert(elapsedMs < SECOND_MS, `They held up the server for ${elapsedMs} ms`)
+    })
+
+    await test('a script that had to wait for another one gets no extra time', async () => {
+        const { message, elapsedMs } = await withLimits({ timeoutMs: 500 }, async () => {
+            const busy = runOver(limitEntries, `const end = Date.now() + 400; while (Date.now() < end); return 'done'`)
+            const waiting = failureOf(() => runOver(limitEntries, `return await callTool('stuck', {})`))
+            assert((await busy) === 'done', 'The first script did not finish')
+            return waiting
+        })
+        assert(message === 'Script timed out after 500 ms', `Unexpected message "${message}"`)
+        assert(elapsedMs < 700, `It ended after ${elapsedMs} ms`)
+    })
+
     await test('runaway recursion is a "stack overflow" the script can catch', async () => {
         const caught = await runOver(
             limitEntries,
@@ -589,13 +641,13 @@ async function main() {
         const before = process.memoryUsage().rss
         const code = `globalThis.held = 'x'.repeat(40e6); await callTool('stuck', {})`
         await withLimits({ timeoutMs: 1000 }, () =>
-            Promise.all(Array.from({ length: 12 }, () => expectReject(() => runOver(limitEntries, code), 'timed out')))
+            Promise.all(Array.from({ length: 10 }, () => expectReject(() => runOver(limitEntries, code), 'timed out')))
         )
         collectGarbage()
         // Freed memory goes back to the system a moment later
         await wait(200)
         const grownMB = (process.memoryUsage().rss - before) / 2 ** 20
-        assert(grownMB < 200, `12 ended scripts still hold ${Math.round(grownMB)} MB`)
+        assert(grownMB < 200, `10 ended scripts still hold ${Math.round(grownMB)} MB`)
     })
 
     // 30,000 calls fill the sandbox in small steps, so some of them are what makes its memory grow

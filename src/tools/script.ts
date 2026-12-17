@@ -63,6 +63,11 @@ const MAX_NAME_CHARS = 1000
 // A thrown error goes back to the model without passing `maxToolOutputChars`
 const MAX_ERROR_CHARS = 2000
 
+// Every script takes memory of its own, so a few dozen at once could use up the server's, and one MCP
+// request can carry a hundred calls
+const MAX_RUNNING_SCRIPTS = 10
+let runningScripts = 0
+
 /**
  * Run a model-authored JS snippet in a QuickJS (WASM) sandbox. The snippet may `await
  * callTool(name, args)` to invoke visible bridge tools and should `return` a small value.
@@ -81,18 +86,37 @@ export async function runScript(
     if (typeof code !== 'string' || !code.trim())
         throw new BridgeError('tool_script requires a non-empty "code" string')
 
+    if (runningScripts >= MAX_RUNNING_SCRIPTS)
+        throw new BridgeError('Too many scripts are running. Try again in a moment.', 429)
+
+    runningScripts++
+    try {
+        return await runInSandbox(bridge, entries, code, ctx)
+    } finally {
+        runningScripts--
+    }
+}
+
+async function runInSandbox(
+    bridge: Bridge,
+    entries: BridgeEntries,
+    code: string,
+    ctx: RunScriptContext
+): Promise<unknown> {
     const { timeoutMs, memoryBytes } = config.script
+
+    // Set before anything is awaited, so scripts that start together share this time. They run one at
+    // a time, and would otherwise hold up the server for the sum of theirs.
+    const deadline = Date.now() + timeoutMs
 
     const vm = (await loadQuickJS(memoryBytes)).newContext()
     vm.runtime.setMaxStackSize(GUEST_STACK_BYTES)
-
-    const deadline = Date.now() + timeoutMs
     vm.runtime.setInterruptHandler(() => Date.now() > deadline)
 
     // Ends a run whose script can't end it: one parked on a slow callTool at the deadline, or one
     // whose sandbox broke while a tool result was handed over
     const cutOff = Promise.withResolvers<never>()
-    const timer = setTimeout(() => cutOff.reject(timeoutError(timeoutMs)), timeoutMs)
+    const timer = setTimeout(() => cutOff.reject(timeoutError(timeoutMs)), deadline - Date.now())
 
     const run: ScriptRun = {
         vm,
