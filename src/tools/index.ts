@@ -318,13 +318,19 @@ type JSONSchema = {
 type ObjectSchema = JSONSchema & { type: 'object' }
 
 // A tool's args are what the model sends, so they're listed in input mode: a `.default()`
-// field is optional there, as Zod treats it when parsing. MCP needs an object root, and
-// Anthropic and OpenAI refuse a whole request when one tool has `anyOf`, `oneOf` or `allOf` at
-// its root, so a union or an intersection is listed as one flat object with every variant's
-// fields. Zod still checks the real schema when the tool is called.
+// field is optional there, as Zod treats it when parsing
 export function toToolInputSchema(args?: z.ZodType): ObjectSchema {
     if (!args) return { type: 'object', properties: {}, additionalProperties: false }
 
+    const schema = rootObjectOf(args)
+    // OpenAI refuses a whole request when one tool has no `properties`, and a record lists none
+    return { ...schema, properties: schema.properties ?? {} }
+}
+
+// MCP needs an object root, and Anthropic and OpenAI refuse a whole request when one tool has
+// `anyOf`, `oneOf` or `allOf` at its root, so a union or an intersection is listed as one flat
+// object with every variant's fields. Zod still checks the real schema when the tool is called.
+function rootObjectOf(args: z.ZodType): ObjectSchema {
     const schema: JSONSchema = schemaToJSONSchema(args, 'input')
     if (isObjectSchema(schema)) return schema
 
@@ -333,7 +339,7 @@ export function toToolInputSchema(args?: z.ZodType): ObjectSchema {
     const { properties = {}, $defs }: JSONSchema = schemaToJSONSchema(z.object({ args }), 'input')
     const objectSchema = mergeObjects(objectVariantsOf(properties.args, $defs ?? {}), 'anyOf')
     // `z.any()` and the like, which JSON Schema has no fields for: the entry does take arguments
-    if (!objectSchema) return { type: 'object', properties: {} }
+    if (!objectSchema) return { type: 'object' }
 
     // Recursive and shared schemas are listed once here, if a field refers to them
     return JSON.stringify(objectSchema).includes('"$ref":"#/$defs/') ? { ...objectSchema, $defs } : objectSchema

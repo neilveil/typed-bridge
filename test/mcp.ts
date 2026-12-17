@@ -1116,6 +1116,17 @@ const rootEntries = {
         res: z.string(),
         handler: async args => JSON.stringify(args)
     }),
+    // Any keys, so Zod lists none
+    'tag.set': defineEntry({
+        args: z.record(z.string(), z.string()),
+        res: z.string(),
+        handler: async args => Object.keys(args).join()
+    }),
+    'score.set': defineEntry({
+        args: z.record(z.string(), z.number()).nullable(),
+        res: z.string(),
+        handler: async args => Object.keys(args ?? {}).join()
+    }),
     // Listed as a `$ref` to its own definition
     'user.save': defineEntry({
         args: z.object({ name: z.string() }).meta({ id: 'TestUser' }).optional(),
@@ -1343,8 +1354,9 @@ async function runSafetyAndSchemaTests() {
         }
     })
 
-    // The Anthropic and OpenAI APIs refuse a whole request when one tool has any of these at its root
-    await test('no listed tool has anyOf, oneOf or allOf at its root, and every $ref resolves', async () => {
+    // The Anthropic and OpenAI APIs refuse a whole request when one tool has any of these at its
+    // root, and OpenAI also when one has no `properties`
+    await test('no listed tool has anyOf, oneOf or allOf at its root, all have properties, and every $ref resolves', async () => {
         const listings: Record<string, ListedSchema[]> = {
             openai: (getTools(rootEntries, { format: 'openai' }) as any[]).map(tool => tool.function.parameters),
             anthropic: (getTools(rootEntries, { format: 'anthropic' }) as any[]).map(tool => tool.input_schema),
@@ -1364,6 +1376,7 @@ async function runSafetyAndSchemaTests() {
             for (const schema of schemas) {
                 const text = JSON.stringify(schema)
                 assert(schema.type === 'object', `${format}: the root is not an object: ${text}`)
+                assert(!!schema.properties, `${format}: no properties at the root: ${text}`)
                 assert(
                     !('anyOf' in schema) && !('oneOf' in schema) && !('allOf' in schema),
                     `${format}: a combinator at the root: ${text}`
