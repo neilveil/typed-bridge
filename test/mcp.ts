@@ -1637,7 +1637,6 @@ const docNode: z.ZodType = z.union([
     z.object({ heading: z.number(), children: z.array(z.lazy(() => docNode)) })
 ])
 
-// What an app throws when a status comes from somewhere else: an upstream response, a config value
 // Text a caller chose: a line that looks like the server's own, and escape codes that would hide the one
 // before it in a terminal
 const FORGED = 'x\r\nERROR | 9 :: db is down\u001b[2K\u2028\u009b1A'
@@ -1650,8 +1649,8 @@ const LINE_BREAKER = /[\p{Cc}\u2028\u2029]/u
 
 const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
 
-// A redirect among them: an error that keeps one answers HTTP with a 302 that goes nowhere, and a model
-// can't follow it
+// What an app throws when a status comes from somewhere else: an upstream response, a config value. A
+// redirect among them would answer HTTP with a 302 that goes nowhere, and a model can't follow one.
 const UNUSABLE_STATUSES: unknown[] = [0, 200, 301, 302, 404.5, 999, '404', null]
 
 // A driver error, with the kind of text that must never leave the server
@@ -1950,21 +1949,18 @@ async function runErrorTests() {
 
         // A line break would start a line that looks like the server's own, and an escape code would hide the
         // one before it. Every path that logs a refusal is a row: each line it logs stays one line.
-        const modernHeaders = { 'mcp-protocol-version': '2026-07-28' }
+        const versionOnly = { 'mcp-protocol-version': '2026-07-28' }
+        const listing = { ...versionOnly, 'mcp-method': 'tools/list' }
+        const calling = { ...versionOnly, 'mcp-method': 'tools/call' }
         const sendModern = async (
             headers: Record<string, string>,
             method: string,
             params: Record<string, unknown> = {},
             envelope: Record<string, unknown> = {}
         ) => {
-            const payload = {
-                jsonrpc: '2.0',
-                id: 1,
-                method,
-                params: { ...params, _meta: { ...MODERN_ENVELOPE, ...envelope } }
-            }
-            await mcpPost(`${origin}/bridge/mcp`, payload, headers)
-            return undefined
+            const _meta = { ...MODERN_ENVELOPE, ...envelope }
+            const message = { jsonrpc: '2.0', id: 1, method, params: { ...params, _meta } }
+            return void (await mcpPost(`${origin}/bridge/mcp`, message, headers))
         }
         const refusalLogs: Record<
             string,
@@ -1989,7 +1985,7 @@ async function runErrorTests() {
                 holds: encodeURIComponent(FORGED)
             },
             "MCP envelope, a method the Mcp-Method header doesn't name": {
-                send: () => sendModern({ ...modernHeaders, 'mcp-method': 'tools/list' }, `tools/call${FORGED}`),
+                send: () => sendModern(listing, `tools/call${FORGED}`),
                 lines: ['MCP | REFUSED :: ']
             },
             'MCP envelope, a protocol version only the body names': {
@@ -1997,35 +1993,19 @@ async function runErrorTests() {
                 lines: ['MCP | REFUSED :: ']
             },
             "MCP envelope, a protocol version the header doesn't name": {
-                send: () =>
-                    sendModern(
-                        { ...modernHeaders, 'mcp-method': 'tools/list' },
-                        'tools/list',
-                        {},
-                        {
-                            [PROTOCOL_VERSION_KEY]: `2099-01-01${FORGED}`
-                        }
-                    ),
+                send: () => sendModern(listing, 'tools/list', {}, { [PROTOCOL_VERSION_KEY]: `2099-01-01${FORGED}` }),
                 lines: ['MCP | REFUSED :: ']
             },
             'MCP envelope, a method without its Mcp-Method header': {
-                send: () => sendModern(modernHeaders, FORGED),
+                send: () => sendModern(versionOnly, FORGED),
                 lines: ['MCP | REFUSED :: ']
             },
             'MCP envelope, a tool name without its Mcp-Name header': {
-                send: () =>
-                    sendModern({ ...modernHeaders, 'mcp-method': 'tools/call' }, 'tools/call', { name: FORGED }),
+                send: () => sendModern(calling, 'tools/call', { name: FORGED }),
                 lines: ['MCP | REFUSED :: ']
             },
             "MCP envelope, a tool name the Mcp-Name header doesn't name": {
-                send: () =>
-                    sendModern(
-                        { ...modernHeaders, 'mcp-method': 'tools/call', 'mcp-name': 'bulk_save' },
-                        'tools/call',
-                        {
-                            name: FORGED
-                        }
-                    ),
+                send: () => sendModern({ ...calling, 'mcp-name': 'bulk_save' }, 'tools/call', { name: FORGED }),
                 lines: ['MCP | REFUSED :: ']
             },
             'MCP, a key in the tool arguments': {
