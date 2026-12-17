@@ -1650,7 +1650,9 @@ const LINE_BREAKER = /[\p{Cc}\u2028\u2029]/u
 
 const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
 
-const UNUSABLE_STATUSES: unknown[] = [0, 200, 404.5, 999, '404', null]
+// A redirect among them: an error that keeps one answers HTTP with a 302 that goes nowhere, and a model
+// can't follow it
+const UNUSABLE_STATUSES: unknown[] = [0, 200, 301, 302, 404.5, 999, '404', null]
 
 // A driver error, with the kind of text that must never leave the server
 const DRIVER_ERROR = new Error('connect failed: postgres://app:secret@db')
@@ -2625,6 +2627,26 @@ async function runResponseTests() {
                 const status = await call()
                 assert(status === 401, `${surface}: got ${status}`)
             }
+        })
+
+        // Such as a guard that sends a browser to sign in. A model can't follow it, so it reads as a refusal.
+        // An LLM loop that passes only headers is left out: Express needs a request to word a redirect.
+        await test('a redirect from a middleware goes out on HTTP, and refuses a tool call with a 403', async () => {
+            responseRuns = 0
+            useResponse = (_req, res) => res.redirect('/login')
+
+            const http = await fetch(`${origin}/bridge/response.run`, {
+                method: 'POST',
+                redirect: 'manual',
+                headers: { 'content-type': 'application/json' },
+                body: '{}'
+            })
+            const location = http.headers.get('location')
+            assert(http.status === 302 && location === '/login', `HTTP: got ${http.status} to ${location}`)
+
+            const mcp = toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run'))
+            assert(isDeepStrictEqual(mcp, ACCESS_DENIED), `MCP: got ${JSON.stringify(mcp)}`)
+            assert(responseRuns === 0, `The handler ran ${responseRuns} times`)
         })
     } finally {
         server.close()
