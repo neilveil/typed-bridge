@@ -166,6 +166,8 @@ export function createEngine(settings: EngineSettings): Provider {
         ...(testFetch && { fetch: testFetch })
     })
 
+    checkClassNames(provider)
+
     // The engine builds its URLs, and decides whether a cookie is Secure, from X-Forwarded-Host
     // and -Proto. `mcpOAuth` sets both from publicUrl on every request, over anything sent.
     provider.proxy = true
@@ -202,6 +204,21 @@ export function createEngine(settings: EngineSettings): Provider {
     })
 
     return provider
+}
+
+// The engine stores each token under the name of its class. With those names shortened, everything works
+// until the last step of a sign-in, where it refuses every code and blames the client.
+function checkClassNames(provider: Provider): void {
+    if (provider.AccessToken.name === 'AccessToken') return
+
+    const message =
+        "mcpOAuth: the bundler renamed oidc-provider's classes, which breaks every sign-in. Keep class names " +
+        '(esbuild --keep-names, terser keep_classnames), or leave oidc-provider out of the bundle.'
+
+    // Before the message of an uncaught error, Node prints the line of code that threw it. In a minified
+    // bundle that is most of the file, and a container's log is cut off before the message.
+    console.error(message)
+    throw new Error(message)
 }
 
 // The store, plus the one thing the engine has no option for. A refresh may only name scopes its

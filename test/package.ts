@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { builtinModules } from 'node:module'
 import { dirname, join } from 'node:path'
+import { buildSync } from 'esbuild'
 
 const ROOT = join(__dirname, '..')
 const APP = join(ROOT, '.tmp/package-test')
@@ -123,6 +124,17 @@ async function main() {
         assert(output.trim() === 'function,function,function,function,function', output)
     })
 
+    // oidc-provider stores each token under the name of its class. With those names shortened, the server
+    // used to start, register clients and show the sign-in page, and then refuse every code.
+    await test('a minified bundle refuses to start the sign-in, unless it keeps class names', () => {
+        const minified = runBundle('sign-in.ts', { minify: true })
+        assert(minified.status === 1, `Started: ${minified.output}`)
+        assert(minified.output.includes("mcpOAuth: the bundler renamed oidc-provider's classes"), minified.output)
+
+        const kept = runBundle('sign-in.ts', { minify: true, keepNames: true })
+        assert(kept.status === 0, kept.output)
+    })
+
     console.log('\n--- The client generator ---\n')
 
     for (const compilerOptions of [
@@ -209,6 +221,24 @@ function writeTsConfig(compilerOptions: Record<string, unknown>, file = 'bridge.
 function runNode(script: string, ...args: string[]): { status: number | null; output: string } {
     const { status, stdout, stderr } = spawnSync(process.execPath, [script, ...args], { cwd: APP, encoding: 'utf8' })
     return { status, output: stdout + stderr }
+}
+
+// Runs a file of the app as one bundle with every dependency in it. esbuild comes with tsx.
+function runBundle(file: string, options: { minify?: boolean; keepNames?: boolean }) {
+    const bundle = join(APP, 'bundle.mjs')
+    buildSync({
+        ...options,
+        entryPoints: [join(APP, file)],
+        outfile: bundle,
+        bundle: true,
+        platform: 'node',
+        format: 'esm',
+        // The CommonJS packages in the bundle load Node's own modules with it
+        banner: {
+            js: `import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);`
+        }
+    })
+    return runNode(bundle)
 }
 
 // The generated client's source on one line, so a test reads its types without the formatting

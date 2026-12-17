@@ -97,7 +97,7 @@ declare module 'oidc-provider' {
         ): Promise<void>
         readonly Interaction: { find(uid: string): Promise<Interaction | undefined> }
         readonly Grant: GrantModel
-        readonly AccessToken: { find(token: string): Promise<AccessToken | undefined> }
+        readonly AccessToken: { name: string; find(token: string): Promise<AccessToken | undefined> }
         readonly Client: { find(id: string): Promise<Client | undefined> }
     }
 
