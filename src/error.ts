@@ -131,7 +131,7 @@ const isWrongKind = (issue: ValidationIssue): boolean =>
 
 // Whether a literal field, such as `kind: 'card'`, refused what was sent. It tells the variants
 // apart, so the caller means another one, however little else is wrong with this one.
-export const hasWrongTag = (issues: readonly ValidationIssue[]): boolean =>
+const hasWrongTag = (issues: readonly ValidationIssue[]): boolean =>
     issues.some(issue => {
         const values: unknown = Reflect.get(issue, 'values')
         return issue.path.length === 1 && Array.isArray(values) && values.length === 1

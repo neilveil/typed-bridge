@@ -2,7 +2,7 @@ import { IncomingHttpHeaders } from 'node:http'
 import { Request } from 'express'
 import { z } from 'zod'
 import { config } from '../config'
-import { BridgeError, hasWrongTag, toOneLine, toPublicError } from '../error'
+import { BridgeError, toOneLine, toPublicError } from '../error'
 import { getOwn } from '../helpers'
 import { AuthIdentity, runMiddlewaresForTool, ToolCaller } from '../middleware'
 import { runScript } from './script'
@@ -163,6 +163,10 @@ export function defineBridge<T extends BridgeEntries>(entries: T): ExtractHandle
 // LLM tool call, and the listed schema promises an ISO 8601 string. Honour that promise: on a
 // failed parse, convert each ISO string Zod refused as "expected date", then parse once more.
 // The second parse throws the real error if anything else is still wrong.
+//
+// Not inside a plain union: there Zod reports the issues of every variant, and choosing the variant
+// to convert took seconds for a recursive union of a few hundred bytes. A discriminated union reports
+// only those of the variant whose tag was sent, so its dates convert.
 function parseArgs(schema: z.ZodType, input: unknown): unknown {
     const firstPass = schema.safeParse(input)
     if (firstPass.success) return firstPass.data
@@ -194,7 +198,7 @@ function convertDateStrings(input: unknown, issues: readonly z.core.$ZodIssue[])
         return copy
     }
 
-    for (const path of dateRepairOf(issues, ['input'], root).paths) {
+    for (const path of datePathsOf(issues, root)) {
         let source: object = root
         let copy = copyOf(root)
         for (const key of path.slice(0, -1)) {
@@ -208,43 +212,12 @@ function convertDateStrings(input: unknown, issues: readonly z.core.$ZodIssue[])
     return copies.size ? Reflect.get(copyOf(root), 'input') : input
 }
 
-type DateRepair = { paths: PropertyKey[][]; issuesLeft: number }
-
-// Where Zod wanted a date and got an ISO string, and how many issues are left once those are
-// converted. Only the closest variant of a failed union is repaired, because another one may want
-// the same field as a string. Of two that come as close, the one with more dates knows more of
-// what was sent. A variant's issues are relative to the union's own path.
-function dateRepairOf(
-    issues: readonly z.core.$ZodIssue[],
-    parentPath: readonly PropertyKey[],
-    root: unknown
-): DateRepair {
-    const repairs = issues.map((issue): DateRepair => {
-        const path = [...parentPath, ...issue.path]
-
-        if (issue.code === 'invalid_union') {
-            const [closest] = issue.errors
-                .map(variant => ({ ...dateRepairOf(variant, path, root), wrongTag: hasWrongTag(variant) }))
-                .sort(
-                    (a, b) =>
-                        Number(a.wrongTag) - Number(b.wrongTag) ||
-                        a.issuesLeft - b.issuesLeft ||
-                        b.paths.length - a.paths.length
-                )
-            if (closest) return closest
-        }
-
-        const wantsDate = issue.code === 'invalid_type' && issue.expected === 'date'
-        return wantsDate && isISODateString(valueAt(root, path))
-            ? { paths: [path], issuesLeft: 0 }
-            : { paths: [], issuesLeft: 1 }
-    })
-
-    return {
-        paths: repairs.flatMap(repair => repair.paths),
-        issuesLeft: repairs.reduce((total, repair) => total + repair.issuesLeft, 0)
-    }
-}
+// Where Zod wanted a date and got an ISO string, as a path in `root`
+const datePathsOf = (issues: readonly z.core.$ZodIssue[], root: unknown): PropertyKey[][] =>
+    issues
+        .filter(issue => issue.code === 'invalid_type' && issue.expected === 'date')
+        .map(issue => ['input', ...issue.path])
+        .filter(path => isISODateString(valueAt(root, path)))
 
 const isIndexable = (value: unknown): value is Record<PropertyKey, unknown> =>
     typeof value === 'object' && value !== null

@@ -1463,12 +1463,12 @@ async function runSafetyAndSchemaTests() {
         assert(result.reminderCount === 4, `Expected 4 reminders, got ${result.reminderCount}`)
     })
 
-    await test('a z.date() arg accepts an ISO string inside a union', async () => {
+    await test('a z.date() arg accepts an ISO string inside a discriminated union, and when nullable', async () => {
         const unionEntries = {
             'event.move': defineEntry({
                 args: z.object({
-                    to: z.union([z.date(), z.number()]),
-                    change: z.union([
+                    to: z.date().nullable(),
+                    change: z.discriminatedUnion('kind', [
                         z.object({ kind: z.literal('once'), at: z.date() }),
                         z.object({ kind: z.literal('weekly'), from: z.date(), days: z.array(z.date()) })
                     ])
@@ -1476,7 +1476,7 @@ async function runSafetyAndSchemaTests() {
                 res: z.object({ years: z.array(z.number()) }),
                 handler: async ({ to, change }) => {
                     const dates = change.kind === 'weekly' ? [change.from, ...change.days] : [change.at]
-                    return { years: [new Date(to).getUTCFullYear(), ...dates.map(date => date.getUTCFullYear())] }
+                    return { years: [to, ...dates].map(date => date?.getUTCFullYear() ?? 0) }
                 }
             })
         }
@@ -1490,45 +1490,24 @@ async function runSafetyAndSchemaTests() {
         assert(isDeepStrictEqual(result, { years: [2026, 2027, 2028, 2029] }), `Got ${JSON.stringify(result)}`)
     })
 
-    // Every variant's dates used to be converted, so a date in one broke the string in another
-    await test('an ISO string becomes a date only where the matching variant of a plain union wants one', async () => {
+    // Converting dates in a plain union meant choosing a variant from the issues of all of them, which Zod
+    // shares between variants: a recursive union of a few hundred bytes held up the server for seconds.
+    // A discriminated union reports the issues of the variant whose tag was sent, and only those.
+    await test('an ISO string becomes a date in a discriminated union, and never inside a plain union', async () => {
         const isoDay = '2026-01-01'
         const day = new Date(isoDay)
 
-        const period = z.union([
-            z.object({ type: z.literal('range'), from: z.date(), to: z.date() }),
-            z.object({ type: z.literal('month'), from: z.string(), until: z.date() })
-        ])
-        const crossed = z.union([z.object({ a: z.date(), b: z.string() }), z.object({ a: z.string(), b: z.date() })])
+        const range = z.object({ type: z.literal('range'), from: z.date(), to: z.date() })
+        const month = z.object({ type: z.literal('month'), from: z.string(), until: z.date() })
+        const period = z.discriminatedUnion('type', [range, month])
+
         const accepted: [z.ZodType, Record<string, unknown>, unknown][] = [
             [period, { type: 'range', from: isoDay, to: isoDay }, { type: 'range', from: day, to: day }],
             [period, { type: 'month', from: isoDay, until: isoDay }, { type: 'month', from: isoDay, until: day }],
             [
-                z.object({ periods: z.array(z.union([z.null(), period])) }),
+                z.object({ periods: z.array(period.nullable()) }),
                 { periods: [null, { type: 'month', from: isoDay, until: isoDay }] },
                 { periods: [null, { type: 'month', from: isoDay, until: day }] }
-            ],
-            [crossed, { a: isoDay, b: 'x' }, { a: day, b: 'x' }],
-            [crossed, { a: 'x', b: isoDay }, { a: 'x', b: day }],
-            // Either variant will do, as long as one of them does
-            [crossed, { a: isoDay, b: isoDay }, { a: day, b: isoDay }],
-            // More dates don't make up for a field that is missing
-            [
-                z.union([
-                    z.object({ a: z.date(), b: z.date(), note: z.string() }),
-                    z.object({ a: z.string(), c: z.date() })
-                ]),
-                { a: isoDay, b: isoDay, c: isoDay },
-                { a: isoDay, c: day }
-            ],
-            // The first variant has its dates, but refuses what they say
-            [
-                z.union([
-                    z.object({ at: z.date().max(new Date('2025-12-31')) }),
-                    z.object({ at: z.date(), approvedAt: z.date() })
-                ]),
-                { at: isoDay, approvedAt: isoDay },
-                { at: day, approvedAt: day }
             ]
         ]
         for (const [args, input, expected] of accepted) {
@@ -1536,22 +1515,28 @@ async function runSafetyAndSchemaTests() {
             assert(isDeepStrictEqual(parsed, expected), format('%j: got %o', input, parsed))
         }
 
+        const refused: [z.ZodType, Record<string, unknown>, string][] = [
+            [
+                z.union([range, month]),
+                { type: 'month', from: isoDay, until: isoDay },
+                'until: Invalid input: expected date, received string'
+            ],
+            [z.object({ at: z.date().or(z.null()) }), { at: isoDay }, 'at: Invalid input']
+        ]
+        for (const [args, input, expected] of refused) {
+            const { message } = (await rejectionOf(() => parsedBy(args, input))) as BridgeError
+            assert(message === expected, format('%j: expected "%s", got "%s"', input, expected, message))
+        }
+
         // What is still wrong is all that the error names
-        const plan = z.union([
+        const plan = z.discriminatedUnion('kind', [
             z.object({ kind: z.literal('once'), day: z.date() }),
-            z.object({ kind: z.literal('daily'), day: z.string(), limit: z.number() }),
             z.object({ kind: z.literal('range'), day: z.date(), end: z.date(), limit: z.number() })
         ])
-        for (const input of [
-            { kind: 'daily', day: isoDay, limit: '10' },
-            { kind: 'range', day: isoDay, end: isoDay, limit: '10' }
-        ]) {
-            const { message } = (await rejectionOf(() => parsedBy(plan, input))) as BridgeError
-            assert(
-                message === 'limit: Invalid input: expected number, received string',
-                `${input.kind}: got "${message}"`
-            )
-        }
+        const { message } = (await rejectionOf(() =>
+            parsedBy(plan, { kind: 'range', day: isoDay, end: isoDay, limit: '10' })
+        )) as BridgeError
+        assert(message === 'limit: Invalid input: expected number, received string', `Got "${message}"`)
     })
 
     // Each date used to copy the whole array it sits in: 50,000 of them blocked the server for a minute
