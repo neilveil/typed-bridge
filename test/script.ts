@@ -629,8 +629,16 @@ async function main() {
         await expectReject(() => runScriptTool(`   `), 'non-empty')
     })
 
-    await test('a thrown error inside the script surfaces to the caller', async () => {
+    await test('a thrown error inside the script surfaces to the caller, with its name', async () => {
         await expectReject(() => runScriptTool(`throw new Error('boom')`), 'boom')
+        // Without the name, the text of this one says too little to fix the script
+        await expectReject(() => runScriptTool(`return missing.length`), 'ReferenceError: ')
+    })
+
+    await test('callTool needs no arguments, and a tool that returns nothing gives null', async () => {
+        const nothing = { 'cache.warm': readEntry(async () => undefined) }
+        const result = await runOver(nothing, `return { warmed: await callTool('cache_warm') }`)
+        assert(JSON.stringify(result) === '{"warmed":null}', `Got ${JSON.stringify(result)}`)
     })
 
     // --- regressions ---
