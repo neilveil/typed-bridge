@@ -532,6 +532,24 @@ async function main() {
         assert(runs === 0, `The script was over, and ${runs} of its calls still ran`)
     })
 
+    // The timer that ends a script can't fire while the server works through the calls it made, and
+    // checking their arguments is such work too
+    await test('calls made at once stop at the timeout, however long each one blocks', async () => {
+        let runs = 0
+        const blocking = readEntry(async () => {
+            const startedAt = Date.now()
+            while (Date.now() - startedAt < 100);
+            runs++
+        })
+        const { message, elapsedMs } = await failureOf(() =>
+            withLimits({ timeoutMs: 300 }, () =>
+                runOver({ blocking }, `await Promise.all(Array.from({ length: 12 }, () => callTool('blocking')))`)
+            )
+        )
+        assert(message === 'Script timed out after 300 ms', `Unexpected message "${message}"`)
+        assert(elapsedMs < 700 && runs < 5, `${runs} calls ran, and held up the server for ${elapsedMs} ms`)
+    })
+
     // A sandbox addresses sizes with 32 bits, in which 4 GB is 0
     await test('a memoryBytes larger than a sandbox can get still runs scripts', async () => {
         for (const memoryBytes of [4 * 2 ** 30, Infinity]) {
@@ -693,6 +711,30 @@ async function main() {
             message === 'callTool("count") arguments are too large (300011 characters, limit 262144)',
             `Unexpected message ${JSON.stringify(message)}`
         )
+    })
+
+    // The server keeps the arguments of a call until its handler is done. Fifty calls with the largest
+    // ones, in each of ten scripts, used to take more memory than the process has.
+    await test('calls still running share one limit on their arguments, which comes free again', async () => {
+        const gate = Promise.withResolvers<string>()
+        const gated = { gated: readEntry(() => gate.promise), quick: readEntry(async () => gate.resolve('ran')) }
+        const outcomes = await runOver(
+            gated,
+            `
+            const text = 'x'.repeat(100000)
+            const large = () => callTool('gated', { text }).catch(error => error.message)
+            const first = [large(), large()]
+            const refused = await Promise.race([large(), callTool('quick')])
+            return [refused, ...await Promise.all(first), await large()]
+        `
+        )
+        const expected = [
+            'callTool("gated") arguments are too large (100011 characters, limit 62122 until other calls finish)',
+            'ran',
+            'ran',
+            'ran'
+        ]
+        assert(isDeepStrictEqual(outcomes, expected), `Got ${JSON.stringify(outcomes)}`)
     })
 
     // Copying text out of a full sandbox gives an empty one, which is no arguments at all

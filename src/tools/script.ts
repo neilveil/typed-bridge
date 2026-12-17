@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createContext, Script } from 'node:vm'
 import {
     errors,
@@ -53,8 +54,8 @@ const GUEST_STACK_BYTES = 256 * 1024
 // QuickJS stops its own loops at the deadline. The watchdog comes this much later, for what's left.
 const WATCHDOG_GRACE_MS = 100
 
-// For the arguments of one callTool. A one-line script could otherwise build some that take more memory
-// than the process has.
+// For the arguments of all the callTools a script is waiting for. A one-line script could otherwise build
+// some that take more memory than the process has, and the server keeps them until the handler is done.
 const MAX_ARGS_CHARS = DEFAULT_BODY_LIMIT_BYTES
 
 // For the name of a tool, which errors repeat
@@ -120,6 +121,7 @@ async function runInSandbox(
 
     const run: ScriptRun = {
         vm,
+        deadline,
         waiting: new Map(),
         enterGuest: work => {
             const timeLeft = deadline - Date.now()
@@ -188,6 +190,7 @@ const timeoutError = (timeoutMs: number): BridgeError => new BridgeError(`Script
 // What the parts of one run share
 type ScriptRun = {
     vm: QuickJSContext
+    deadline: number
     // Takes the answer of each callTool the script has made and not heard back from
     waiting: Map<number, (answer: ToolAnswer) => void>
     // The only way to touch `vm` once the script's code is in it. Almost anything can run guest code
@@ -313,9 +316,10 @@ function copyString(vm: QuickJSContext, handle: QuickJSHandle): string {
 // guest promise those two belong to with the JSON of the tool result, or with an error. The guest
 // makes that promise itself: `vm.newPromise` fails whenever it has to grow the sandbox's memory.
 function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries, ctx: RunScriptContext): void {
-    const { vm, waiting } = run
+    const { vm, deadline, waiting } = run
     const { maxToolCalls } = config.script
     let callCount = 0
+    let waitingArgsChars = 0
 
     // Throws in the script, where callTool turns it into a rejection
     const refuse = (message: string) => ({ error: vm.newError(message) })
@@ -340,11 +344,15 @@ function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries,
         const name = copyString(vm, nameHandle)
 
         const argsLength = lengthOf(vm, argsHandle)
-        if (argsLength > MAX_ARGS_CHARS)
+        const argsLimit = MAX_ARGS_CHARS - waitingArgsChars
+        if (argsLength > argsLimit)
             return refuse(
-                `callTool("${name}") arguments are too large (${argsLength} characters, limit ${MAX_ARGS_CHARS})`
+                `callTool("${name}") arguments are too large (${argsLength} characters, limit ${argsLimit}${
+                    waitingArgsChars ? ' until other calls finish' : ''
+                })`
             )
         const argsJson = copyString(vm, argsHandle)
+        waitingArgsChars += argsLength
 
         // The guest's own references end when this function returns
         const resolve = resolveHandle.dup()
@@ -352,6 +360,7 @@ function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries,
 
         waiting.set(callNumber, answer => {
             waiting.delete(callNumber)
+            waitingArgsChars -= argsLength
             try {
                 run.enterGuest(() => {
                     // Reject with a guest Error, not a bare string, so the idiomatic
@@ -374,14 +383,14 @@ function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries,
             }
         })
 
-        void answerToolCall(waiting, bridge, entries, { name, argsJson, callNumber }, ctx)
+        void answerToolCall(waiting, bridge, entries, { name, argsJson, callNumber, deadline }, ctx)
     })
 
     vm.setProp(vm.global, '__callToolRaw', callToolRaw)
     callToolRaw.dispose()
 }
 
-type ScriptToolCall = { name: string; argsJson: string; callNumber: number }
+type ScriptToolCall = { name: string; argsJson: string; callNumber: number; deadline: number }
 
 // Runs one callTool and hands its answer to the script, if it is still there. A handler can go on
 // for minutes after its script was cut off, so this holds only `waiting`, which is empty by then,
@@ -394,11 +403,12 @@ async function answerToolCall(
     ctx: RunScriptContext
 ): Promise<void> {
     // The guest code that made the call has to return first. Until then its watchdog is running,
-    // and would cut off the app's handler too.
-    await null
+    // and would cut off the app's handler too. Each call gets a turn of its own, because in a shared one
+    // all of them would pass the check below before the first has done its work.
+    await nextTurn()
 
-    // That code ran until the timeout, so nobody is there for the answer
-    if (!waiting.has(call.callNumber)) return
+    // Its script is over, or out of time, so nobody is there for the answer
+    if (!waiting.has(call.callNumber) || Date.now() > call.deadline) return
 
     let answer: ToolAnswer
     try {
