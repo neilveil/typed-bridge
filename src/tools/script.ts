@@ -536,8 +536,9 @@ function toScriptError(error: unknown): unknown {
     const guestError: unknown = Object(error).cause
     const { name, message } = isNamedError(guestError) ? guestError : { name: '', message: String(guestError) }
 
-    // With no memory left for the error, or for its text, QuickJS gives one of these
-    if (['', 'null', '[object Object]'].includes(message))
+    // With no memory left for the error, or for its text, QuickJS gives one of these. A script can
+    // also throw them, `throw undefined` for one.
+    if (['', 'null', 'undefined', '[object Object]'].includes(message))
         return new BridgeError('Script threw something without a message, or ran out of memory')
 
     return new BridgeError((name && name !== 'Error' ? `${name}: ${message}` : message).slice(0, MAX_ERROR_CHARS))

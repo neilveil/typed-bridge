@@ -906,7 +906,16 @@ async function main() {
     })
 
     await test('an error without a message still says that the script threw', async () => {
-        for (const thrown of ['new Error()', `''`, `new Error('x'.repeat(3e7))`, '{ code: 5 }', 'null']) {
+        for (const thrown of [
+            'new Error()',
+            `''`,
+            `new Error('x'.repeat(3e7))`,
+            '{ code: 5 }',
+            'null',
+            'undefined',
+            // Runs out of memory inside the builtin
+            `'a'.repeat(1e7).localeCompare('b'.repeat(1e7))`
+        ]) {
             const { message } = await failureOf(() => runScriptTool(`throw ${thrown}`))
             assert(message.startsWith('Script threw'), `${thrown}: unexpected message "${message}"`)
         }
