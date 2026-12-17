@@ -295,13 +295,18 @@ type ObjectSchema = JSONSchema & { type: 'object' }
 export function toToolInputSchema(args?: z.ZodType): ObjectSchema {
     if (!args) return { type: 'object', properties: {}, additionalProperties: false }
 
-    const { $defs = {}, ...root }: JSONSchema = schemaToJSONSchema(args, 'input')
-    const objectSchema = mergeObjects(objectVariantsOf(root, $defs), 'anyOf')
+    const schema: JSONSchema = schemaToJSONSchema(args, 'input')
+    if (isObjectSchema(schema)) return schema
+
+    // Converted again as a field, because a recursive schema refers to itself as the root ('#').
+    // That would be the merged object below, which leaves out everything that isn't one.
+    const { properties = {}, $defs }: JSONSchema = schemaToJSONSchema(z.object({ args }), 'input')
+    const objectSchema = mergeObjects(objectVariantsOf(properties.args, $defs ?? {}), 'anyOf')
     // `z.any()` and the like, which JSON Schema has no fields for: the entry does take arguments
     if (!objectSchema) return { type: 'object', properties: {} }
 
-    // Recursive and shared schemas are listed once here, and referred to from the fields
-    return Object.keys($defs).length ? { ...objectSchema, $defs } : objectSchema
+    // Recursive and shared schemas are listed once here, if a field refers to them
+    return JSON.stringify(objectSchema).includes('"$ref":"#/$defs/') ? { ...objectSchema, $defs } : objectSchema
 }
 
 // The object shapes a value of `schema` can take. Anything else in a union (a null, a string) can't

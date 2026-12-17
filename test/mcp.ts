@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { format, isDeepStrictEqual } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv'
 import { AuthInfo, OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { createBridge, CreateBridgeOptions } from '../src/bridge'
@@ -1068,6 +1069,9 @@ const treeNode = z.object({
     }
 })
 
+// Recursive, and not always an object
+const condition: z.ZodType = z.union([z.string(), z.object({ and: z.array(z.lazy(() => condition)) })])
+
 // Every args root whose JSON Schema is not an object by itself
 const rootEntries = {
     'tree.save': defineEntry({
@@ -1092,6 +1096,11 @@ const rootEntries = {
             .and(z.union([z.object({ team: z.string() }), z.object({ user: z.string() })])),
         res: z.string(),
         handler: async args => args.cursor
+    }),
+    'row.filter': defineEntry({
+        args: condition,
+        res: z.string(),
+        handler: async args => JSON.stringify(args)
     }),
     // Listed as a `$ref` to its own definition
     'user.save': defineEntry({
@@ -1258,7 +1267,10 @@ async function runSafetyAndSchemaTests() {
         assert(isDeepStrictEqual(nullable.required, ['text']), `nullable: got ${JSON.stringify(nullable)}`)
 
         const reused = toToolInputSchema(rootEntries['user.save'].args) as ListedSchema
-        assert(isDeepStrictEqual(reused.required, ['name']), `a $ref: got ${JSON.stringify(reused)}`)
+        assert(
+            isDeepStrictEqual(reused.required, ['name']) && !reused.$defs,
+            `a $ref, with nothing left that refers to it: got ${JSON.stringify(reused)}`
+        )
 
         const intersected = toToolInputSchema(rootEntries['page.list'].args) as ListedSchema
         assert(
@@ -1266,6 +1278,29 @@ async function runSafetyAndSchemaTests() {
                 isDeepStrictEqual(intersected.required, ['cursor']),
             `intersection: got ${JSON.stringify(intersected)}`
         )
+    })
+
+    // Only the objects of a union are listed, but what is recursive in it can still be any of it
+    await test('a recursive union as args is listed with everything it takes further down', () => {
+        const linked: z.ZodType = z.lazy(() => z.object({ next: linked }).nullable())
+        const cases: [string, z.ZodType, unknown[], unknown][] = [
+            ['a union', condition, [{ and: ['a', { and: ['b'] }] }], { and: [1] }],
+            ['a nullable', linked, [{ next: null }, { next: { next: null } }], { next: 'a' }],
+            ['z.json()', z.json(), [{ a: 1 }, { a: { b: [1, 'x', null] } }], []]
+        ]
+        for (const [name, args, accepted, refused] of cases) {
+            const listed = toToolInputSchema(args)
+            const validate = new AjvJsonSchemaValidator().getValidator(listed)
+            for (const value of accepted) {
+                assert(args.safeParse(value).success, `${name}: Zod refuses ${JSON.stringify(value)}`)
+                const { valid, errorMessage } = validate(value)
+                assert(
+                    valid,
+                    `${name}: ${JSON.stringify(value)} is refused: ${errorMessage} by ${JSON.stringify(listed)}`
+                )
+            }
+            assert(!validate(refused).valid, `${name}: ${JSON.stringify(refused)} is accepted`)
+        }
     })
 
     // A closed object without fields tells the model to send nothing, and a client may drop what it does send
