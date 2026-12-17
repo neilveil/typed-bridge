@@ -1,6 +1,8 @@
 import type { ToolSurface } from '../tools'
 
-interface config {
+// Exported along with the value, so an app that exports `tbConfig` inside something of its own can
+// emit declarations for it
+export interface config {
     logs: {
         request: boolean
         response: boolean

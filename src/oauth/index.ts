@@ -10,6 +10,8 @@ import { OAuthStore } from './store'
 export { memoryStore } from './store'
 export type { OAuthStore } from './store'
 export type { OAuthEntries, OAuthRequestDetails } from './entries'
+// What `oauth.entries` is made of, for an app that exports it and emits declarations
+export type { ToolAnnotations } from '../tools'
 
 export type MCPOAuthOptions = {
     // The app's public origin, e.g. 'https://api.example.com'. The issuer is '<publicUrl>/oauth'.

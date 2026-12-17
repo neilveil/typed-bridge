@@ -18,7 +18,7 @@ const PACKAGE = join(APP, 'node_modules/typed-bridge')
 // The readme's quick start, plus the other values an app tends to export without a type of their own
 const BRIDGE_SOURCE = `
 import type { CorsOptions } from 'cors'
-import { createBridge, defineBridge, defineEntry, getTools, z, type CreateBridgeOptions } from 'typed-bridge'
+import { createBridge, defineBridge, defineEntry, getTools, tbConfig, z, type CreateBridgeOptions } from 'typed-bridge'
 
 export const fetch = defineEntry({
     description: 'Fetch a user by ID',
@@ -30,6 +30,7 @@ export const fetch = defineEntry({
 
 export const entries = { 'user.fetch': fetch }
 export const tools = getTools(entries)
+export const settings = { bridge: tbConfig }
 export const start = () => createBridge(defineBridge(entries), 8080, '/bridge', { entries, mcp: true })
 
 // An app that has @types/cors can still pass its own options object
@@ -37,6 +38,20 @@ const corsOptions: CorsOptions = { origin: ['https://app.example.com', /\\.examp
 export const options: CreateBridgeOptions = { cors: corsOptions }
 
 export default defineBridge(entries)
+`
+
+// A package of a monorepo that holds only the sign-in, so nothing in it imports 'typed-bridge' itself
+const SIGN_IN_SOURCE = `
+import { mcpOAuth, memoryStore } from 'typed-bridge/oauth'
+
+export const oauth = mcpOAuth({
+    publicUrl: 'https://api.example.com',
+    secret: 'at-least-32-characters-of-a-secret',
+    loginUrl: 'https://app.example.com/connect',
+    subject: context => context.userId,
+    store: memoryStore()
+})
+export const oauthEntries = oauth.entries
 `
 
 let passed = 0
@@ -68,19 +83,26 @@ async function main() {
         ['esnext', 'bundler'],
         ['commonjs', 'node10']
     ])
-        await test(`an exported bridge compiles with declaration: true under ${moduleResolution}`, () => {
-            writeTsConfig({
-                module,
-                moduleResolution,
-                target: 'es2022',
-                strict: true,
-                esModuleInterop: true,
-                declaration: true,
-                outDir: 'out'
+        for (const [what, file] of [
+            ['bridge', 'bridge.ts'],
+            ['sign-in', 'sign-in.ts']
+        ])
+            await test(`an exported ${what} compiles with declaration: true under ${moduleResolution}`, () => {
+                writeTsConfig(
+                    {
+                        module,
+                        moduleResolution,
+                        target: 'es2022',
+                        strict: true,
+                        esModuleInterop: true,
+                        declaration: true,
+                        outDir: 'out'
+                    },
+                    file
+                )
+                const { status, output } = runNode(require.resolve('typescript/bin/tsc'), '--project', APP)
+                assert(status === 0, output)
             })
-            const { status, output } = runNode(require.resolve('typescript/bin/tsc'), '--project', APP)
-            assert(status === 0, output)
-        })
 
     // A package without types of its own needs an @types package in the app. Without one, what it
     // types is silently `any`.
@@ -177,10 +199,11 @@ function installPackage() {
 
     writeFileSync(join(APP, 'package.json'), '{ "name": "app", "private": true }')
     writeFileSync(join(APP, 'bridge.ts'), BRIDGE_SOURCE)
+    writeFileSync(join(APP, 'sign-in.ts'), SIGN_IN_SOURCE)
 }
 
-function writeTsConfig(compilerOptions: Record<string, unknown>) {
-    writeFileSync(join(APP, 'tsconfig.json'), JSON.stringify({ compilerOptions, files: ['bridge.ts'] }))
+function writeTsConfig(compilerOptions: Record<string, unknown>, file = 'bridge.ts') {
+    writeFileSync(join(APP, 'tsconfig.json'), JSON.stringify({ compilerOptions, files: [file] }))
 }
 
 function runNode(script: string, ...args: string[]): { status: number | null; output: string } {
