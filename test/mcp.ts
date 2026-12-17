@@ -1562,6 +1562,19 @@ const errorEntries = {
         res: z.object({ ok: z.boolean() }),
         handler: async () => ({ ok: true })
     }),
+    // Every field takes one of several kinds of value
+    'post.save': defineEntry({
+        args: z.object({
+            priority: z.union([z.literal('low'), z.literal('normal'), z.literal('high')]).optional(),
+            content: z.union([z.string(), z.array(z.object({ type: z.literal('text'), text: z.string() }))]).optional(),
+            author: z.union([z.string(), z.strictObject({ id: z.number() })]).optional(),
+            size: z
+                .union([z.string(), z.union([z.object({ mm: z.number() }), z.object({ inch: z.number() })])])
+                .optional()
+        }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    }),
     // Zod 4's ZodError, built by hand, is not an Error instance
     'signup.create': defineEntry({
         args: z.object({ email: z.string() }),
@@ -1623,6 +1636,24 @@ async function runErrorTests() {
             assert(error.status === 400, `Expected 400, got ${error.status}`)
             assert(error.message.startsWith('payments/0/iban: '), `Got "${error.message}"`)
             assert(!error.message.includes('number'), `The other variant is listed too: "${error.message}"`)
+        })
+
+        // One variant's rule used to read as the only one: "expected string" for a list with a typo in it
+        await test('a failed union never names the rule of a variant for another kind of value', async () => {
+            const cases: [Record<string, unknown>, string][] = [
+                [{ priority: 'urgent' }, 'priority: Invalid input'],
+                [
+                    { content: [{ type: 'text', txt: 'hi' }] },
+                    'content/0/text: Invalid input: expected string, received undefined'
+                ],
+                [{ author: { id: 1, name: 'x' } }, 'author: Unrecognized key: "name"'],
+                [{ size: { mm: '5' } }, 'size/mm: Invalid input: expected number, received string'],
+                [{ size: 5 }, 'size: Invalid input']
+            ]
+            for (const [args, expected] of cases) {
+                const { message } = await callLLM('post.save', args)
+                assert(message === expected, `${JSON.stringify(args)}: expected "${expected}", got "${message}"`)
+            }
         })
 
         await test('issues inside failed unions count towards the 20 listed', async () => {

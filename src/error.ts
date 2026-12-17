@@ -106,19 +106,28 @@ const flattenIssues = (issues: ValidationIssue[]): string => {
 }
 
 // A failed union says only "Invalid input". What the caller can act on is why each variant
-// refused the value, so the variant that came closest speaks for it.
+// refused the value, so the variant that came closest speaks for it. One that takes another kind
+// of value altogether never does: its rule would read as the only one there is.
 const toSpecificIssues = (issue: ValidationIssue): ValidationIssue[] => {
     const variants: unknown = Reflect.get(issue, 'errors')
     if (!Array.isArray(variants)) return [issue]
 
     const [closest] = variants
         .map(variantIssues => (Array.isArray(variantIssues) ? variantIssues.filter(isValidationIssue) : []))
-        .filter(variantIssues => variantIssues.length)
+        .map(variantIssues => variantIssues.flatMap(toSpecificIssues))
+        .filter(variantIssues => variantIssues.length && !variantIssues.some(isWrongKind))
         .sort((a, b) => a.length - b.length)
     if (!closest) return [issue]
 
-    return closest.flatMap(nested => toSpecificIssues({ ...nested, path: [...issue.path, ...nested.path] }))
+    return closest.map(nested => ({ ...nested, path: [...issue.path, ...nested.path] }))
 }
+
+// What Zod answers when the value as a whole is not what a variant takes. A nested union still
+// among them has no variant left to speak for it.
+const WRONG_KIND_CODES: unknown[] = ['invalid_type', 'invalid_value', 'invalid_union']
+
+const isWrongKind = (issue: ValidationIssue): boolean =>
+    !issue.path.length && WRONG_KIND_CODES.includes(Reflect.get(issue, 'code'))
 
 // The `type` body-parser gives its errors ('entity.too.large', 'charset.unsupported', …)
 const BODY_ERROR_TYPE = /^(entity|charset|encoding|request|parameters|querystring)\./
