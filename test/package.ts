@@ -125,6 +125,18 @@ async function main() {
         assert(client.includes('Promise<{ id: number; name?: string; }>'), client)
     })
 
+    // What an alias it can't follow brings in is `any` in the client, without an error
+    await test("the app's own path aliases are followed", () => {
+        writeFileSync(
+            join(APP, 'aliased.ts'),
+            `import { defineBridge } from 'typed-bridge'
+             import { fetch } from '@/bridge'
+             export default defineBridge({ 'user.fetch': fetch })`
+        )
+        writeTsConfig({ module: 'esnext', paths: { '@/*': ['./*'] } })
+        assertClientTypes(generateClient('./aliased.ts'))
+    })
+
     // npm puts the app's TypeScript next to rollup-plugin-dts, and version 7 exports nothing but
     // its version number
     await test("it works next to the app's own TypeScript 7", () => {
@@ -177,12 +189,12 @@ function runNode(script: string, ...args: string[]): { status: number | null; ou
 }
 
 // The generated client's source on one line, so a test reads its types without the formatting
-function generateClient(): string {
+function generateClient(source = './bridge.ts'): string {
     const destination = join(APP, 'client.ts')
     rmSync(destination, { force: true })
 
     const cli = join(PACKAGE, 'dist/scripts/cli.js')
-    const { status, output } = runNode(cli, 'gen-typed-bridge-client', '--src', './bridge.ts', '--dest', './client.ts')
+    const { status, output } = runNode(cli, 'gen-typed-bridge-client', '--src', source, '--dest', './client.ts')
     assert(status === 0, output)
 
     const client = readFileSync(destination, 'utf8')
