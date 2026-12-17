@@ -3131,6 +3131,12 @@ const accountEntries = {
         res: accountSchema.meta({ id: 'test/OtherAccount' }).describe('An account'),
         handler: async () => accountRow
     }),
+    // Zod builds these on `.overwrite()`, which a result is parsed with too
+    'account.tidied': defineEntry({
+        ...readOnly,
+        res: accountSchema.extend({ email: z.string().trim().toLowerCase() }),
+        handler: async () => ({ ...accountRow, email: 'neil@example.test' })
+    }),
     'account.verify': defineEntry({
         ...readOnly,
         res: accountSchema.refine(async account => account.id === 1),
@@ -3179,6 +3185,13 @@ async function runReturnedResultTests() {
             for (const name of ['account_get', 'account_named', 'account_described'])
                 for (const { json } of await callBothWays(name))
                     assert(isDeepStrictEqual(json, { id: 1 }), `${name}: got ${JSON.stringify(json)}`)
+        })
+
+        // Treating every `.overwrite()` as a transform would leave such a `res` unparsed, so the
+        // undeclared field would leak
+        await test('a res that trims or lowercases a string still strips undeclared fields', async () => {
+            for (const { json } of await callBothWays('account_tidied'))
+                assert(isDeepStrictEqual(json, { id: 1, email: 'neil@example.test' }), `Got ${JSON.stringify(json)}`)
         })
 
         // Only MCP promises a client the shape of `res`

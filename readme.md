@@ -268,7 +268,7 @@ Set `readOnlyHint` on every entry that changes nothing, and only on those: a cli
 
 ### What a tool returns
 
-When `res` is a `z.object`, the tool gets it as its `outputSchema`, and the handler's result is parsed with `res` before it goes out over MCP, on a direct call, through `tool_use` and inside `tool_script` alike. Keys you didn't declare are stripped, so they never reach the client. A result that doesn't match `res` is logged and returned as the tool error "Result did not match the declared schema".
+When `res` is a `z.object`, the tool gets it as its `outputSchema`, and the handler's result is parsed with `res` before it goes out over MCP, on a direct call, through `tool_use` and inside `tool_script` alike. Keys you didn't declare are stripped, so they never reach the client. A result that doesn't match `res` is logged and returned as the tool error "Result did not match the declared schema". Parsing also applies what `res` does to a value: `.default()` and `.catch()` fill one in, and `.overwrite()` changes one, as `.trim()` and `.toLowerCase()` do. HTTP and LLM calls skip that, so return finished values and make such changes in the handler.
 
 Everything else goes out as the handler returned it, undeclared keys included, so return only what the caller may see:
 
