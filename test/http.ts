@@ -156,6 +156,21 @@ async function main() {
         assert(!logs.some(line => line.startsWith('ERROR')), `Logged ${logs.join('\n').slice(0, 200)}`)
     })
 
+    // Args hold what users typed, so an app turns them off on their own
+    await test('argsOnError and contextOnError each hide only their own line', async () => {
+        for (const [hidden, kept] of [
+            ['argsOnError', 'CONTEXT'],
+            ['contextOnError', 'ARGS']
+        ] as const) {
+            tbConfig.logs[hidden] = false
+            const { logs } = await captureLogs(() => call('log.broken', {})).finally(
+                () => (tbConfig.logs[hidden] = true)
+            )
+            const lines = logs.map(line => line.split(' ')[0]).join()
+            assert(lines === `ERROR,${kept}`, `${hidden} off: logged ${lines}`)
+        }
+    })
+
     console.log('\n--- Results ---\n')
 
     for (const [entry, expected] of [
@@ -231,18 +246,58 @@ async function main() {
         assert(http.status === 200 && mcp.status === 200, `Expected 200 twice, got ${http.status} and ${mcp.status}`)
     })
 
+    await test('bodyLimit lowers it on HTTP, forms and MCP', async () => {
+        for (const bodyLimit of ['1.5kb', 1536]) {
+            const smaller = await startBridge({ bodyLimit })
+            const form = { 'content-type': 'application/x-www-form-urlencoded' }
+            const statusesFor = async (size: number) => {
+                const text = 'x'.repeat(size)
+                const http = await post(`${smaller.origin}/bridge/body.length`, JSON.stringify({ text }))
+                const asForm = await post(`${smaller.origin}/bridge/body.length`, `text=${text}`, form)
+                const mcp = await callMCPTool(`${smaller.origin}/bridge/mcp`, size)
+                return [http.status, asForm.status, mcp.status].join()
+            }
+            const accepted = await statusesFor(1200)
+            const refused = await statusesFor(1600)
+            stop(smaller.server)
+
+            assert(accepted === '200,200,200', `${bodyLimit}: 1,200 characters got ${accepted}`)
+            assert(refused === '413,413,413', `${bodyLimit}: 1,600 characters got ${refused}`)
+        }
+    })
+
+    // The body parser reads a limit it doesn't understand as no limit at all
+    await test('a bodyLimit that is not a size stops startup', () => {
+        for (const bodyLimit of ['1 megabyte', '', '-1kb']) {
+            let message = ''
+            try {
+                stop(createBridge(defineBridge(entries), 0, '/bridge', { bodyLimit }).server)
+            } catch (error: unknown) {
+                message = String(error)
+            }
+            assert(message.includes(`invalid bodyLimit "${bodyLimit}"`), `"${bodyLimit}": got "${message}"`)
+        }
+    })
+
+    await test('a form the parser refuses is answered in JSON', async () => {
+        const form = { 'content-type': 'application/x-www-form-urlencoded' }
+        const { status, text } = await post(`${origin}/bridge/body.length`, 'a=1&'.repeat(1001), form)
+        assert(status === 413 && text === '{"error":"Request body too large!"}', `Got ${status} ${text.slice(0, 200)}`)
+    })
+
     console.log('\n--- Requests in progress ---\n')
 
     const activeRequests = async (): Promise<number> =>
         (await (await fetch(`${origin}/bridge/health`)).json()).activeRequests
 
     await test('a client that disconnects no longer counts as active', async () => {
-        const before = await activeRequests()
+        // The health check doesn't count itself
+        await until(async () => (await activeRequests()) === 0, 'the earlier calls to end')
         const clients = Array.from({ length: 3 }, () => hangingCall(`${origin}/bridge/call.hang`))
-        await until(async () => (await activeRequests()) === before + 3, 'the three calls to count as active')
+        await until(async () => (await activeRequests()) === 3, 'the three calls to count as active')
 
         clients.forEach(client => client.destroy())
-        await until(async () => (await activeRequests()) === before, 'the count to go back down')
+        await until(async () => (await activeRequests()) === 0, 'the count to go back down')
     })
 
     await test('the RES line has its own request ID, and says when the client left', async () => {
