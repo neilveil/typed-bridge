@@ -58,12 +58,14 @@ export const createMiddleware = (pattern: string, handler: Middleware['handler']
 // connection: a guard that only calls `res.sendStatus(401)` or drops the caller has refused,
 // so nothing after it may run.
 // Surface-agnostic: the HTTP path passes the real Express req/res; tool surfaces pass a
-// derived req and a response that goes nowhere.
+// derived req and a response that goes nowhere, with the request the call came in on, if any,
+// as `callerReq`.
 // `auth` is written last, so neither a caller nor a middleware can set `context.auth`.
 export const runMiddlewares = async (
     name: string,
     req: Request,
     res: Response,
+    callerReq: Request | undefined,
     auth?: AuthIdentity
 ): Promise<{ blocked: boolean; context: any }> => {
     let context: any = {}
@@ -74,12 +76,12 @@ export const runMiddlewares = async (
 
     for (const middleware of matching) {
         // On a tool call the response goes nowhere, but a real request still holds the caller's connection,
-        // and a middleware can end it there. Only an end during the middleware counts: an LLM loop may go on
-        // after its own request has closed.
-        const wasConnected = isConnected(req)
+        // and a middleware can end it there. Only a loss during the middleware counts: an LLM loop may go on
+        // after its caller has left.
+        const hadLostCaller = hasLostCaller(callerReq)
         const result = await middleware.handler(req, res, { auth })
 
-        const dropped = wasConnected && !isConnected(req)
+        const dropped = !hadLostCaller && hasLostCaller(callerReq)
         if (result?.next === false || res.headersSent || isClosed(res) || dropped)
             return { blocked: true, context: { ...context, auth } }
 
@@ -206,7 +208,7 @@ export const runMiddlewaresForTool = async (
     try {
         // An answer counts as soon as it is out, as on HTTP. An Express middleware never calls
         // `next` after it, so one wrapped in a promise would hold up the call forever.
-        const chain = runMiddlewares(name, req, res, caller.auth)
+        const chain = runMiddlewares(name, req, res, caller.req, caller.auth)
         const result = await Promise.race([chain, closed, failed])
 
         if (result && !result.blocked) return { context: result.context, finish }
@@ -229,5 +231,7 @@ export const runMiddlewaresForTool = async (
 // A response still queued behind an earlier one on its connection has no socket yet.
 const isClosed = (res: Response): boolean => res.destroyed || res.socket?.writable === false
 
-// A request that came in without one, from an LLM loop that passes only headers, has no connection
-const isConnected = (req: Request): boolean => req.socket?.writable === true
+// The caller's connection is gone or closing while its request still waits for its answer. Once the
+// request is answered, the connection is no longer its own: under keep-alive it idles until it closes, or
+// carries the caller's next request. A call that came in without a request has no connection to lose.
+const hasLostCaller = (req: Request | undefined): boolean => req?.socket?.writable === false && !req.res?.writableEnded

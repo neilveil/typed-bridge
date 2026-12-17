@@ -239,7 +239,7 @@ const bridgeHandler =
                 return res.status(404).json({ error })
             }
 
-            const { blocked, context: middlewareContext } = await runMiddlewares(path, req, res)
+            const { blocked, context: middlewareContext } = await runMiddlewares(path, req, res, req)
 
             // A middleware that blocks without writing a response would leave the request
             // hanging until the client gives up

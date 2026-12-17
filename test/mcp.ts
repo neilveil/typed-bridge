@@ -2535,6 +2535,51 @@ async function runResponseTests() {
             }
         })
 
+        // Under keep-alive, which fetch and every HTTP/1.1 client use, the connection of an answered request
+        // idles for a few seconds and then closes. A call whose middleware runs at that moment is no drop, and
+        // neither is one whose loop answers its request meanwhile and lets the connection close.
+        await test("an LLM loop's call runs when its answered request's connection closes during a middleware", async () => {
+            const loopApp = express()
+            let started: (req: express.Request) => void = () => {}
+            loopApp.post('/start', req => started(req))
+            const loop = await listen(loopApp)
+
+            try {
+                for (const when of ['before the call', 'while the middleware runs']) {
+                    const request = new Promise<express.Request>(resolve => (started = resolve))
+                    const answered = postRaw(`${loop.origin}/start`, '{}')
+                    const req = await request
+                    if (when === 'before the call') {
+                        req.res?.json({ started: true })
+                        await answered
+                    }
+
+                    responseRuns = 0
+                    // While the middleware waits on something, the idle connection's timeout closes it, or the
+                    // answer does
+                    useResponse = () =>
+                        new Promise(resolve => {
+                            req.socket.once('close', resolve)
+                            if (when === 'before the call') loop.server.closeIdleConnections()
+                            else req.res?.set('connection', 'close').json({ started: true })
+                        })
+                    const { answer } = await callWithoutCrash(() =>
+                        handleToolCall(
+                            responseBridge,
+                            responseEntries,
+                            { name: 'response_run', arguments: {} },
+                            { req }
+                        ).catch((error: unknown) => error)
+                    )
+                    assert(responseRuns === 1, `Answered ${when}: the handler ran ${responseRuns} times: ${answer}`)
+                    await answered
+                }
+            } finally {
+                useResponse = () => {}
+                loop.server.close()
+            }
+        })
+
         // Express passes these to `req.next`, which on MCP ended the MCP request itself
         await test('an answer Express has no way to send refuses the call', async () => {
             const { result: statuses } = await captureErrors(async () => {
