@@ -79,8 +79,9 @@ export const createBridge = (
 
     // Once the server is stopping, each answer ends its connection too. A proxy keeps its connections
     // open and would go on sending calls over them, so the server would never run out of calls.
-    // Ahead of everything else, so nothing can set the header after this: the MCP SDK passes its own
-    // 'keep-alive' to `writeHead`.
+    // Added first, so it runs last, right before Node writes the headers. The MCP SDK passes its own
+    // 'keep-alive' to `writeHead`, and compression() below has made that a set header by then, which
+    // this one replaces.
     let shutdownStartedAt = 0
     app.use((_req, res, next) => {
         const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => Response
