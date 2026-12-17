@@ -69,6 +69,9 @@ const MAX_ERROR_CHARS = 2000
 const MAX_RUNNING_SCRIPTS = 10
 let runningScripts = 0
 
+// How many turns of the event loop a script waits before it starts. Node accepts one connection in each.
+const START_TURNS = 100
+
 /**
  * Run a model-authored JS snippet in a QuickJS (WASM) sandbox. The snippet may `await
  * callTool(name, args)` to invoke visible bridge tools and should `return` a small value.
@@ -106,9 +109,11 @@ async function runInSandbox(
 ): Promise<unknown> {
     const { timeoutMs, memoryBytes } = config.script
 
-    // Set before anything is awaited, so scripts that start together share this time. They run one at
-    // a time, and would otherwise hold up the server for the sum of theirs.
+    // Scripts run one at a time, and each holds up the server while it computes. So the time starts
+    // first, and the script only once the requests that arrived with it are in. Theirs then share that
+    // time or are refused, instead of adding up.
     const deadline = Date.now() + timeoutMs
+    for (let turn = 0; turn < START_TURNS; turn++) await nextTurn()
 
     const vm = (await loadQuickJS(memoryBytes)).newContext()
     vm.runtime.setMaxStackSize(GUEST_STACK_BYTES)

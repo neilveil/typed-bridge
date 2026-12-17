@@ -94,13 +94,19 @@ const failureOf = async (run: () => Promise<unknown>): Promise<{ message: string
     return { message: result instanceof Error ? result.message : '', elapsedMs: Date.now() - startedAt }
 }
 
-// The same for a script that gets a whole process, with the memory that process took
-const costOf = async (code: string): Promise<{ message: string; elapsedMs: number; peakMB: number }> => {
+// The same for a script that gets a whole process, with the memory that process took. `tsx/cjs` loads
+// the sandbox as a published build does; plain `tsx` takes a few turns of the event loop for it.
+const costOf = async (
+    code: string,
+    { scripts = 1, timeoutMs = config.script.timeoutMs } = {}
+): Promise<{ message: string; elapsedMs: number; peakMB: number }> => {
     const { stdout } = await promisify(execFile)(process.execPath, [
-        '--import',
-        'tsx',
+        '--require',
+        'tsx/cjs',
         join(__dirname, 'script-process.ts'),
-        code
+        code,
+        String(scripts),
+        String(timeoutMs)
     ])
     return JSON.parse(stdout)
 }
@@ -617,6 +623,13 @@ async function main() {
             )
         )
         const elapsedMs = Date.now() - startedAt
+        assert(elapsedMs < SECOND_MS, `They held up the server for ${elapsedMs} ms`)
+    })
+
+    // Forty small requests used to hold up the server for 200 seconds, and none of them was refused
+    await test('endless scripts in requests of their own are over after one timeout as well', async () => {
+        const { message, elapsedMs } = await costOf(`for (;;);`, { scripts: 6, timeoutMs: 300 })
+        assert(message === 'Script timed out after 300 ms', `Unexpected message "${message}"`)
         assert(elapsedMs < SECOND_MS, `They held up the server for ${elapsedMs} ms`)
     })
 
