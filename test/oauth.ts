@@ -292,7 +292,7 @@ async function startMetadataServer() {
     return { port, hosts, requests, close: () => servers.forEach(stop) }
 }
 
-// --- A browser: keeps cookies by path, follows redirects and the engine's auto-submit forms ---
+// --- A browser: keeps cookies by path and follows redirects. It stops at any page or form. ---
 
 type Cookie = { name: string; value: string; path: string }
 
@@ -318,33 +318,16 @@ class Browser {
     // Follows the browser until `stop` accepts the URL it is about to open
     async follow(start: URL, stop: (url: URL) => boolean): Promise<URL> {
         let url = start
-        let init: RequestInit = {}
 
         for (let hop = 0; hop < 25; hop++) {
             if (stop(url)) return url
 
-            const response = await this.request(url, init)
-            init = {}
-
+            const response = await this.request(url)
             const location = response.headers.get('location')
-            if (response.status >= 300 && response.status < 400 && location) {
-                url = new URL(location, url)
-                continue
-            }
+            if (response.status < 300 || response.status >= 400 || !location)
+                throw new BrowserStopped(url, response.status, await response.text())
 
-            const html = await response.text()
-            const form = autoSubmitForm(html)
-            if (response.status === 200 && form) {
-                url = new URL(form.action, url)
-                init = {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams(form.fields).toString()
-                }
-                continue
-            }
-
-            throw new BrowserStopped(url, response.status, html)
+            url = new URL(location, url)
         }
 
         throw new Error('Too many redirects')
@@ -406,26 +389,6 @@ const isRedirectUri = (url: URL, redirectUri: string) => {
     const target = new URL(redirectUri)
     // Not `origin`, which is 'null' for every app scheme
     return url.protocol === target.protocol && url.host === target.host && url.pathname === target.pathname
-}
-
-const unescapeHtml = (value: string) =>
-    value
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&amp;/g, '&')
-
-// The engine's own auto-submitted forms: its logout step when a second account signs in
-function autoSubmitForm(html: string): { action: string; fields: Record<string, string> } | undefined {
-    const action = html.match(/<form method="post" action="([^"]+)"/)?.[1]
-    if (!action) return undefined
-
-    const fields: Record<string, string> = {}
-    for (const [, name, value] of html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)"\/>/g))
-        fields[name] = unescapeHtml(value)
-
-    return { action: unescapeHtml(action), fields }
 }
 
 // A GET that can send its own Host header, which fetch doesn't allow
@@ -2080,7 +2043,6 @@ async function main() {
                 client,
                 await signIn(app, browser, client, 'alice', { resource: workUrl })
             )
-            // The engine's session still holds alice, so it signs her out on its own form first
             const personal = await exchangeCode(
                 app,
                 client,
@@ -2122,10 +2084,49 @@ async function main() {
             )
         })
 
+        // Someone connecting a work and a personal account has both sign-ins open at once
+        await test('two sign-ins open in one browser both finish, as different users', async () => {
+            const client = await register(app)
+            for (const signedInBefore of [false, true]) {
+                const browser = new Browser()
+                if (signedInBefore) await signIn(app, browser, client, 'alice')
+
+                const tabs = await Promise.all(
+                    ['work', 'personal'].map(async label => {
+                        const { verifier, challenge } = pkce()
+                        const resource = `${app.mcpUrl}/${label}`
+                        const page = await browser.follow(
+                            authorizeUrl(app, client, { resource, challenge }),
+                            isLoginPage
+                        )
+                        return { verifier, resource, requestId: page.searchParams.get('request') ?? '' }
+                    })
+                )
+
+                for (const [index, user] of ['bob', 'carol'].entries()) {
+                    const { verifier, resource, requestId } = tabs[index]
+                    const completionUrl = new URL(await answerAs(app, requestId, user))
+                    const { searchParams: params } = await browser.follow(completionUrl, url =>
+                        isRedirectUri(url, CALLBACK)
+                    )
+                    const signedIn = {
+                        code: params.get('code') ?? '',
+                        verifier,
+                        redirectUri: CALLBACK,
+                        resource,
+                        params
+                    }
+                    const tokens = await exchangeCode(app, client, signedIn)
+                    const { status, auth } = await whoami(resource, tokens.body.access_token)
+                    assert(status === 200 && auth?.subject === user, `${user}: ${status}, as ${auth?.subject}`)
+                }
+            }
+        })
+
         await test("the sign-in's cookies can't collide with the app's own", async () => {
             const browser = new Browser()
             const client = await register(app)
-            // The second account adds the engine's own logout step
+            // The second account replaces the engine's session of the first
             await signIn(app, browser, client, 'alice')
             await signIn(app, browser, client, 'bob')
 

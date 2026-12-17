@@ -48,7 +48,10 @@ export function createEngine(settings: EngineSettings): Provider {
         // Only ID tokens are signed, and MCP clients don't ask for them. Never the engine's
         // public development keys.
         jwks: settings.jwks ?? generateSigningKeys(),
-        // The engine's own names and path ('_session' on '/') could overwrite a cookie of the app's
+        // The engine's own names and path ('_session' on '/') could overwrite a cookie of the app's.
+        // Nothing is served on the session cookie's path, so the browser never sends it back and each
+        // sign-in starts without the user of the last. If the engine knew that user, finishing a
+        // sign-in as somebody else would end every other one still open in the browser.
         cookies: {
             keys: [settings.secret],
             names: {
@@ -56,7 +59,7 @@ export function createEngine(settings: EngineSettings): Provider {
                 interaction: '_tb_oauth_interaction',
                 resume: '_tb_oauth_resume'
             },
-            long: { httpOnly: true, sameSite: 'lax', path: '/oauth' }
+            long: { httpOnly: true, sameSite: 'lax', path: '/oauth/session' }
         },
         scopes: ENGINE_SCOPES,
         responseTypes: ['code'],
