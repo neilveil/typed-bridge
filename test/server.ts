@@ -15,7 +15,7 @@ const entries = {
     })
 }
 
-const { server } = createBridge(defineBridge(entries), Number(process.env.PORT ?? 0))
+const { server } = createBridge(defineBridge(entries), Number(process.env.PORT ?? 0), '/bridge', { entries, mcp: true })
 
 if (process.env.APP_ERROR_LISTENER)
     server.on('error', error => {

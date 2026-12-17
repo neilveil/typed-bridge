@@ -77,6 +77,20 @@ export const createBridge = (
     const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES
     const bodyLimitBytes = toBytes(bodyLimit)
 
+    // Once the server is stopping, each answer ends its connection too. A proxy keeps its connections
+    // open and would go on sending calls over them, so the server would never run out of calls.
+    // Ahead of everything else, so nothing can set the header after this: the MCP SDK passes its own
+    // 'keep-alive' to `writeHead`.
+    let shutdownStartedAt = 0
+    app.use((_req, res, next) => {
+        const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => Response
+        res.writeHead = (...args: unknown[]) => {
+            if (shutdownStartedAt) res.setHeader('Connection', 'close')
+            return writeHead(...args)
+        }
+        next()
+    })
+
     // MCP auth routes (resource metadata, the authorization server) go first: they answer their
     // own preflights and read their own bodies
     if (mcpMount) mountMCPAuth(app, mcpMount.path, mcpMount.options)
@@ -175,7 +189,6 @@ export const createBridge = (
         if (!server.listenerCount('error')) throw error
     })
 
-    let shutdownStartedAt = 0
     const shutdown = () => {
         // A second signal means "don't wait". One that follows at once is the same Ctrl-C: npm
         // passes it on to a server that already got it from the terminal.

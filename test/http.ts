@@ -9,7 +9,7 @@
 import express from 'express'
 import { ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { request as httpRequest, Server as HttpServer } from 'node:http'
+import { Agent, request as httpRequest, Server as HttpServer } from 'node:http'
 import { createServer, Server } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -411,6 +411,37 @@ async function main() {
             assert(child.output().includes('ON SHUTDOWN RAN'), `Got ${child.output()}`)
         }),
 
+        // A proxy keeps its connections open and goes on sending calls over them. The server then never
+        // ran out of calls, and cut off whatever ran after 8 seconds, on each deploy.
+        test('a busy server stops as soon as the running calls are answered, and cuts off none', async () => {
+            const child = startServerProcess()
+            const url = `http://127.0.0.1:${await listeningPortOf(child)}/bridge`
+            const clients = [
+                callOverAndOver(`${url}/call.slow`, '{}'),
+                callOverAndOver(`${url}/mcp`, mcpToolCall('call_slow', {}))
+            ]
+            // Well into a later call of each
+            await until(() => clients.every(({ answers }) => answers.length), 'the first answers')
+            await sleep(100)
+            const answersBefore = clients.map(({ answers }) => answers.length)
+            child.process.kill('SIGTERM')
+            const stoppedAt = Date.now()
+
+            assert((await exitOf(child, 10_000)) === 0, `Exit code ${child.process.exitCode}`)
+            assert(Date.now() - stoppedAt < 2000, `Still running ${Date.now() - stoppedAt} ms after the signal`)
+
+            // Over HTTP the running call is the last one. An MCP stream sent its headers when its call
+            // started, so there the connection takes one more.
+            for (const [index, mostAfterSignal] of [1, 2].entries()) {
+                const { answers, firstError } = clients[index]
+                const error = await firstError
+                assert(error === 'ECONNREFUSED', `A call that had started failed with ${error}`)
+                assert(/^(keep-alive,)+close$/.test(answers.join()), `Got connections ${answers.join()}`)
+                const afterSignal = answers.length - answersBefore[index]
+                assert(afterSignal <= mostAfterSignal, `${afterSignal} answers after the signal`)
+            }
+        }),
+
         test('a second signal ends the process at once', async () => {
             const child = startServerProcess()
             hangingCall(`http://127.0.0.1:${await listeningPortOf(child)}/bridge/call.hang`)
@@ -486,18 +517,39 @@ async function post(
     }
 }
 
+const MCP_ACCEPT = { accept: 'application/json, text/event-stream' }
+
+const mcpToolCall = (name: string, args: unknown) =>
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+
 // Calls body.length over MCP with a text of `size` characters
 const callMCPTool = (url: string, size: number) =>
-    post(
-        url,
-        JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'tools/call',
-            params: { name: 'body_length', arguments: { text: 'x'.repeat(size) } }
-        }),
-        { accept: 'application/json, text/event-stream' }
-    )
+    post(url, mcpToolCall('body_length', { text: 'x'.repeat(size) }), MCP_ACCEPT)
+
+// What a proxy does: one call after the other, over a connection it keeps open. `answers` gets the
+// Connection header of each answer, and `firstError` the code of the error that ended it.
+function callOverAndOver(url: string, body: string): { answers: string[]; firstError: Promise<string> } {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 })
+    const headers = { 'content-type': 'application/json', ...MCP_ACCEPT }
+    const answers: string[] = []
+
+    const firstError = new Promise<string>(resolve => {
+        const fail = (error: NodeJS.ErrnoException) => resolve(error.code ?? error.message)
+        const call = () => {
+            const client = httpRequest(url, { method: 'POST', agent, headers }, response => {
+                response.on('error', fail).on('end', () => {
+                    answers.push(response.headers.connection ?? 'none')
+                    call()
+                })
+                response.resume()
+            })
+            client.on('error', fail).end(body)
+        }
+        call()
+    })
+
+    return { answers, firstError }
+}
 
 // A call on its own connection that never gets an answer. Its socket error is the test's doing.
 const hangingCall = (url: string) => {
