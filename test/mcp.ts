@@ -1708,6 +1708,26 @@ async function runErrorTests() {
             assert(listed[20] === 'and 40 more', `Expected "and 40 more", got "${listed[20]}"`)
         })
 
+        // Past the 20th issue the rest are only counted, a union's issues included, also those of the union
+        // that holds the 20th
+        await test('a union whose issues pass the 20th is listed up to it and counted after, on every surface', async () => {
+            const args = { payments: [{ kind: 'bank' }, ...Array(24).fill({ kind: 'card' })] }
+            const missing = 'Invalid input: expected string, received undefined'
+            const cards = [1, 2, 3, 4, 5, 6, 7, 8, 9].flatMap(item => [
+                `payments/${item}/number: ${missing}`,
+                `payments/${item}/expires: ${missing}`
+            ])
+            const expected = [`payments/0/iban: ${missing}`, ...cards, `payments/10/number: ${missing}`, 'and 29 more']
+
+            const { result: texts } = await captureErrors(async () => ({
+                HTTP: (await callHTTP('pay.all', args)).text,
+                MCP: (await callMCP('pay.all', args)).error ?? '',
+                LLM: (await callLLM('pay.all', args)).message
+            }))
+            for (const [surface, text] of Object.entries(texts))
+                assert(text === expected.join('; '), `${surface}: got "${text}"`)
+        })
+
         // Each variant's issues were resolved again for every variant above them: a call of 451 bytes held
         // up the server for 30 seconds
         await test('a failed recursive union is answered at once, however deep or wide', async () => {

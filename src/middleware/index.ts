@@ -3,7 +3,7 @@ import { Socket } from 'node:net'
 import { Writable } from 'node:stream'
 import express, { Request, Response } from 'express'
 import { config } from '../config'
-import { BridgeError, statusOf, toPublicError } from '../error'
+import { BridgeError, publicStatusOf, statusOf } from '../error'
 import { getPatternSpecificity, matchesPattern } from '../helpers'
 
 /**
@@ -219,7 +219,7 @@ export const runMiddlewaresForTool = async (
         if (result && !result.blocked) return { context: result.context, finish }
     } catch (error: unknown) {
         if (!res.headersSent) {
-            await finish(toPublicError(error).status)
+            await finish(publicStatusOf(error))
             throw error
         }
 

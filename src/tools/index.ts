@@ -2,7 +2,7 @@ import { IncomingHttpHeaders } from 'node:http'
 import { Request } from 'express'
 import { z } from 'zod'
 import { config } from '../config'
-import { BridgeError, toOneLine, toPublicError } from '../error'
+import { BridgeError, publicStatusOf, toOneLine, toPublicError } from '../error'
 import { getOwn } from '../helpers'
 import { AuthIdentity, runMiddlewaresForTool, ToolCaller } from '../middleware'
 
@@ -842,7 +842,7 @@ export async function toolUse(
         const result = await handler(args, mergedContext)
         return await toReturnedResult(name, result, res, options)
     } catch (error: unknown) {
-        errorStatus = toPublicError(error).status
+        errorStatus = publicStatusOf(error)
         throw error
     } finally {
         await finish(errorStatus)

@@ -57,6 +57,11 @@ export const toPublicError = (error: unknown): PublicError => {
     return { status: 500, message: INTERNAL_ERROR_MESSAGE, kind: 'internal' }
 }
 
+// The status `toPublicError` gives, without building the message, which for a failed validation means
+// going through every issue
+export const publicStatusOf = (error: unknown): number =>
+    isBridgeError(error) ? (statusOf(error) ?? 500) : validationIssuesOf(error) ? 400 : 500
+
 // For a log entry of one line. A message can repeat what the caller sent, and a line break in it
 // would start a line that looks like the server's own.
 export const toOneLine = (message: string): string => message.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ')
@@ -92,18 +97,36 @@ const isValidationIssue = (issue: unknown): issue is ValidationIssue =>
 const MAX_LISTED_ISSUES = 20
 const MAX_ISSUE_CHARS = 1000
 
-// `path: message` per issue, so the caller sees which field to fix without the raw issue JSON
+// `path: message` per issue, so the caller sees which field to fix without the raw issue JSON. Past the
+// listed ones an issue is only counted: a body of empty rows fails with hundreds of thousands of them.
 const flattenIssues = (issues: ValidationIssue[]): string => {
-    const specificIssues = issues.flatMap(issue => toSpecificIssues(issue, []))
-    const hiddenCount = specificIssues.length - MAX_LISTED_ISSUES
+    const listed: string[] = []
+    let issueCount = 0
 
-    const listed = specificIssues.slice(0, MAX_LISTED_ISSUES).map(issue => {
-        const keyPath = issue.path.map(String).join('/')
-        return ((keyPath ? keyPath + ': ' : '') + issue.message).slice(0, MAX_ISSUE_CHARS)
-    })
+    for (const issue of issues) {
+        if (listed.length >= MAX_LISTED_ISSUES) {
+            issueCount += countSpecificIssues(issue)
+            continue
+        }
 
+        const specificIssues = toSpecificIssues(issue, [])
+        issueCount += specificIssues.length
+        listed.push(...specificIssues.slice(0, MAX_LISTED_ISSUES - listed.length).map(describeIssue))
+    }
+
+    const hiddenCount = issueCount - listed.length
     return listed.join('; ') + (hiddenCount > 0 ? `; and ${hiddenCount} more` : '')
 }
+
+const describeIssue = (issue: ValidationIssue): string => {
+    const keyPath = issue.path.map(String).join('/')
+    return ((keyPath ? keyPath + ': ' : '') + issue.message).slice(0, MAX_ISSUE_CHARS)
+}
+
+// How many issues `toSpecificIssues` makes of one. Only a union's variants make more than one, so any
+// other issue is counted without being copied.
+const countSpecificIssues = (issue: ValidationIssue): number =>
+    Array.isArray(Reflect.get(issue, 'errors')) ? toSpecificIssues(issue, []).length : 1
 
 // A failed union says only "Invalid input". What the caller can act on is why each variant
 // refused the value, so the variant that came closest speaks for it, and so on for each union further
