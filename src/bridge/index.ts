@@ -5,7 +5,7 @@ import express, { Application, NextFunction, Request, Response } from 'express'
 import { Server } from 'http'
 import _path from 'path'
 import { tbConfig } from '..'
-import { bodyErrorStatus, toPublicError } from '../error'
+import { bodyErrorStatus, toOneLine, toPublicError } from '../error'
 import {
     DEFAULT_BODY_LIMIT_BYTES,
     formatForLog,
@@ -256,7 +256,7 @@ const bridgeHandler =
             // faults under it is how error logs stop being read.
             if (tbConfig.logs.error) {
                 if (publicError.kind === 'internal') console.error(`ERROR | ${id} ::`, error)
-                else console.error(`REFUSED | ${id} :: ${publicError.status} ${publicError.message}`)
+                else console.error(`REFUSED | ${id} :: ${publicError.status} ${toOneLine(publicError.message)}`)
             }
 
             if (tbConfig.logs.argsOnError) console.error(`ARGS | ${id} ::`, formatForLog(args))

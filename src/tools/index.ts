@@ -2,7 +2,7 @@ import { IncomingHttpHeaders } from 'node:http'
 import { Request } from 'express'
 import { z } from 'zod'
 import { config } from '../config'
-import { BridgeError, toPublicError } from '../error'
+import { BridgeError, toOneLine, toPublicError } from '../error'
 import { getOwn } from '../helpers'
 import { AuthIdentity, runMiddlewaresForTool, ToolCaller } from '../middleware'
 import { runScript } from './script'
@@ -929,7 +929,7 @@ async function parseResult(name: string, res: z.ZodType, result: unknown): Promi
 
     // Worded by the error policy, which lists the first few issues: Zod keeps one for every bad item
     if (config.logs.error)
-        console.error(`MCP | ${name} :: result did not match res :: ${toPublicError(parsed.error).message}`)
+        console.error(`MCP | ${name} :: result did not match res :: ${toOneLine(toPublicError(parsed.error).message)}`)
 
     throw new BridgeError('Result did not match the declared schema', 500, { cause: parsed.error })
 }
@@ -1066,7 +1066,7 @@ export function toPublicToolError(name: string, error: unknown): BridgeError {
     if (config.logs.error) {
         if (kind === 'internal') console.error(`TOOL | ${name} ::`, error)
         // The caller's mistake, not a fault: one line, as on HTTP
-        if (kind === 'validation') console.error(`REFUSED | ${name} :: ${status} ${message}`)
+        if (kind === 'validation') console.error(`REFUSED | ${name} :: ${status} ${toOneLine(message)}`)
     }
 
     return error instanceof BridgeError ? error : new BridgeError(message, status, { cause: error })

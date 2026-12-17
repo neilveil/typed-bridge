@@ -25,6 +25,13 @@ const entries = {
             throw notFound(`No record ${args.id}`)
         }
     }),
+    'log.noUser': defineEntry({
+        args: z.object({ name: z.string() }),
+        res: z.any(),
+        handler: async args => {
+            throw notFound(`No user ${args.name}`)
+        }
+    }),
     'log.broken': defineEntry({
         res: z.any(),
         handler: async () => {
@@ -167,6 +174,23 @@ async function main() {
 
         assert(result.status === 404, `Expected 404, got ${result.status} ${result.text}`)
         assert(!logs.some(line => line.startsWith('ERROR')), `Logged ${logs.join('\n').slice(0, 200)}`)
+    })
+
+    // The line break would start a line that looks like the server's own, and the escape codes
+    // would hide the one before it
+    await test('what a caller sends never starts a new line in the log, and is answered as it was sent', async () => {
+        const forged = 'x\r\nERROR | 9 :: db is down\u001b[2K\u2028\u009b1A'
+        const { result, logs } = await captureLogs(async () => [
+            (await call('args.record', { counts: { [forged]: 'x' } })).text,
+            JSON.parse((await call('log.noUser', { name: forged })).text).error
+        ])
+
+        assert(result[0].startsWith(`counts/${forged}: `), `Answered ${JSON.stringify(result[0])}`)
+        assert(result[1] === `No user ${forged}`, `Answered ${JSON.stringify(result[1])}`)
+
+        const refusals = logs.filter(line => line.startsWith('REFUSED'))
+        const inOneLine = refusals.filter(line => line.includes('x ERROR | 9 :: db is down [2K 1A'))
+        assert(refusals.length === 2 && inOneLine.length === 2, `Logged ${JSON.stringify(refusals)}`)
     })
 
     // Args hold what users typed, so an app turns them off on their own

@@ -57,6 +57,10 @@ export const toPublicError = (error: unknown): PublicError => {
     return { status: 500, message: INTERNAL_ERROR_MESSAGE, kind: 'internal' }
 }
 
+// For a log entry of one line. A message can repeat what the caller sent, and a line break in it
+// would start a line that looks like the server's own.
+export const toOneLine = (message: string): string => message.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ')
+
 // `instanceof` alone misses a BridgeError thrown by a second copy of this package (two
 // versions side by side in node_modules), so a named Error carrying a status counts too.
 const isBridgeError = (error: unknown): error is BridgeError =>

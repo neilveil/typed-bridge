@@ -1548,6 +1548,12 @@ const errorEntries = {
         res: z.object({ ok: z.boolean() }),
         handler: async () => ({ ok: true })
     }),
+    // Answers with the caller's own key, and a value that `res` refuses
+    'bulk.echo': {
+        args: z.object({ name: z.string() }),
+        res: z.record(z.string(), z.number()),
+        handler: async (args: { name: string }) => ({ [args.name]: 'x' })
+    },
     'pay.all': defineEntry({
         args: z.object({ payments: z.array(paymentSchema) }),
         res: z.object({ ok: z.boolean() }),
@@ -1681,6 +1687,22 @@ async function runErrorTests() {
                 isDeepStrictEqual(logs, [`REFUSED | bulk_save :: 400 ${result.error}`]),
                 `Logged ${JSON.stringify(logs)}`
             )
+        })
+
+        // A line break would start a line that looks like the server's own
+        await test('a tool call never starts a new line in the log, and is answered as it was sent', async () => {
+            const forged = 'x\nERROR | 9 :: db is down'
+            const { result, logs } = await captureErrors(async () => {
+                await callMCP('bulk.echo', { name: forged })
+                return callMCP('bulk.byName', { [forged]: 'x' })
+            })
+
+            assert(!!result.error?.startsWith(`${forged}: `), `Got ${JSON.stringify(result.error)}`)
+            for (const [index, start] of ['MCP | bulk.echo ::', 'REFUSED | bulk_byName ::'].entries())
+                assert(
+                    logs[index].startsWith(start) && logs[index].includes('x ERROR | 9 :: db is down: Invalid input'),
+                    `Logged ${JSON.stringify(logs)}`
+                )
         })
 
         await test('tool_search and tool_use name the argument that is not a string', async () => {
