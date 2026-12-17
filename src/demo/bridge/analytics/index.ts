@@ -14,8 +14,7 @@ type Event = z.infer<typeof eventSchema>
 const EVENT_TYPES = ['view', 'click', 'purchase'] as const
 
 // A deliberately large seed dataset. Serialized it comfortably exceeds a small
-// maxToolOutputChars, so fetching it whole via tool_use is rejected — while tool_script can
-// pull it into the sandbox and return only an aggregate.
+// maxToolOutputChars, so fetching it whole via tool_use is rejected.
 const events: Event[] = Array.from({ length: 600 }, (_, index) => {
     const type = EVENT_TYPES[index % EVENT_TYPES.length]
 

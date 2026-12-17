@@ -41,7 +41,7 @@ export type PublicError = {
 export const INTERNAL_ERROR_MESSAGE = 'Internal server error'
 
 /**
- * The one error policy, shared by HTTP, MCP, LLM tools and `tool_script`'s `callTool`.
+ * The one error policy, shared by HTTP, MCP and LLM tools.
  *
  * A refusal the app chose (a `BridgeError`) and a validation failure keep their text and
  * status, because the caller needs both to correct the call. Anything else — a driver

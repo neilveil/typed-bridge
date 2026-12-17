@@ -5,12 +5,11 @@ import { config } from '../config'
 import { BridgeError, toOneLine, toPublicError } from '../error'
 import { getOwn } from '../helpers'
 import { AuthIdentity, runMiddlewaresForTool, ToolCaller } from '../middleware'
-import { runScript } from './script'
 
 // MCP's behaviour hints for a tool. Clients use them to decide what to auto-approve and what to
 // confirm, so set `readOnlyHint` only on entries that change nothing.
 export type ToolAnnotations = {
-    // The tool changes nothing. Only these entries are callable from tool_script.
+    // The tool changes nothing
     readOnlyHint?: boolean
     // A write may destroy or overwrite data (only meaningful when not read-only)
     destructiveHint?: boolean
@@ -74,7 +73,7 @@ export function isEntryVisible(entry: BridgeEntry | undefined, surface: ToolSurf
 }
 
 // Names the tool that was asked for, so a surface can tell a call to a tool that doesn't
-// exist (a protocol error on MCP) from a missing tool named inside tool_use or a script
+// exist (a protocol error on MCP) from a missing tool named inside tool_use
 export class ToolNotFoundError extends BridgeError {
     readonly toolName: string
 
@@ -590,7 +589,7 @@ export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) 
     return tools
 }
 
-// --- Meta-tools (tool_search → tool_describe → tool_use, plus tool_script) ---
+// --- Meta-tools (tool_search → tool_describe → tool_use) ---
 
 // The shape every meta-tool is authored in, before it's reshaped per surface. `title` and
 // `annotations` reach MCP only: the LLM APIs reject fields they don't know.
@@ -608,18 +607,13 @@ type JSONValue = string | number | boolean | null | JSONValue[] | { [key: string
 // Discovery reads the entry table and nothing else
 const DISCOVERY_ANNOTATIONS: ToolAnnotations = { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
 
-export function getMetaTools(options?: { format?: LLMToolFormat; surface?: ToolSurface }): unknown[] {
-    return formatMetaTools(metaToolDefs(options?.surface || 'llm', 'on_demand'), options?.format || 'openai')
+export function getMetaTools(options?: { format?: LLMToolFormat }): unknown[] {
+    return formatMetaTools(metaToolDefs('on_demand'), options?.format || 'openai')
 }
 
-/**
- * The meta-tools a mode lists: the three discovery tools in 'on_demand' only, plus
- * `tool_script` in both when it is enabled for the surface.
- */
-export function metaToolDefs(surface: ToolSurface, toolMode: ToolMode): MetaToolDef[] {
-    const scriptTools = scriptToolDefs(surface, toolMode)
-
-    return toolMode === 'on_demand' ? [...discoveryToolDefs(), ...scriptTools] : scriptTools
+// The meta-tools a mode lists: the three discovery tools in 'on_demand', none in 'attach_all'
+export function metaToolDefs(toolMode: ToolMode): MetaToolDef[] {
+    return toolMode === 'on_demand' ? discoveryToolDefs() : []
 }
 
 function discoveryToolDefs(): MetaToolDef[] {
@@ -683,64 +677,6 @@ function discoveryToolDefs(): MetaToolDef[] {
     }
 
     return [searchTool, describeTool, useTool]
-}
-
-/**
- * `tool_script`, ready to append to whichever list the caller is building — empty when the
- * sandbox is disabled or off this surface.
- *
- * Unlike the three discovery tools, this one belongs to both modes. It is not a way to find
- * tools; it is the only way past `maxToolOutputChars`, and `attach_all` callers hit that cap
- * on exactly the same entries. It can only call read-only entries, so it is read-only too.
- */
-export function scriptToolDefs(surface: ToolSurface, toolMode: ToolMode): MetaToolDef[] {
-    // Opt-in via config.script.enabled, and only on the configured surfaces.
-    if (!config.script.enabled || !config.script.surfaces.includes(surface)) return []
-
-    return [
-        {
-            name: 'tool_script',
-            title: 'Run a script over read-only tools',
-            description: scriptToolDescription(toolMode),
-            annotations: { readOnlyHint: true, openWorldHint: false },
-            parameters: {
-                type: 'object',
-                properties: {
-                    code: {
-                        type: 'string',
-                        description:
-                            'JavaScript to run. May use `await callTool(name, args)` and should `return` a small value.'
-                    }
-                },
-                required: ['code']
-            }
-        }
-    ]
-}
-
-// The discovery sentence has to match the mode: in attach_all, tool_search and tool_describe
-// are not listed, so naming them would send the model after tools it cannot call.
-function scriptToolDescription(toolMode: ToolMode): string {
-    const discovery =
-        toolMode === 'on_demand'
-            ? 'Discover tool names and schemas with tool_search and tool_describe first.'
-            : 'Use the names and schemas of the read-only tools listed alongside this one.'
-
-    const { maxToolCalls } = config.script
-    const budget = maxToolCalls > 0 ? ` At most ${maxToolCalls} callTool invocations per run.` : ''
-
-    return (
-        'Run a JavaScript snippet in a sandbox to process data across multiple tools in one step. ' +
-        'Inside the code you can `await callTool(name, args)` as many times as needed and `return` a value. ' +
-        'Only read-only tools can be called. ' +
-        'Tool results fetched here are NOT size-limited, so use this to fetch large data and ' +
-        'filter/aggregate/join it down to the small result you actually need — only your returned value is ' +
-        'sent back (and is size-limited). ' +
-        discovery +
-        budget +
-        ' Example: ' +
-        "`const users = await callTool('user_fetchAll', {}); return users.filter(u => u.active).length`"
-    )
 }
 
 function formatMetaTools(tools: MetaToolDef[], format: LLMToolFormat): unknown[] {
@@ -829,10 +765,6 @@ export function toolDescribe(entries: BridgeEntries, name: string, surface: Tool
 // model actually has, so the error can name it instead of guessing.
 export type ToolOutputLimitContext = {
     entry?: BridgeEntry
-    surface?: ToolSurface
-    // Set when measuring a tool_script return value. The model is already in the sandbox, so
-    // the answer is to reduce further there, not to reach for the sandbox again.
-    fromScript?: boolean
 }
 
 /**
@@ -843,19 +775,12 @@ export type ToolOutputLimitContext = {
  */
 export function enforceToolOutputLimit(result: unknown, limitContext?: ToolOutputLimitContext): string {
     const serialized = JSON.stringify(result) ?? ''
-    enforceOutputLength(serialized.length, limitContext)
-
-    return serialized
-}
-
-// The same for a result whose length as JSON is known already
-export function enforceOutputLength(length: number, limitContext?: ToolOutputLimitContext): void {
     const limit = config.maxToolOutputChars
-    if (limit <= 0 || length <= limit) return
+    if (limit <= 0 || serialized.length <= limit) return serialized
 
-    const subject = limitContext?.fromScript ? 'Script return value' : 'Result'
-
-    throw new BridgeError(`${subject} too large (${length} chars, limit ${limit}). ${describeRecourse(limitContext)}`)
+    throw new BridgeError(
+        `Result too large (${serialized.length} chars, limit ${limit}). ${describeRecourse(limitContext)}`
+    )
 }
 
 /**
@@ -867,26 +792,15 @@ export function enforceOutputLength(length: number, limitContext?: ToolOutputLim
  * sending the model round the loop again.
  */
 function describeRecourse(limitContext?: ToolOutputLimitContext): string {
-    if (limitContext?.fromScript)
-        return 'Reduce it further inside the script — aggregate, project fewer fields, or return a count.'
-
-    // tool_script is listed in both tool modes, so surface + config settle its availability, and
-    // it can only call read-only entries
-    const surface = limitContext?.surface || 'llm'
-    const readOnly = limitContext?.entry?.annotations?.readOnlyHint === true
-    if (readOnly && config.script.enabled && config.script.surfaces.includes(surface))
-        return 'Retry with tool_script: fetch this inside the sandbox, where results are uncapped, and return only the reduced value.'
+    const entry = limitContext?.entry
 
     // The error for an entry that may write already says not to call it again
-    if (limitContext?.entry?.args)
-        return readOnly
+    if (entry?.args)
+        return entry.annotations?.readOnlyHint === true
             ? 'Narrow the query with filters or pagination.'
             : 'If you need the data, read it with a narrower query.'
 
-    const operator = readOnly
-        ? 'raise tbConfig.maxToolOutputChars or enable tool_script'
-        : 'raise tbConfig.maxToolOutputChars'
-    return `This tool takes no arguments and cannot be narrowed. Ask the operator to ${operator}.`
+    return 'This tool takes no arguments and cannot be narrowed. Ask the operator to raise tbConfig.maxToolOutputChars.'
 }
 
 export type ToolUseOptions = {
@@ -894,9 +808,6 @@ export type ToolUseOptions = {
     // against `res` and stripped to it; elsewhere they only word the errors.
     entry?: BridgeEntry
     surface?: ToolSurface
-    // `false` skips the output cap for this call. Used by `tool_script`, where per-call results
-    // stay inside the sandbox and only the script's final return is capped.
-    enforceLimit?: boolean
 }
 
 // The single execution boundary: runs the middleware chain, then the handler, then checks its
@@ -943,11 +854,11 @@ async function toReturnedResult(
     name: string,
     result: unknown,
     res: z.ZodType | undefined,
-    { entry, surface, enforceLimit }: ToolUseOptions
+    { entry }: ToolUseOptions
 ): Promise<unknown> {
     try {
         const data = res ? await parseResult(name, res, result) : result
-        if (enforceLimit !== false) enforceToolOutputLimit(data, { entry, surface })
+        enforceToolOutputLimit(data, { entry })
 
         return data
     } catch (error: unknown) {
@@ -1001,14 +912,6 @@ export async function handleMetaToolCall(
             return toolUse(bridge, entryKey, args.arguments || {}, context, caller, { entry, surface })
         }
 
-        case 'tool_script': {
-            // Respect the same gating as discovery: disabled or off-surface behaves as "not found".
-            if (!config.script.enabled || !config.script.surfaces.includes(surface)) throw toolNotFound('tool_script')
-
-            // The sandbox runs uncapped internally; only the final return value is limit-checked.
-            return runScript(bridge, entries, args.code, { context, surface, caller })
-        }
-
         default:
             throw toolNotFound(toolCall.name)
     }
@@ -1021,9 +924,9 @@ function stringArgument(toolCall: ToolCall, key: string): string {
     return value
 }
 
-// The meta-tool names are reserved; a tool call by any of these runs the discovery or
-// sandbox flow, anything else is treated as a direct entry call.
-export const META_TOOL_NAMES = ['tool_search', 'tool_describe', 'tool_use', 'tool_script'] as const
+// The meta-tool names are reserved; a tool call by any of these runs the discovery flow,
+// anything else is treated as a direct entry call.
+export const META_TOOL_NAMES = ['tool_search', 'tool_describe', 'tool_use'] as const
 
 export function isMetaToolName(name: string): boolean {
     return (META_TOOL_NAMES as readonly string[]).includes(name)
@@ -1031,24 +934,17 @@ export function isMetaToolName(name: string): boolean {
 
 /**
  * Build the tool list for a model, honoring the chosen mode:
- *  - 'attach_all'  → one tool per visible entry, plus `tool_script`
- *  - 'on_demand'   → `tool_search`, `tool_describe`, `tool_use`, plus `tool_script`
- *
- * `tool_script` appears in both because it is not a discovery tool. It is the way past
- * `maxToolOutputChars`, which applies identically in either mode — withholding it from
- * `attach_all` left that cap with no way through. It is off until `tbConfig.script.enabled`.
+ *  - 'attach_all'  → one tool per visible entry
+ *  - 'on_demand'   → `tool_search`, `tool_describe`, `tool_use`
  */
 export function getTools(entries: BridgeEntries, options?: GetToolsOptions): unknown[] {
     const toolMode = options?.toolMode || 'attach_all'
     const format = options?.format || 'openai'
     const surface = options?.surface || 'llm'
 
-    if (toolMode === 'on_demand') return getMetaTools({ format, surface })
+    if (toolMode === 'on_demand') return getMetaTools({ format })
 
-    return [
-        ...toLLMTools(entries, { format, surface, includeResponse: options?.includeResponse }),
-        ...formatMetaTools(metaToolDefs(surface, 'attach_all'), format)
-    ]
+    return toLLMTools(entries, { format, surface, includeResponse: options?.includeResponse })
 }
 
 /**
@@ -1083,8 +979,7 @@ async function dispatchToolCall(
     if (isMetaToolName(toolCall.name)) {
         // Only what the mode lists is callable: in attach_all every entry is already a tool of
         // its own, and tool_use there would be a second, unlisted way to run all of them
-        if (!metaToolDefs(surface, toolMode).some(tool => tool.name === toolCall.name))
-            throw toolNotFound(toolCall.name)
+        if (!metaToolDefs(toolMode).some(tool => tool.name === toolCall.name)) throw toolNotFound(toolCall.name)
 
         return handleMetaToolCall(bridge, entries, toolCall, context, surface, caller)
     }

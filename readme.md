@@ -242,7 +242,7 @@ To add the endpoint to an Express app of your own, call `mountMCP(app, bridge, e
 
 ### Tool names, titles and hints
 
-Each entry becomes a tool named after its key, with every character other than `a-z`, `A-Z`, `0-9`, `_` and `-` turned into an underscore: `user.fetch` is the tool `user_fetch`, and `order:fetch` is `order_fetch`. Model APIs refuse any other character in a tool name, so the same name is used on MCP and in `getTools`. They also limit its length: OpenAI to 64 characters, Anthropic to 128. HTTP routes and middleware patterns keep the key as it is, and `handleToolCall` accepts either form. Over HTTP, a key must use only characters a URL keeps as they are (ASCII letters, digits, `.`, `_`, `-` and `:`). Any other key, such as one with `á` or a space, gets a 404 there, so keep it for MCP and LLM. Two keys that map to one name (`user.fetch` and `user_fetch`, or `order:fetch` and `order.fetch`) throw at startup, and so does a name that belongs to a built-in tool (`tool_search`, `tool_describe`, `tool_use`, `tool_script`). An entry hidden from both MCP and LLM may use any name.
+Each entry becomes a tool named after its key, with every character other than `a-z`, `A-Z`, `0-9`, `_` and `-` turned into an underscore: `user.fetch` is the tool `user_fetch`, and `order:fetch` is `order_fetch`. Model APIs refuse any other character in a tool name, so the same name is used on MCP and in `getTools`. They also limit its length: OpenAI to 64 characters, Anthropic to 128. HTTP routes and middleware patterns keep the key as it is, and `handleToolCall` accepts either form. Over HTTP, a key must use only characters a URL keeps as they are (ASCII letters, digits, `.`, `_`, `-` and `:`). Any other key, such as one with `á` or a space, gets a 404 there, so keep it for MCP and LLM. Two keys that map to one name (`user.fetch` and `user_fetch`, or `order:fetch` and `order.fetch`) throw at startup, and so does a name that belongs to a built-in tool (`tool_search`, `tool_describe`, `tool_use`). An entry hidden from both MCP and LLM may use any name.
 
 Give an entry a `title` and `annotations`. Clients show the title, and use the hints to decide which calls need the user's approval:
 
@@ -259,7 +259,7 @@ export const list = defineEntry({
 
 | Hint | Means |
 | --- | --- |
-| `readOnlyHint` | The tool changes nothing. Only these entries are callable from [`tool_script`](#tool_script--run-code-across-tools-in-one-step) |
+| `readOnlyHint` | The tool changes nothing |
 | `destructiveHint` | A write may delete or overwrite data |
 | `idempotentHint` | Repeating a call with the same arguments has no further effect |
 | `openWorldHint` | The tool reaches outside your app, such as the web or a third-party API |
@@ -268,7 +268,7 @@ Set `readOnlyHint` on every entry that changes nothing, and only on those: a cli
 
 ### What a tool returns
 
-When `res` is a `z.object`, the tool gets it as its `outputSchema`, and the handler's result is parsed with `res` before it goes out over MCP, on a direct call, through `tool_use` and inside `tool_script` alike. Keys you didn't declare are stripped, so they never reach the client. A result that doesn't match `res` is logged and returned as the tool error "Result did not match the declared schema". Parsing also applies what `res` does to a value: `.default()` and `.catch()` fill one in, and `.overwrite()` changes one, as `.trim()` and `.toLowerCase()` do. HTTP and LLM calls skip that, so return finished values and make such changes in the handler.
+When `res` is a `z.object`, the tool gets it as its `outputSchema`, and the handler's result is parsed with `res` before it goes out over MCP, on a direct call and through `tool_use` alike. Keys you didn't declare are stripped, so they never reach the client. A result that doesn't match `res` is logged and returned as the tool error "Result did not match the declared schema". Parsing also applies what `res` does to a value: `.default()` and `.catch()` fill one in, and `.overwrite()` changes one, as `.trim()` and `.toLowerCase()` do. HTTP and LLM calls skip that, so return finished values and make such changes in the handler.
 
 Everything else goes out as the handler returned it, undeclared keys included, so return only what the caller may see:
 
@@ -761,8 +761,6 @@ In `on_demand` the server lists just `tool_search`, `tool_describe`, and `tool_u
 
 `toolMode` controls **what's listed**, not what's reachable. The hard boundary is the `mcp` / `llm` visibility flags: a hidden entry is never listed, discoverable, or callable.
 
-[`tool_script`](#tool_script--run-code-across-tools-in-one-step) is listed in both modes once you turn it on with `tbConfig.script.enabled`. It isn't a discovery tool: it's the way past `maxToolOutputChars`, which applies in both modes alike.
-
 ### Choose what each surface can touch
 
 MCP and LLM tools are independent surfaces. Every entry is exposed to both by default, and two flags — set right on the entry via `defineEntry` — hide a handler from either one while it stays fully callable over HTTP:
@@ -803,8 +801,6 @@ Skip MCP and talk to models directly. Typed Bridge speaks OpenAI, Anthropic, and
 
 - **`attach_all`** (default) — every eligible entry is attached as its own tool.
 - **`on_demand`** — the model gets three discovery meta-tools and finds the rest as it needs them.
-
-[`tool_script`](#tool_script--run-code-across-tools-in-one-step) is added to whichever list you build once you turn it on with `tbConfig.script.enabled`.
 
 You choose per call, right where you build the tool list. No global state. With OpenAI:
 
@@ -879,7 +875,7 @@ Your `createMiddleware` chain runs on these tool calls just like it does on HTTP
 
 ```ts
 const tools = getTools(entries, { format: 'openai' })
-// → one tool per entry: user_fetch, product_create, ... plus tool_script when it is on
+// → one tool per entry: user_fetch, product_create, ...
 ```
 
 Best when the model should see all your endpoints at once.
@@ -901,44 +897,6 @@ const tools = getTools(entries, { toolMode: 'on_demand', format: 'openai' })
 The model calls `tool_search` to discover what exists (names and descriptions only), `tool_describe` to get the full schema for the tool it needs, then `tool_use` to run it. Your token bill stays flat as your API grows.
 
 > Two functions cover every case: `getTools` to build the tool list and `handleToolCall` to run whatever the model picks — in either mode.
-
-### `tool_script` — run code across tools in one step
-
-An experimental meta-tool: it may change or be removed in a minor release. Off by default, it lets the model write a small JavaScript snippet that runs server-side in a WASM sandbox and calls your **read-only** tools via `await callTool(name, args)`:
-
-<!-- fragment -->
-```ts
-// The model emits:
-tool_script({
-    code: `
-        const events = await callTool('analytics_events', {})
-        const purchases = events.filter(e => e.type === 'purchase')
-        return { total: events.length, purchases: purchases.length }
-    `
-})
-```
-
-Why it matters: tool results fetched **inside** the script are not size-limited, so the model can pull a large dataset, reduce it in the sandbox, and return only the small projection it actually needs. Just the returned value counts against `maxToolOutputChars` — the raw data never enters the context window. This turns a query that would fail with _"Result too large"_ into a one-shot aggregate.
-
-It stays inside the same boundaries as every other tool call: each `callTool` runs your middleware/auth chain, as the same caller, respects `mcp` / `llm` visibility, and on MCP gets only the fields [`res` declares](#what-a-tool-returns). It can only call entries marked `annotations: { readOnlyHint: true }`, so a script can read and aggregate but never write. The sandbox has no access to `fs`, `net`, `process`, or host globals — its only capability is `callTool`.
-
-**Turn it on only for callers you trust.** The code runs inside your server, and every caller shares the limits below. Turn it on and configure it via `tbConfig.script`:
-
-```ts
-tbConfig.script.enabled = true // off by default; true lists tool_script
-tbConfig.script.timeoutMs = 5000 // hard wall-clock cap per run
-tbConfig.script.memoryBytes = 64 * 1024 * 1024 // sandbox memory ceiling
-tbConfig.script.maxToolCalls = 50 // callTool invocations per run; 0 disables the limit
-tbConfig.script.surfaces = ['llm', 'mcp'] // which surfaces expose it
-```
-
-- **`timeoutMs`** counts from when the call arrives, and includes the time a script waits for its `callTool`s. When it is up, no further call starts, but an entry that is already running finishes on the server. Scripts run on your server's own thread, so one that only computes holds up every other request for that long. Scripts that arrive together share that time, but a caller who keeps sending them can hold up the server again and again. Lower it if that is too long for your app.
-- **`memoryBytes`** comes on top of the 16 MB every sandbox starts with. It holds about a third of itself as fetched JSON, so about 20 MB with the default. Past that the script runs out of memory and ends with an error. At most 10 scripts run at once, and the next one gets a 429. Each can take `memoryBytes` plus 16 MB, 800 MB in all with the default. Node counts none of it against its own heap, which can take a few hundred MB more while it checks an invalid body (see [`bodyLimit`](#configuration)). So with the defaults give the server at least 1.5 GB, or set `memoryBytes` to 32 MB on a server with 1 GB.
-- **`maxToolCalls`** bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Ten scripts at once can make ten times as many calls. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered. With `0`, nothing bounds the calls a script makes before its time is up, or the memory your server needs for them.
-- **Fixed limits:** the arguments of the calls a script is waiting for may be up to 256 KB together, and a tool name up to 1,000 characters. Runaway recursion ends as a "stack overflow" error.
-- **The returned value** must be one JSON can hold. A function, a BigInt or an object that contains itself ends the script with an error that says so.
-
-The first script compiles the sandbox, which takes about 30 ms. Later ones cost about 3 ms each, plus a fraction of a millisecond per `callTool`.
 
 ---
 
@@ -1142,7 +1100,6 @@ tbConfig.logs.argsOnError = true // Include handler args in error logs
 tbConfig.logs.contextOnError = true // Include resolved context in error logs
 tbConfig.responseDelay = 0 // Artificial delay in ms for testing loading states
 tbConfig.maxToolOutputChars = 100_000 // Cap MCP/LLM tool results (chars of JSON); default 100_000, set 0 to disable
-tbConfig.script.enabled = false // Expose the tool_script sandbox meta-tool, see its own settings above
 ```
 
 Args and context are logged on every failed call, cut at 10,000 characters each. Turn those two off if they can hold anything your logs shouldn't.
@@ -1179,16 +1136,12 @@ The error names the recourse that actually exists for that call, rather than ass
 
 | Situation | What the model is told |
 | --- | --- |
-| `tool_script` is on for this surface and the entry is read-only | Retry with `tool_script` — fetch it in the sandbox, return only the reduced value |
-| Otherwise, the entry declares `args` | Read-only: narrow the query with filters or pagination. Any other: read the data with a narrower query, and don't repeat this call |
-| Otherwise, the entry declares no `args` | This tool cannot be narrowed — ask the operator to raise the cap (or to enable `tool_script`, for a read-only entry) |
-| The oversized value is a `tool_script` return | Reduce it further inside the script |
+| The entry declares `args` | Read-only: narrow the query with filters or pagination. Any other: read the data with a narrower query, and don't repeat this call |
+| The entry declares no `args` | This tool cannot be narrowed — ask the operator to raise the cap |
 
 An entry without `readOnlyHint` may have written something by the time its result turns out too large. Its error starts by saying that the call completed and must not be retried, so the model doesn't write twice.
 
-[`tool_script`](#tool_script--run-code-across-tools-in-one-step) is the general way through: it fetches the data in the sandbox (uncapped), reduces it, and returns only the aggregate, so the cap protects the context window without blocking the work. It is off by default and calls only read-only entries, so turn it on with `tbConfig.script.enabled` and mark data-heavy entries `readOnlyHint: true`.
-
-That leaves one dead end, by design: an entry with **no narrowing arguments** that `tool_script` can't reach, because the script is off on that surface or the entry isn't read-only. Typed Bridge cannot invent a filter your handler never defined, so it says so plainly and points at the operator instead of sending the model round the loop again. Give data-heavy entries that `tool_script` can't reach a way to be narrowed.
+That leaves one dead end, by design: an entry with **no narrowing arguments**. Typed Bridge cannot invent a filter your handler never defined, so it says so plainly and points at the operator instead of sending the model round the loop again. Give data-heavy entries a way to be narrowed, such as filters or pagination.
 
 ---
 
@@ -1222,10 +1175,8 @@ That leaves one dead end, by design: an entry with **no narrowing arguments** th
 | Change in 5.0 | What to do |
 | --- | --- |
 | **`toolMode` defaults to `attach_all`**, on MCP and in `getTools`. `handleToolCall` takes a `toolMode` option too, default `attach_all`, and refuses `tool_search`, `tool_describe` and `tool_use` in that mode | Set `mcp: { toolMode: 'on_demand' }` to keep the 4.x MCP list. A loop that uses `on_demand` passes it to both `getTools` and `handleToolCall`. The top-level `toolMode` option of `createBridge` still works |
-| **Tool names use underscores** on MCP and LLM tools: any character other than `a-z`, `A-Z`, `0-9`, `_` and `-` becomes `_`, so `user.fetch` is `user_fetch` | Update prompts, allowlists and evals that name tools. HTTP routes and middleware patterns keep the entry key, and `handleToolCall` and `callTool` accept both forms |
-| **`tool_script` is off by default**, and calls only entries marked `annotations: { readOnlyHint: true }` | Set `tbConfig.script.enabled = true`, and mark the entries scripts should read |
-| **A script's `timeoutMs` includes the time it waits for its `callTool`s** | Raise it if your entries are slow |
-| **At most 10 scripts run at once.** The next one gets a 429 | Nothing; the model can try again. Size the server for 10 sandboxes, see `memoryBytes` |
+| **Tool names use underscores** on MCP and LLM tools: any character other than `a-z`, `A-Z`, `0-9`, `_` and `-` becomes `_`, so `user.fetch` is `user_fetch` | Update prompts, allowlists and evals that name tools. HTTP routes and middleware patterns keep the entry key, and `handleToolCall` accepts both forms |
+| **`tool_script` is removed**, with `tbConfig.script`. It ran the model's code on your server's own thread, so one caller who kept sending scripts held up every other request. A call to it is now an unknown tool, and a result over `maxToolOutputChars` no longer points the model at it | Delete your `tbConfig.script` settings. Give data-heavy entries arguments that narrow what they return |
 | **MCP results are parsed with `res`** when it is a `z.object`. Undeclared keys are stripped, and a result that doesn't match becomes a tool error. The tool gets an `outputSchema`, and its result comes as `structuredContent` next to the text | Make `res` match what the handler returns |
 | **Listed input schemas describe what the caller sends.** A field with a default is no longer required, `additionalProperties: false` is gone, and a union lists its fields instead of none | Update tests and snapshots of the schemas |
 | **An unknown or hidden MCP tool is a JSON-RPC error** (`-32602`), which clients throw. It was a result with `isError` | Update code that reads it |

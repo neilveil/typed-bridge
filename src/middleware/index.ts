@@ -8,8 +8,8 @@ import { getPatternSpecificity, matchesPattern } from '../helpers'
 
 /**
  * Who is calling, as typed-bridge verified it. Handlers and middlewares read it as
- * `context.auth`. Set on MCP when `mcp.auth` is on, and inside a `tool_script` started from that
- * call. `undefined` on HTTP, where auth stays with the app's own middleware.
+ * `context.auth`. Set on MCP when `mcp.auth` is on. `undefined` on HTTP, where auth stays with the
+ * app's own middleware.
  */
 export type AuthIdentity = {
     via: 'oauth' | 'static'
@@ -177,7 +177,7 @@ const createToolRes = (
 }
 
 /**
- * Run the middleware chain for a tool call (MCP / LLM / `tool_script`), on the request and response
+ * Run the middleware chain for a tool call (MCP / LLM), on the request and response
  * built above. A middleware that answers refuses the call, with its text and status, so the model
  * learns *why*. So does a bare `{ next: false }`, as a 403.
  *

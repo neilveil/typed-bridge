@@ -136,10 +136,11 @@ export function mountMCPEndpoint(
         else console.error('MCP | request failed ::', error)
     }
 
-    // Entries never change, so their tools are built once. on_demand lists none of them.
-    const entryTools = options.toolMode === 'on_demand' ? [] : listEntryTools(entries)
+    // Entries never change, so the tools are listed once: each entry in attach_all, and the three
+    // discovery tools in on_demand
+    const tools = options.toolMode === 'on_demand' ? metaToolDefs('on_demand').map(toMCPTool) : listEntryTools(entries)
 
-    const handler = createMcpHandler(() => createMCPServer(bridge, entries, options, entryTools), {
+    const handler = createMcpHandler(() => createMCPServer(bridge, entries, options, tools), {
         legacy: 'stateless',
         // Otherwise a 2026-07-28 call sends nothing until it is done, and clients and proxies give up
         // after 60 seconds. An event stream gets a keepalive every 15.
@@ -196,7 +197,7 @@ function toOriginHostname(origin: string): string {
 
 // One Server per request. Built from the low-level `Server` rather than `McpServer`, because
 // `McpServer.registerTool` would validate our generated JSON Schema a second time.
-function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOptions, entryTools: Tool[]): Server {
+function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOptions, tools: Tool[]): Server {
     const toolMode = options.toolMode || 'attach_all'
 
     const server = new Server(serverInfo(options), {
@@ -205,10 +206,7 @@ function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOpt
         cacheHints: { 'tools/list': TOOLS_LIST_CACHE_HINT }
     })
 
-    // The meta-tools follow tbConfig, which may still change, so they are worked out per request
-    server.setRequestHandler('tools/list', async () => ({
-        tools: [...entryTools, ...metaToolDefs('mcp', toolMode).map(toMCPTool)]
-    }))
+    server.setRequestHandler('tools/list', async () => ({ tools }))
 
     server.setRequestHandler('tools/call', async (request, ctx) => {
         const { name, arguments: args } = request.params

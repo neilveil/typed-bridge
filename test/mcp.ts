@@ -1,8 +1,7 @@
 /**
  * Deterministic tests for tool modes, surfaces, and visibility — no network or LLM.
  * Covers the matrix that the MCP server and consumer LLM loops both rely on:
- *   - getTools: 'on_demand' → 3 discovery tools, 'attach_all' → one tool per visible entry,
- *     with `tool_script` listed in both
+ *   - getTools: 'on_demand' → 3 discovery tools, 'attach_all' → one tool per visible entry
  *   - handleToolCall: meta-flow vs direct-call dispatch, in both surfaces
  *   - visibility: `mcp: false` hides an entry from the 'mcp' surface only
  *   - the output cap: enforced on both dispatch paths, with an error naming a real recourse
@@ -140,16 +139,6 @@ const totalEntries = Object.keys(entries).length
 // on_demand lists (and so allows) the discovery tools; attach_all, the default, refuses them
 const onDemand = { toolMode: 'on_demand' as const }
 
-// tool_script is off by default; turn it on for one test and back off afterwards
-async function withScript<T>(fn: () => Promise<T> | T): Promise<T> {
-    config.script.enabled = true
-    try {
-        return await fn()
-    } finally {
-        config.script.enabled = false
-    }
-}
-
 async function main() {
     console.log('\n--- Tool mode / surface / visibility ---\n')
 
@@ -163,13 +152,6 @@ async function main() {
         assert(!names.some(name => name.includes('.')), `A dotted name leaked: ${names.join(', ')}`)
     })
 
-    await test('tool_script is off by default, in both modes', () => {
-        for (const toolMode of ['attach_all', 'on_demand'] as const) {
-            const tools = getTools(entries, { toolMode, format: 'openai' }) as { function: { name: string } }[]
-            assert(!tools.some(t => t.function.name === 'tool_script'), `tool_script listed in ${toolMode}`)
-        }
-    })
-
     // --- getTools: on_demand ---
 
     await test('on_demand returns the 3 discovery tools', () => {
@@ -180,18 +162,6 @@ async function main() {
             `Unexpected meta-tool names: ${names.join(', ')}`
         )
     })
-
-    await test('on_demand adds tool_script when it is enabled', () =>
-        withScript(() => {
-            const tools = getTools(entries, { toolMode: 'on_demand', format: 'openai' }) as {
-                function: { name: string }
-            }[]
-            assert(tools.length === 4, `Expected 4 meta-tools, got ${tools.length}`)
-            assert(
-                tools.some(t => t.function.name === 'tool_script'),
-                'tool_script should be listed once enabled'
-            )
-        }))
 
     await test('the LLM formats carry no MCP-only fields (title, annotations)', () => {
         const openai = getTools(entries, { toolMode: 'on_demand', format: 'openai' }) as {
@@ -207,26 +177,6 @@ async function main() {
             'Anthropic tools must not carry title/annotations'
         )
     })
-
-    await test('tool_script is hidden on a surface not in config.script.surfaces', () =>
-        withScript(() => {
-            config.script.surfaces = ['llm']
-            try {
-                const llm = getTools(entries, { toolMode: 'on_demand', format: 'openai', surface: 'llm' }) as {
-                    function: { name: string }
-                }[]
-                const mcp = getTools(entries, { toolMode: 'on_demand', format: 'openai', surface: 'mcp' }) as {
-                    function: { name: string }
-                }[]
-                assert(
-                    llm.some(t => t.function.name === 'tool_script'),
-                    'tool_script should be listed on llm'
-                )
-                assert(!mcp.some(t => t.function.name === 'tool_script'), 'tool_script should be hidden on mcp')
-            } finally {
-                config.script.surfaces = ['llm', 'mcp']
-            }
-        }))
 
     // --- getTools: attach_all + surface visibility ---
 
@@ -250,49 +200,6 @@ async function main() {
         assert(tools.length === totalEntries - 1, `Expected ${totalEntries - 1} mcp tools, got ${tools.length}`)
         assert(!tools.some(t => t.function.name === 'user_remove'), 'user_remove must be hidden from MCP')
     })
-
-    // --- getTools: tool_script rides along in attach_all once enabled ---
-
-    await test('attach_all lists tool_script on both surfaces once enabled', () =>
-        withScript(() => {
-            for (const surface of ['llm', 'mcp'] as const) {
-                const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai', surface }) as {
-                    function: { name: string }
-                }[]
-                assert(
-                    tools.some(t => t.function.name === 'tool_script'),
-                    `tool_script should be listed in attach_all on ${surface}`
-                )
-            }
-        }))
-
-    await test('attach_all describes tool_script without naming the discovery tools', () =>
-        withScript(() => {
-            const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai' }) as {
-                function: { name: string; description: string }
-            }[]
-            const scriptTool = tools.find(t => t.function.name === 'tool_script')
-            assert(!!scriptTool, 'tool_script should be listed in attach_all')
-            // tool_search / tool_describe are not listed in this mode, so pointing at them would
-            // send the model after tools it cannot call.
-            assert(
-                !scriptTool.function.description.includes('tool_search'),
-                'attach_all description must not reference tool_search'
-            )
-        }))
-
-    await test('attach_all drops tool_script on a surface not in config.script.surfaces', () =>
-        withScript(() => {
-            config.script.surfaces = ['llm']
-            try {
-                const tools = getTools(entries, { toolMode: 'attach_all', format: 'openai', surface: 'mcp' }) as {
-                    function: { name: string }
-                }[]
-                assert(!tools.some(t => t.function.name === 'tool_script'), 'tool_script must be hidden on mcp')
-            } finally {
-                config.script.surfaces = ['llm', 'mcp']
-            }
-        }))
 
     // --- toolSearch surface filtering ---
 
@@ -498,31 +405,9 @@ async function main() {
         }
     })
 
-    await test('cap error points at tool_script when the sandbox is reachable', async () => {
+    await test('cap error says an args-less entry cannot be narrowed', async () => {
         const original = config.maxToolOutputChars
         config.maxToolOutputChars = 50
-        config.script.enabled = true
-        try {
-            await expectReject(
-                () =>
-                    handleToolCall(
-                        bridge,
-                        entries,
-                        { name: 'analytics.events', arguments: {} },
-                        { context: ctx, headers }
-                    ),
-                'Retry with tool_script'
-            )
-        } finally {
-            config.maxToolOutputChars = original
-            config.script.enabled = false
-        }
-    })
-
-    await test('cap error says an args-less entry cannot be narrowed when the sandbox is off', async () => {
-        const original = config.maxToolOutputChars
-        config.maxToolOutputChars = 50
-        config.script.enabled = false
         try {
             // analytics.events declares no args, so "narrow the query" would be an instruction
             // the model cannot follow — the error must route to the operator instead.
@@ -541,10 +426,9 @@ async function main() {
         }
     })
 
-    await test('cap error never points a write entry at tool_script, which only calls read-only entries', async () => {
+    await test('cap error never tells the model to call a write entry again', async () => {
         const original = config.maxToolOutputChars
         config.maxToolOutputChars = 20
-        config.script.enabled = true
         try {
             const error = await rejectionOf(() =>
                 handleToolCall(
@@ -555,20 +439,17 @@ async function main() {
                 )
             )
             const message = (error as Error).message
-            assert(!message.includes('tool_script'), `Pointed at tool_script: ${message}`)
             // "Narrow the query" would have the model create the user again
             assert(!message.includes('Narrow the query'), `Told the model to call again: ${message}`)
             assert(message.includes('read it with a narrower query'), `Expected a way to the data, got ${message}`)
         } finally {
             config.maxToolOutputChars = original
-            config.script.enabled = false
         }
     })
 
     await test('cap error still says "narrow the query" for an entry that declares args', async () => {
         const original = config.maxToolOutputChars
         config.maxToolOutputChars = 20
-        config.script.enabled = false
         try {
             await expectReject(
                 () =>
@@ -923,7 +804,7 @@ async function main() {
 
     // The server's attach_all listing is its own code path — getTools never runs for MCP — so
     // it gets exercised over the real transport rather than assumed to match.
-    await test('the MCP server defaults to attach_all, by wire name, with tool_script off', async () => {
+    await test('the MCP server defaults to attach_all, by wire name', async () => {
         const { server: defaultServer, url: defaultUrl } = await startMCPServer({ toolMode: undefined })
         try {
             const response = await mcpPost(defaultUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
@@ -932,39 +813,11 @@ async function main() {
             assert(names.includes('product_fetch'), 'The default server must list the entries themselves')
             assert(!names.includes('user_remove'), 'mcp:false entry must stay hidden in attach_all')
             assert(!names.includes('tool_search'), 'attach_all must not list the discovery tools')
-            assert(!names.includes('tool_script'), 'tool_script must stay off by default')
             assert(names.length === totalEntries - 1, `Expected ${totalEntries - 1} tools, got ${names.length}`)
         } finally {
             defaultServer.close()
         }
     })
-
-    await test('attach_all server lists tool_script once enabled, read-only', () =>
-        withScript(async () => {
-            const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
-            try {
-                const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
-                const scriptTool = listedTool(response, 'tool_script')
-                assert(!!scriptTool, 'attach_all server must list tool_script once enabled')
-                assert(scriptTool?.annotations?.readOnlyHint === true, 'tool_script must be marked read-only')
-            } finally {
-                attachAllServer.close()
-            }
-        }))
-
-    await test('attach_all server drops tool_script when mcp is not a configured surface', () =>
-        withScript(async () => {
-            config.script.surfaces = ['llm']
-            const { server: attachAllServer, url: attachAllUrl } = await startMCPServer({ toolMode: 'attach_all' })
-            try {
-                const response = await mcpPost(attachAllUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
-                const names = (response.body?.result?.tools || []).map(tool => tool.name)
-                assert(!names.includes('tool_script'), 'tool_script must be hidden when mcp is not a script surface')
-            } finally {
-                config.script.surfaces = ['llm', 'mcp']
-                attachAllServer.close()
-            }
-        }))
 
     await test('tools/list carries title, annotations and outputSchema, leaving unset fields out', async () => {
         const { server: listServer, url: listUrl } = await startMCPServer({ toolMode: 'attach_all' })
@@ -1728,13 +1581,6 @@ const errorEntries = {
             throw new BridgeError(`No member ${args.name}`, 404)
         }
     }),
-    // What a script may call
-    'bulk.find': defineEntry({
-        annotations: { readOnlyHint: true },
-        args: z.record(z.string(), z.array(z.number())),
-        res: z.object({ ok: z.boolean() }),
-        handler: async () => ({ ok: true })
-    }),
     // Zod 4's ZodError, built by hand, is not an Error instance
     'signup.create': defineEntry({
         args: z.object({ email: z.string() }),
@@ -2028,14 +1874,6 @@ async function runErrorTests() {
                 send: async () => (await callLLM('bulk.byName', { [FORGED]: 'x' })).message,
                 answer: `${FORGED}: Invalid input: expected array, received string`,
                 lines: ['REFUSED | bulk.byName :: 400 ']
-            },
-            'tool_script, a key in the arguments of callTool': {
-                send: () =>
-                    withScript(async () => {
-                        const code = `return await callTool('bulk.find', ${JSON.stringify({ [FORGED]: 'x' })})`
-                        return (await callLLM('tool_script', { code })).message
-                    }),
-                lines: ['REFUSED | bulk.find :: 400 ']
             }
         }
 
@@ -3296,7 +3134,7 @@ async function withMCPClient(
     }
 }
 
-// --- Phase 4: one identity on MCP and tool_script ---
+// --- Phase 4: one identity on MCP ---
 
 // What the bearer gate leaves on the request once it accepts a token; the SDK hands it to tool
 // handlers as ctx.http.authInfo
@@ -3349,7 +3187,7 @@ const signIn: express.RequestHandler = (req, _res, next) => {
 }
 
 async function runIdentityTests() {
-    console.log('\n--- Identity: context.auth on MCP and tool_script ---\n')
+    console.log('\n--- Identity: context.auth on MCP ---\n')
 
     // Tries to claim another identity, and records what a middleware sees on a tool surface
     createMiddleware('identity.*', async (req, _res, { auth }) => ({
@@ -3412,26 +3250,6 @@ async function runIdentityTests() {
             const llmAuth = seenContexts.at(-1)?.auth
             assert(llmAuth === undefined, `The caller context set context.auth: ${JSON.stringify(llmAuth)}`)
         })
-
-        await test('tool_script started from an MCP call runs callTool as the same identity', () =>
-            withScript(async () => {
-                seenContexts.length = 0
-                const response = await mcpPost(url, {
-                    jsonrpc: '2.0',
-                    id: 1,
-                    method: 'tools/call',
-                    params: {
-                        name: 'tool_script',
-                        arguments: { code: "await callTool('identity_whoami', {}); return 'done'" }
-                    }
-                })
-                assert(response.body?.result?.isError !== true, `Script failed: ${JSON.stringify(response.body)}`)
-                assert(seenContexts.length === 1, `Expected one callTool run, got ${seenContexts.length}`)
-                assert(
-                    isDeepStrictEqual(seenContexts[0].auth, SIGNED_IN_IDENTITY),
-                    `Inside tool_script: ${JSON.stringify(seenContexts[0].auth)}`
-                )
-            }))
 
         await test("req.get('x-tenant') works in a tool-surface middleware, with path and body set", async () => {
             seenContexts.length = 0
@@ -3585,7 +3403,7 @@ async function runMountTests() {
         )
     })
 
-    await test('entries are converted once, while tool_script still follows tbConfig', async () => {
+    await test('entries are converted once, at startup', async () => {
         let conversions = 0
         const countedCatch = z.number().catch(() => {
             conversions++
@@ -3613,11 +3431,6 @@ async function runMountTests() {
             assert((await listNames()) === 'report_get', `Listed ${await listNames()}`)
             await callTool(url, 'report_get', { size: 1 })
             assert(conversions === atStartup, `Converted ${conversions - atStartup} more times while serving`)
-
-            await withScript(async () => {
-                const names = await listNames()
-                assert(names === 'report_get,tool_script', `Listed ${names} once tool_script was on`)
-            })
         } finally {
             server.close()
         }
