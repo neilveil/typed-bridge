@@ -16,7 +16,7 @@ import {
     Tool
 } from '@modelcontextprotocol/server'
 import { config } from '../config'
-import { bodyErrorStatus, BridgeError } from '../error'
+import { bodyErrorStatus, BridgeError, toOneLine } from '../error'
 import { DEFAULT_BODY_LIMIT_BYTES, trimTrailingSlashes } from '../helpers'
 import { AuthIdentity } from '../middleware'
 import { MCPAuth, mcpAuthGate, MCPResource, mountMCPAuthRoutes, resolveMCPResource } from './auth'
@@ -127,7 +127,13 @@ export function mountMCPEndpoint(
     // instance of the app can answer any request and nothing is retained between them.
     // `legacy: 'stateless'` serves 2025-era clients the same way, next to 2026-07-28 traffic.
     const onerror = (error: Error) => {
-        if (config.logs.error) console.error('MCP | request failed ::', error)
+        if (!config.logs.error) return
+
+        // The SDK's refusals of a malformed request repeat what the client sent, so each is one line.
+        // A real fault keeps its stack.
+        if (error instanceof ProtocolError || error.message.startsWith('Rejected '))
+            console.error(`MCP | REFUSED :: ${toOneLine(error.message)}`)
+        else console.error('MCP | request failed ::', error)
     }
 
     // Entries never change, so their tools are built once. on_demand lists none of them.

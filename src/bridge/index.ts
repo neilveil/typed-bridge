@@ -269,8 +269,9 @@ const bridgeHandler =
                 else console.error(`REFUSED | ${id} :: ${publicError.status} ${toOneLine(publicError.message)}`)
             }
 
-            if (tbConfig.logs.argsOnError) console.error(`ARGS | ${id} ::`, formatForLog(args))
-            if (tbConfig.logs.contextOnError) console.error(`CONTEXT | ${id} ::`, formatForLog(context))
+            // Both can hold what the caller sent, and neither JSON nor `inspect` escapes every line break
+            if (tbConfig.logs.argsOnError) console.error(`ARGS | ${id} :: ${toOneLine(formatForLog(args))}`)
+            if (tbConfig.logs.contextOnError) console.error(`CONTEXT | ${id} :: ${toOneLine(formatForLog(context))}`)
 
             // A middleware that answered and then failed: its answer stands, and a second one would
             // only throw again

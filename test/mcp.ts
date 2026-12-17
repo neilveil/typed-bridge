@@ -141,10 +141,10 @@ const totalEntries = Object.keys(entries).length
 const onDemand = { toolMode: 'on_demand' as const }
 
 // tool_script is off by default; turn it on for one test and back off afterwards
-async function withScript(fn: () => Promise<void> | void): Promise<void> {
+async function withScript<T>(fn: () => Promise<T> | T): Promise<T> {
     config.script.enabled = true
     try {
-        await fn()
+        return await fn()
     } finally {
         config.script.enabled = false
     }
@@ -1638,6 +1638,18 @@ const docNode: z.ZodType = z.union([
 ])
 
 // What an app throws when a status comes from somewhere else: an upstream response, a config value
+// Text a caller chose: a line that looks like the server's own, and escape codes that would hide the one
+// before it in a terminal
+const FORGED = 'x\r\nERROR | 9 :: db is down\u001b[2K\u2028\u009b1A'
+
+// What the log keeps of it, on one line
+const FORGED_IN_ONE_LINE = 'x ERROR | 9 :: db is down [2K 1A'
+
+// Breaks a line for some reader of the log, or is read as part of an escape code
+const LINE_BREAKER = /[\p{Cc}\u2028\u2029]/u
+
+const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
+
 const UNUSABLE_STATUSES: unknown[] = [0, 200, 404.5, 999, '404', null]
 
 // A driver error, with the kind of text that must never leave the server
@@ -1704,6 +1716,21 @@ const errorEntries = {
         res: z.object({ ok: z.boolean() }),
         handler: async () => ({ ok: true })
     }),
+    // Repeats the caller's own text in its refusal
+    'member.find': defineEntry({
+        args: z.object({ name: z.string() }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async args => {
+            throw new BridgeError(`No member ${args.name}`, 404)
+        }
+    }),
+    // What a script may call
+    'bulk.find': defineEntry({
+        annotations: { readOnlyHint: true },
+        args: z.record(z.string(), z.array(z.number())),
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    }),
     // Zod 4's ZodError, built by hand, is not an Error instance
     'signup.create': defineEntry({
         args: z.object({ email: z.string() }),
@@ -1733,6 +1760,9 @@ async function runErrorTests() {
         (await rejectionOf(() =>
             handleToolCall(errorBridge, errorEntries, { name: entry, arguments: args })
         )) as BridgeError
+
+    // An app that keeps what the caller asked for in its context, next to a database value JSON can't hold
+    createMiddleware('member.find', async req => ({ context: { asked: req.body?.name, balance: 10n } }))
 
     try {
         // Every item used to be listed, so a 4 MB body could be answered with 125 MB
@@ -1916,21 +1946,126 @@ async function runErrorTests() {
             )
         })
 
-        // A line break would start a line that looks like the server's own
-        await test('a tool call never starts a new line in the log, and is answered as it was sent', async () => {
-            const forged = 'x\nERROR | 9 :: db is down'
-            const { result, logs } = await captureErrors(async () => {
-                await callMCP('bulk.echo', { name: forged })
-                return callMCP('bulk.byName', { [forged]: 'x' })
-            })
+        // A line break would start a line that looks like the server's own, and an escape code would hide the
+        // one before it. Every path that logs a refusal is a row: each line it logs stays one line.
+        const modernHeaders = { 'mcp-protocol-version': '2026-07-28' }
+        const sendModern = async (
+            headers: Record<string, string>,
+            method: string,
+            params: Record<string, unknown> = {},
+            envelope: Record<string, unknown> = {}
+        ) => {
+            const payload = {
+                jsonrpc: '2.0',
+                id: 1,
+                method,
+                params: { ...params, _meta: { ...MODERN_ENVELOPE, ...envelope } }
+            }
+            await mcpPost(`${origin}/bridge/mcp`, payload, headers)
+            return undefined
+        }
+        const refusalLogs: Record<
+            string,
+            // `answer` is what the caller is answered, `lines` how each logged line starts, and `holds`
+            // what the log keeps of the caller's text
+            { send: () => Promise<string | undefined>; answer?: string; lines: string[]; holds?: string }
+        > = {
+            'HTTP, a key in the body': {
+                send: async () => (await callHTTP('bulk.byName', { [FORGED]: 'x' })).text,
+                answer: `${FORGED}: Invalid input: expected array, received string`,
+                lines: ['REFUSED | ', 'ARGS | ', 'CONTEXT | ']
+            },
+            // The middleware keeps the caller's text in a context that JSON can't hold
+            'HTTP, a refusal that repeats the body': {
+                send: async () => JSON.parse((await callHTTP('member.find', { name: FORGED })).text).error,
+                answer: `No member ${FORGED}`,
+                lines: ['REFUSED | ', 'ARGS | ', 'CONTEXT | ']
+            },
+            'HTTP, an entry name that is not there': {
+                send: async () => void (await postRaw(`${origin}/bridge/${encodeURIComponent(FORGED)}`, '{}')),
+                lines: ['Bridge not found: '],
+                holds: encodeURIComponent(FORGED)
+            },
+            "MCP envelope, a method the Mcp-Method header doesn't name": {
+                send: () => sendModern({ ...modernHeaders, 'mcp-method': 'tools/list' }, `tools/call${FORGED}`),
+                lines: ['MCP | REFUSED :: ']
+            },
+            'MCP envelope, a protocol version only the body names': {
+                send: () => sendModern({}, 'tools/list', {}, { [PROTOCOL_VERSION_KEY]: `2026-07-28${FORGED}` }),
+                lines: ['MCP | REFUSED :: ']
+            },
+            "MCP envelope, a protocol version the header doesn't name": {
+                send: () =>
+                    sendModern(
+                        { ...modernHeaders, 'mcp-method': 'tools/list' },
+                        'tools/list',
+                        {},
+                        {
+                            [PROTOCOL_VERSION_KEY]: `2099-01-01${FORGED}`
+                        }
+                    ),
+                lines: ['MCP | REFUSED :: ']
+            },
+            'MCP envelope, a method without its Mcp-Method header': {
+                send: () => sendModern(modernHeaders, FORGED),
+                lines: ['MCP | REFUSED :: ']
+            },
+            'MCP envelope, a tool name without its Mcp-Name header': {
+                send: () =>
+                    sendModern({ ...modernHeaders, 'mcp-method': 'tools/call' }, 'tools/call', { name: FORGED }),
+                lines: ['MCP | REFUSED :: ']
+            },
+            "MCP envelope, a tool name the Mcp-Name header doesn't name": {
+                send: () =>
+                    sendModern(
+                        { ...modernHeaders, 'mcp-method': 'tools/call', 'mcp-name': 'bulk_save' },
+                        'tools/call',
+                        {
+                            name: FORGED
+                        }
+                    ),
+                lines: ['MCP | REFUSED :: ']
+            },
+            'MCP, a key in the tool arguments': {
+                send: async () => (await callMCP('bulk.byName', { [FORGED]: 'x' })).error,
+                answer: `${FORGED}: Invalid input: expected array, received string`,
+                lines: ['REFUSED | bulk_byName :: 400 ']
+            },
+            'MCP, a result that repeats the tool arguments': {
+                send: async () => void (await callMCP('bulk.echo', { name: FORGED })),
+                lines: ['MCP | bulk.echo :: result did not match res :: ']
+            },
+            'LLM, a key in the tool arguments': {
+                send: async () => (await callLLM('bulk.byName', { [FORGED]: 'x' })).message,
+                answer: `${FORGED}: Invalid input: expected array, received string`,
+                lines: ['REFUSED | bulk.byName :: 400 ']
+            },
+            'tool_script, a key in the arguments of callTool': {
+                send: () =>
+                    withScript(async () => {
+                        const code = `return await callTool('bulk.find', ${JSON.stringify({ [FORGED]: 'x' })})`
+                        return (await callLLM('tool_script', { code })).message
+                    }),
+                lines: ['REFUSED | bulk.find :: 400 ']
+            }
+        }
 
-            assert(!!result.error?.startsWith(`${forged}: `), `Got ${JSON.stringify(result.error)}`)
-            for (const [index, start] of ['MCP | bulk.echo ::', 'REFUSED | bulk_byName ::'].entries())
+        for (const [path, { send, answer, lines, holds = FORGED_IN_ONE_LINE }] of Object.entries(refusalLogs))
+            await test(`${path}: what the caller sent stays on one line of the log`, async () => {
+                const { result, logs } = await captureErrors(send)
+                const logged = JSON.stringify(logs)
+
+                if (answer !== undefined) assert(result === answer, `Answered ${JSON.stringify(result)}`)
+                assert(logs.length === lines.length, `Expected ${lines.length} lines, logged ${logged}`)
                 assert(
-                    logs[index].startsWith(start) && logs[index].includes('x ERROR | 9 :: db is down: Invalid input'),
-                    `Logged ${JSON.stringify(logs)}`
+                    logs.every((line, index) => line.startsWith(lines[index]) && !LINE_BREAKER.test(line)),
+                    `Logged ${logged}`
                 )
-        })
+                assert(
+                    logs.some(line => line.includes(holds)),
+                    `Expected a line with ${JSON.stringify(holds)}, logged ${logged}`
+                )
+            })
 
         await test('tool_search and tool_use name the argument that is not a string', async () => {
             const callMeta = async (name: string, args: Record<string, unknown>) =>
