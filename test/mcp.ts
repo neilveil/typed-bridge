@@ -1647,6 +1647,9 @@ const FORGED_IN_ONE_LINE = 'x ERROR | 9 :: db is down [2K 1A'
 // Breaks a line for some reader of the log, or is read as part of an escape code
 const LINE_BREAKER = /[\p{Cc}\u2028\u2029]/u
 
+// A frame of a stack trace, such as "at handle (/app/node_modules/x.js:990:33)", on one line or not
+const STACK_FRAME = /\bat .+:\d+:\d+/
+
 const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
 
 // What an app throws when a status comes from somewhere else: an upstream response, a config value. A
@@ -1924,12 +1927,29 @@ async function runErrorTests() {
             assert(invalid.cause instanceof z.ZodError, `Expected the ZodError, got ${String(invalid.cause)}`)
         })
 
-        await test('tbConfig.logs.error = false silences tool calls too', async () => {
+        // An MCP request in the 2026-07-28 envelope, sent with these headers
+        const versionOnly = { 'mcp-protocol-version': '2026-07-28' }
+        const listing = { ...versionOnly, 'mcp-method': 'tools/list' }
+        const calling = { ...versionOnly, 'mcp-method': 'tools/call' }
+        const sendModern = async (
+            headers: Record<string, string>,
+            method: string,
+            params: Record<string, unknown> = {},
+            envelope: Record<string, unknown> = {}
+        ) => {
+            const _meta = { ...MODERN_ENVELOPE, ...envelope }
+            const message = { jsonrpc: '2.0', id: 1, method, params: { ...params, _meta } }
+            return void (await mcpPost(`${origin}/bridge/mcp`, message, headers))
+        }
+
+        // The MCP SDK's refusals repeat what the client sent, which is what an app keeps out of its log
+        await test("tbConfig.logs.error = false silences tool calls and the MCP SDK's refusals too", async () => {
             config.logs.error = false
             try {
                 const { logs } = await captureErrors(async () => {
                     await callMCP('db.fail', {})
                     await callMCP('bulk.save', { rows: ['x'] })
+                    await sendModern(listing, 'tools/call')
                 })
                 assert(logs.length === 0, `Logged ${JSON.stringify(logs)}`)
             } finally {
@@ -1949,19 +1969,6 @@ async function runErrorTests() {
 
         // A line break would start a line that looks like the server's own, and an escape code would hide the
         // one before it. Every path that logs a refusal is a row: each line it logs stays one line.
-        const versionOnly = { 'mcp-protocol-version': '2026-07-28' }
-        const listing = { ...versionOnly, 'mcp-method': 'tools/list' }
-        const calling = { ...versionOnly, 'mcp-method': 'tools/call' }
-        const sendModern = async (
-            headers: Record<string, string>,
-            method: string,
-            params: Record<string, unknown> = {},
-            envelope: Record<string, unknown> = {}
-        ) => {
-            const _meta = { ...MODERN_ENVELOPE, ...envelope }
-            const message = { jsonrpc: '2.0', id: 1, method, params: { ...params, _meta } }
-            return void (await mcpPost(`${origin}/bridge/mcp`, message, headers))
-        }
         const refusalLogs: Record<
             string,
             // `answer` is what the caller is answered, `lines` how each logged line starts, and `holds`
@@ -2033,7 +2040,7 @@ async function runErrorTests() {
         }
 
         for (const [path, { send, answer, lines, holds = FORGED_IN_ONE_LINE }] of Object.entries(refusalLogs))
-            await test(`${path}: what the caller sent stays on one line of the log`, async () => {
+            await test(`${path}: what the caller sent stays on one line of the log, without a stack`, async () => {
                 const { result, logs } = await captureErrors(send)
                 const logged = JSON.stringify(logs)
 
@@ -2047,7 +2054,37 @@ async function runErrorTests() {
                     logs.some(line => line.includes(holds)),
                     `Expected a line with ${JSON.stringify(holds)}, logged ${logged}`
                 )
+                // A refusal is expected, and a stack under each one buries the real faults
+                assert(!logs.some(line => STACK_FRAME.test(line)), `A refusal logged a stack: ${logged}`)
             })
+
+        // Not a refusal, so the log needs to show where it failed. No request causes one, so an option that
+        // fails when the server is built for a request stands in for it.
+        await test('a fault inside the MCP handler is logged with its stack', async () => {
+            const app = express().use(express.json())
+            mountMCP(app, errorBridge, errorEntries, {
+                path: '/mcp',
+                get icons(): never {
+                    throw new Error('the icons are unreadable')
+                }
+            })
+            const { server: faultyServer, origin: faultyOrigin } = await listen(app)
+
+            try {
+                const message = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: MODERN_ENVELOPE } }
+                const { result, logs } = await captureErrors(() => mcpPost(`${faultyOrigin}/mcp`, message, listing))
+                const logged = JSON.stringify(logs)
+
+                assert(result.status === 500, `Answered ${result.status}`)
+                assert(
+                    logs.length === 1 && logs[0].startsWith('MCP | request failed :: Error: the icons are unreadable'),
+                    `Logged ${logged}`
+                )
+                assert(STACK_FRAME.test(logs[0]), `The fault was logged without its stack: ${logged}`)
+            } finally {
+                faultyServer.close()
+            }
+        })
 
         await test('tool_search and tool_use name the argument that is not a string', async () => {
             const callMeta = async (name: string, args: Record<string, unknown>) =>
