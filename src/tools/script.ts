@@ -13,7 +13,7 @@ import {
     RELEASE_SYNC
 } from 'quickjs-emscripten'
 import { config } from '../config'
-import { BridgeError } from '../error'
+import { BridgeError, INTERNAL_ERROR_MESSAGE } from '../error'
 import { DEFAULT_BODY_LIMIT_BYTES } from '../helpers'
 import { ToolCaller } from '../middleware'
 import { Bridge, BridgeEntries, enforceOutputLength, toolUse, toPublicToolError, ToolSurface, visibleEntry } from '.'
@@ -124,6 +124,10 @@ async function runInSandbox(
     const cutOff = Promise.withResolvers<never>()
     const timer = setTimeout(() => cutOff.reject(timeoutError(timeoutMs)), deadline - Date.now())
 
+    // A script can break its sandbox and then run into its timeout, and nobody listens to this one by
+    // then. Node ends the whole process over such a rejection.
+    cutOff.promise.catch(() => {})
+
     const run: ScriptRun = {
         vm,
         deadline,
@@ -159,8 +163,7 @@ async function runInSandbox(
             // a script that never waits for a callTool has nothing else to drive the queue
             const nativePromise = vm.resolvePromise(promiseHandle)
 
-            // A script that is cut off in there rejects this promise, and then the code below throws
-            // before anyone listens to it. Node ends the whole process over such a rejection.
+            // The same goes for a script that is cut off in there, because the code below then throws
             nativePromise.catch(() => {})
 
             vm.unwrapResult(vm.runtime.executePendingJobs())
@@ -326,10 +329,18 @@ function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries,
     let callCount = 0
     let waitingArgsChars = 0
 
-    // Throws in the script, where callTool turns it into a rejection
-    const refuse = (message: string) => ({ error: vm.newError(message) })
+    // Throws in the script, where callTool turns it into a rejection. A sandbox without room for that
+    // error is done for. The library would log it, for each call a script can make in its time.
+    const refuse = (message: string) => {
+        try {
+            return { error: vm.newError(message) }
+        } catch (error: unknown) {
+            run.fail(error)
+            return undefined
+        }
+    }
 
-    const callToolRaw = vm.newFunction('__callToolRaw', (nameHandle, argsHandle, resolveHandle, rejectHandle) => {
+    const startCall = (...[nameHandle, argsHandle, resolveHandle, rejectHandle]: QuickJSHandle[]) => {
         // A script can make calls for as long as it runs without ever waiting for one, and whatever is
         // accepted here stays in the server's memory until it does. So every limit on a call is
         // checked before anything of it is copied or kept.
@@ -389,6 +400,15 @@ function installCallTool(run: ScriptRun, bridge: Bridge, entries: BridgeEntries,
         })
 
         void answerToolCall(waiting, bridge, entries, { name, argsJson, callNumber, deadline }, ctx)
+        return undefined
+    }
+
+    const callToolRaw = vm.newFunction('__callToolRaw', (...handles) => {
+        try {
+            return startCall(...handles)
+        } catch (error: unknown) {
+            return refuse(error instanceof Error ? error.message : String(error))
+        }
     })
 
     vm.setProp(vm.global, '__callToolRaw', callToolRaw)
@@ -421,11 +441,21 @@ async function answerToolCall(
         // It becomes JSON inside the `try`, so a result JSON can't hold rejects the call.
         answer = { ok: true, text: JSON.stringify(await runToolCall(bridge, entries, call, ctx)) ?? 'null' }
     } catch (error: unknown) {
-        // Filtered like any tool error: the script sees what a direct call would
-        answer = { ok: false, text: toPublicToolError(call.name, error).message }
+        answer = { ok: false, text: publicTextOf(call.name, error) }
     }
 
     waiting.get(call.callNumber)?.(answer)
+}
+
+// Filtered like any tool error: the script sees what a direct call would. An app can throw what can't even
+// be read or logged, such as a revoked proxy. Nobody listens to a callTool that fails over that, and Node
+// ends the process then.
+function publicTextOf(name: string, error: unknown): string {
+    try {
+        return toPublicToolError(name, error).message
+    } catch {
+        return INTERNAL_ERROR_MESSAGE
+    }
 }
 
 // Check visibility, parse args, then execute through the same boundary as any tool call
@@ -474,9 +504,11 @@ function toScriptError(error: unknown): unknown {
     if (error instanceof Error && error.name === 'RuntimeError')
         return new BridgeError('Script broke its sandbox, most likely because it ran out of memory')
 
-    if (!(error instanceof errors.QuickJSUnwrapError)) return error
+    // The library gives the rest an error of its own, and copies what the script threw onto it. With a
+    // `__proto__` in that, it is no Error any more.
+    if (error instanceof Error && !(error instanceof errors.QuickJSUnwrapError)) return error
 
-    const guestError: unknown = error.cause
+    const guestError: unknown = Object(error).cause
     const { name, message } = isNamedError(guestError) ? guestError : { name: '', message: String(guestError) }
 
     // With no memory left for the error, or for its text, QuickJS gives one of these

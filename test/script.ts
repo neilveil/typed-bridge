@@ -9,7 +9,7 @@
 
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
-import { isDeepStrictEqual, promisify } from 'node:util'
+import { inspect, isDeepStrictEqual, promisify } from 'node:util'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { z } from 'zod'
@@ -109,6 +109,22 @@ const costOf = async (
         String(timeoutMs)
     ])
     return JSON.parse(stdout)
+}
+
+// Rejections nobody listened for while `run` ran. Node ends the whole process over one.
+const unhandledDuring = async (run: () => Promise<unknown>): Promise<string> => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => void unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+        await run()
+
+        // Node looks for such rejections once the current work is done
+        await wait(0)
+    } finally {
+        process.off('unhandledRejection', onUnhandled)
+    }
+    return unhandled.join(', ')
 }
 
 // An entry a script may call, returning whatever the test needs
@@ -344,6 +360,29 @@ async function main() {
             )
     })
 
+    // Reading or logging one of these throws again
+    await test('an error that cannot be read or logged fails its callTool, and the process goes on', async () => {
+        const revoked = Proxy.revocable({}, {})
+        revoked.revoke()
+        const unreadable = {
+            [inspect.custom]: () => {
+                throw new Error('no text today')
+            }
+        }
+        const unhandled = await unhandledDuring(async () => {
+            for (const thrown of [revoked.proxy, unreadable]) {
+                const failing = readEntry(async () => {
+                    throw thrown
+                })
+                const { message } = await failureOf(() =>
+                    withLimits({ timeoutMs: 500 }, () => runOver({ failing }, `return await callTool('failing')`))
+                )
+                assert(message === 'Internal server error', `Unexpected message "${message}"`)
+            }
+        })
+        assert(!unhandled, `Nobody listened for: ${unhandled}`)
+    })
+
     await test('callTool accepts a read-only entry by its wire name', async () => {
         const product = (await runScriptTool(`return await callTool('product_fetch', { id: 1 })`)) as { id: number }
         assert(product.id === 1, `Expected product 1, got ${JSON.stringify(product)}`)
@@ -438,25 +477,16 @@ async function main() {
             assert(elapsedMs < SECOND_MS, `The script held the server for ${elapsedMs} ms`)
         })
 
-    // Node ends the whole process over a rejection nobody listens for
     await test('a script interrupted while the server asks for its result leaves the process running', async () => {
-        const unhandled: unknown[] = []
-        const onUnhandled = (reason: unknown) => void unhandled.push(reason)
-        process.on('unhandledRejection', onUnhandled)
-        try {
+        const unhandled = await unhandledDuring(async () => {
             const { message } = await failureOf(() =>
                 withLimits({ timeoutMs: 200 }, () =>
                     runOver(limitEntries, `Promise.prototype.then = () => { while (true) {} }; return 1`)
                 )
             )
             assert(message === 'Script timed out after 200 ms', `Unexpected message "${message}"`)
-
-            // Node looks for such rejections once the current work is done
-            await wait(0)
-        } finally {
-            process.off('unhandledRejection', onUnhandled)
-        }
-        assert(unhandled.length === 0, `Nobody listened for: ${unhandled.join(', ')}`)
+        })
+        assert(!unhandled, `Nobody listened for: ${unhandled}`)
     })
 
     await test('a return value cut short by the timeout is a timeout, not "[object Object]"', async () => {
@@ -644,6 +674,34 @@ async function main() {
         assert(elapsedMs < 700, `It ended after ${elapsedMs} ms`)
     })
 
+    // With no room left even for the error, the library logged one for each call: 27 MB in five seconds
+    await test("a script with a full sandbox can't flood the server's log", async () => {
+        const logged: unknown[][] = []
+        const { error: logError } = console
+        console.error = (...values: unknown[]) => void logged.push(values)
+        try {
+            const unhandled = await unhandledDuring(() =>
+                withLimits({ timeoutMs: 1000, memoryBytes: 2 ** 20 }, () =>
+                    failureOf(() =>
+                        runOver(
+                            limitEntries,
+                            `
+                            const held = []
+                            for (const length of [5000, 50, 1])
+                                try { for (;;) held.push('x'.repeat(length) + held.length) } catch {}
+                            for (;;) try { __callToolRaw('ok', '{}', 1, 1) } catch {}
+                        `
+                        )
+                    )
+                )
+            )
+            assert(!unhandled, `Nobody listened for: ${unhandled}`)
+        } finally {
+            console.error = logError
+        }
+        assert(logged.length === 0, `It logged ${logged.length} errors, the first one "${logged[0]?.join(' ')}"`)
+    })
+
     await test('runaway recursion is a "stack overflow" the script can catch', async () => {
         const caught = await runOver(
             limitEntries,
@@ -790,6 +848,18 @@ async function main() {
             const { message } = await failureOf(() => runScriptTool(`throw ${thrown}`))
             assert(message.startsWith('Script threw'), `${thrown}: unexpected message "${message}"`)
         }
+    })
+
+    // The library copies what a script threw onto an error of its own, and with it the prototype
+    await test("a thrown value can't pass for a fault of the server", async () => {
+        const thrown: unknown = await runOver(
+            limitEntries,
+            `throw JSON.parse('{ "name": "Oops", "message": "boom", "__proto__": {} }')`
+        ).catch((error: unknown) => error)
+        assert(
+            thrown instanceof BridgeError && thrown.status === 400 && thrown.message === 'Oops: boom',
+            `Expected a 400 "Oops: boom", got ${String(thrown)}`
+        )
     })
 
     // --- what a script returns ---
