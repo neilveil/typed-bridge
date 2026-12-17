@@ -1683,6 +1683,12 @@ const errorEntries = {
     'post.save': defineEntry({
         args: z.object({
             priority: z.union([z.literal('low'), z.literal('normal'), z.literal('high')]).optional(),
+            contact: z
+                .union([
+                    z.object({ email: z.string(), name: z.string() }),
+                    z.object({ phone: z.string(), country: z.string(), city: z.string() })
+                ])
+                .optional(),
             content: z.union([z.string(), z.array(z.object({ type: z.literal('text'), text: z.string() }))]).optional(),
             author: z
                 .union([
@@ -1762,6 +1768,10 @@ async function runErrorTests() {
             assert(error.status === 400, `Expected 400, got ${error.status}`)
             assert(error.message.startsWith('payments/0/iban: '), `Got "${error.message}"`)
             assert(!error.message.includes('number'), `The other variant is listed too: "${error.message}"`)
+
+            // No tag tells these apart, so the variant with fewer issues speaks
+            const { message } = await callLLM('post.save', { contact: { phone: '1', country: 'IN' } })
+            assert(message === 'contact/city: Invalid input: expected string, received undefined', `Got "${message}"`)
         })
 
         // One variant's rule used to read as the only one: "expected string" for a list with a typo in it
@@ -2732,8 +2742,13 @@ async function runResultTests() {
                 }
             })
             .meta({ id: 'test/Folder' })
+        const row = z.object({ id: z.number() }).meta({ id: 'test/Row' })
         const cases: [z.ZodType, unknown, unknown][] = [
-            [z.object({ id: z.number() }).meta({ id: 'test/Row' }).describe('A row'), { id: 1 }, { id: 'x' }],
+            [row.describe('A row'), { id: 1 }, { id: 'x' }],
+            // Listed as a reference to a reference
+            [row.meta({ id: 'test/Line' }), { id: 1 }, { id: 'x' }],
+            // Zod writes the `~` as `~0` in a reference to it
+            [z.object({ id: z.number() }).meta({ id: 'test~Row' }), { id: 1 }, { id: 'x' }],
             [
                 folder,
                 { name: 'a', folders: [{ name: 'b', folders: [] }] },
