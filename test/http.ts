@@ -18,6 +18,9 @@ import { gzipSync } from 'node:zlib'
 import { createBridge, createMiddleware, defineBridge, defineEntry, mountMCP, notFound, tbConfig, z } from '../src'
 import { formatForLog } from '../src/helpers'
 
+// How often the handler of `admin.remove` ran
+let adminRemovals = 0
+
 const entries = {
     'log.notFound': defineEntry({
         args: z.object({ id: z.number() }),
@@ -64,6 +67,13 @@ const entries = {
         res: z.number(),
         handler: async args => args.text.length
     }),
+    'admin.remove': defineEntry({
+        res: z.any(),
+        handler: async () => {
+            adminRemovals++
+            return { removed: true }
+        }
+    }),
     'call.hang': defineEntry({ res: z.any(), handler: () => new Promise<never>(() => {}) }),
     'call.slow': defineEntry({
         res: z.string(),
@@ -77,6 +87,11 @@ createMiddleware('log.*', async () => {
     const context: Record<string, unknown> = { tenant: 'acme', balance: 10n }
     context.self = context
     return { context }
+})
+
+// A guard that tells entries apart by the last part of the path, as the readme allows
+createMiddleware('admin.*', async req => {
+    if (req.path.split('/').pop() === 'admin.remove') return { next: false }
 })
 
 const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
@@ -173,6 +188,20 @@ async function main() {
 
         assert(result.status === 404, `Expected 404, got ${result.status} ${result.text}`)
         assert(!logs.some(line => line.startsWith('ERROR')), `Logged ${logs.join('\n').slice(0, 200)}`)
+    })
+
+    // Decoded, the name would find `admin.remove` while the guard still read the encoded one and let it pass
+    await test('a percent-encoded entry name is a 404, and its handler never runs', async () => {
+        adminRemovals = 0
+        const guarded = await post(`${origin}/bridge/admin.remove`, '{}')
+        assert(guarded.status === 403 && adminRemovals === 0, `admin.remove: the guard let ${guarded.status} through`)
+
+        for (const name of ['admin%2Eremove', 'admin%2eremove', 'admin%2Eremov%65']) {
+            const { result } = await captureLogs(() => post(`${origin}/bridge/${name}`, '{}'))
+
+            assert(result.status === 404, `${name}: expected 404, got ${result.status} ${result.text}`)
+            assert(adminRemovals === 0, `${name}: the handler ran`)
+        }
     })
 
     // Args hold what users typed, so an app turns them off on their own
