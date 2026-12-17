@@ -72,6 +72,8 @@ npm i -D @types/express
 
 `@types/express` gives your middleware's `req` and `res` their types. Without it they are silently `any`.
 
+The samples import your own files without a file extension. Set `"module": "esnext"` and `"moduleResolution": "bundler"` in `tsconfig.json`, or add `.js` to those imports.
+
 ### 2. Define your contexts (optional)
 
 Name the shapes your middleware injects, so handlers can declare what they expect. `bridge/context.ts`:
@@ -161,7 +163,9 @@ typedBridgeConfig.host = 'http://localhost:8080/bridge'
 const user = await bridge['user.fetch']({ id: 'u_1' })
 ```
 
-A result arrives as the handler returned it, `null` and `false` included; a handler that returns nothing gives `{}`. A refused or failed call throws an `Error` whose message is the response body, see [Errors](#errors).
+Results travel as JSON. `null` and `false` arrive as they are, and a handler that returns nothing gives `{}`. A `Date` arrives as an ISO string although the client's type says `Date`, so declare it in `res` as `z.iso.datetime()` and return `date.toISOString()`. A refused or failed call throws an `Error` whose message is the response body, see [Errors](#errors).
+
+The client's argument types are the values your handler receives. With a `.transform()`, a codec or `z.stringbool()` in `args`, the client asks for the converted value and the server refuses it, so convert inside the handler instead. The client also requires fields that have a `.default()`, so pass them. A `z.date()` argument works: pass a `Date`.
 
 ### Sending headers (auth and more)
 
@@ -201,7 +205,7 @@ Flip one flag and your backend becomes a [Model Context Protocol](https://modelc
 createBridge(bridge, 8080, '/bridge', { entries, mcp: true })
 ```
 
-Typed Bridge is a **remote (HTTP) MCP server**, and a **stateless** one: every tool call is a self-contained request with no session handshake, so it scales horizontally and holds no per-client memory. It serves both current protocol versions, `2025-11-25` and `2026-07-28`, on the same endpoint. The trade-off is no server-initiated notifications (progress updates, pushed tool-list changes); for request/response tool calling, nothing is lost.
+Typed Bridge is a **remote (HTTP) MCP server**, and a **stateless** one: every tool call is a self-contained request with no session handshake, so it scales horizontally and holds no per-client memory. It serves both current protocol versions, `2025-11-25` and `2026-07-28`, on the same endpoint. The trade-off is no server-initiated notifications (progress updates, pushed tool-list changes); for request/response tool calling, nothing is lost. A call that runs long gets a keepalive every 15 seconds, so clients and proxies that give up after 60 silent seconds keep waiting.
 
 ### Configure the server
 
@@ -238,7 +242,7 @@ To add the endpoint to an Express app of your own, call `mountMCP(app, bridge, e
 
 ### Tool names, titles and hints
 
-Each entry becomes a tool named after its key, with dots turned into underscores: `user.fetch` is the tool `user_fetch`. Some model APIs reject dots in tool names, so the same name is used on MCP and in `getTools`. HTTP routes and middleware patterns keep the dots, and `handleToolCall` accepts either form. Two keys that map to one name (`user.fetch` and `user_fetch`) throw at startup, and so does a name that belongs to a built-in tool (`tool_search`, `tool_describe`, `tool_use`, `tool_script`). An entry hidden from both MCP and LLM may use any name.
+Each entry becomes a tool named after its key, with every character other than `a-z`, `A-Z`, `0-9`, `_` and `-` turned into an underscore: `user.fetch` is the tool `user_fetch`, and `order:fetch` is `order_fetch`. Model APIs refuse any other character in a tool name, so the same name is used on MCP and in `getTools`. They also limit its length: OpenAI to 64 characters, Anthropic to 128. HTTP routes and middleware patterns keep the key as it is, and `handleToolCall` accepts either form. Two keys that map to one name (`user.fetch` and `user_fetch`, or `order:fetch` and `order.fetch`) throw at startup, and so does a name that belongs to a built-in tool (`tool_search`, `tool_describe`, `tool_use`, `tool_script`). An entry hidden from both MCP and LLM may use any name.
 
 Give an entry a `title` and `annotations`. Clients show the title, and use the hints to decide which calls need the user's approval:
 
@@ -271,11 +275,11 @@ Everything else goes out as the handler returned it, undeclared keys included, s
 - **Other shapes on MCP.** A `res` that is an array, a union, nullable or optional, or that holds a transform, a pipe or a codec, has no `outputSchema` and is not parsed.
 - **HTTP responses and LLM tool calls.** They are never parsed with `res`.
 
-`outputSchema` leaves out rules that clients check differently from Zod, such as patterns, string formats, `minLength` and `multipleOf`. Your server still checks `res` in full. A union or an intersection as `args` is listed as one flat object, because model APIs refuse anything else, and Zod still checks the real schema on each call.
+`outputSchema` leaves out rules that clients check differently from Zod, such as patterns, string formats, `minLength` and `multipleOf`. Your server still checks `res` in full. A union or an intersection as `args` is listed as one flat object, because model APIs refuse anything else, and Zod still checks the real schema on each call. Give union variants a tag and use `z.discriminatedUnion`, above all when a variant holds a `z.date()`. In a plain `z.union`, an ISO string becomes a date only in the variant that comes closest, so a valid call can be refused when a limit, such as `max(100)`, or a `.refine()` is what tells the variants apart. Don't put `.catch()` on a `z.date()` argument: the ISO string counts as invalid, so the handler always gets the fallback.
 
 ### Auth that actually works
 
-Your `createMiddleware` chain runs on MCP tool calls automatically: the same pattern-matched middleware that guards HTTP, with no separate config. On a tool call a middleware gets the HTTP request the call came in on, with `req.path` set to the entry name and `req.body` to the tool's arguments, so one middleware serves both:
+Your `createMiddleware` chain runs on MCP tool calls automatically: the same pattern-matched middleware that guards HTTP, with no separate config. On a tool call a middleware gets the HTTP request the call came in on, with `req.path` set to the entry name and `req.body` to the tool's arguments, so one middleware serves both. Guard an entry by its name in the pattern, never by comparing `req.path`, see [Middleware](#middleware-when-you-need-it):
 
 ```ts
 createMiddleware('user.*', async (req, res) => {
@@ -455,7 +459,7 @@ create table oauth_store (key text primary key, value jsonb not null, expires_at
 
 ```ts
 import { Pool } from 'pg'
-import { OAuthStore } from 'typed-bridge/oauth'
+import type { OAuthStore } from 'typed-bridge/oauth'
 
 const expiry = (ttlSeconds?: number) => (ttlSeconds ? new Date(Date.now() + ttlSeconds * 1000) : null)
 
@@ -526,7 +530,7 @@ async setIfAbsent(key, value, ttlSeconds) {
 | `loginUrl` | required | Your sign-in and consent page. Gets `?request=<id>` |
 | `subject` | required | Maps your `oauth.*` middleware context to a stable user ID, a non-empty string. Return nothing when nobody is signed in. May be async |
 | `store` | required | Where sign-in state lives, see above |
-| `scopes` | `['mcp']` | The scopes an MCP token carries. Leave `offline_access` out: clients get a refresh token without it, and the server refuses to start with it |
+| `scopes` | `['mcp']` | The scopes an MCP token carries. Every sign-in gets all of them, whatever the client asks for, and your sign-in page shows them. Adding or renaming a scope makes every user sign in again; removing one doesn't. Leave `offline_access` out: clients get a refresh token without it, and the server refuses to start with it |
 | `accessTokenTtl` | `3600` (1 hour) | Seconds an access token lives. Clients refresh it on their own |
 | `refreshTokenTtl` | 90 days | Seconds one sign-in lasts, see below |
 | `dcr` | `true` | Dynamic Client Registration: a client registers itself. Some clients support only this. It is open to anyone, see [Run it in production](#run-it-in-production) |
@@ -539,6 +543,8 @@ async setIfAbsent(key, value, ttlSeconds) {
 
 **Where a sign-in may go.** A client can only register a redirect that is https, http on this computer (`localhost`, `127.0.0.1`, `[::1]`), or an app's own URL scheme with a period in it (`com.example.app:`), plus the ones Cursor and Claude use. Plain http to any other host is refused, as the MCP spec requires, so a client such as n8n or LibreChat on your network needs TLS before it can connect.
 
+An authorization request with a mistake in it, or with `prompt=none`, ends on an error page on your domain, and goes back to the client only when its redirect is http on this computer. So nobody can use a link on your domain to send people to a site of their own. A user who declines on your sign-in page is still sent back to the client.
+
 **What it serves.** `mcpOAuth` answers under `/oauth` and serves its discovery documents under `/.well-known/`, so keep both free. Its cookies are named `_tb_oauth_*` and are sent only to `/oauth`.
 
 ### Run it in production
@@ -547,6 +553,7 @@ async setIfAbsent(key, value, ttlSeconds) {
 - **Pass the original `Host` on** when you set `allowedHosts`, which checks it. nginx sends its own by default. The sign-in needs no `X-Forwarded-*` header.
 - **Allow outbound https** for `cimd`. When a client's document can't be downloaded, the client gets a temporary 503 and your log says `OAUTH | client metadata document fetch failed`.
 - **Share the store and the `secret`** between instances.
+- **Keep class names if you bundle.** A minifier that renames `oidc-provider`'s classes breaks every sign-in, so `mcpOAuth` refuses to start. Use `esbuild --keep-names` or terser's `keep_classnames`, or leave `oidc-provider` out of the bundle.
 - **Delete expired rows now and then** in SQL: `delete from oauth_store where expires_at <= now()`. Client rows have no expiry; leave them.
 
 With nginx:
@@ -579,7 +586,7 @@ server {
 `verifyStaticToken` runs before the token check on every MCP request, so clients and scripts that send a fixed header keep working, on any URL. Pass it to `mcpOAuth({ verifyStaticToken })`. `bridge/api-keys.ts`:
 
 ```ts
-import { BridgeError, Request } from 'typed-bridge'
+import { BridgeError, type Request } from 'typed-bridge'
 import { apiKeys } from '../api-keys' // your app's own keys
 
 export const verifyStaticToken = async (req: Request) => {
@@ -662,7 +669,7 @@ Antigravity's `mcp_config.json`:
 }
 ```
 
-claude.ai connects from Anthropic's servers, not from your browser, so the URL must be reachable from the public internet over https.
+claude.ai connects from Anthropic's servers, not from your browser, so the URL must be reachable from the public internet over https, on port 443: claude.ai can't connect to a URL with another port.
 
 ### Connect two accounts
 
@@ -677,9 +684,11 @@ Authorize each one and pick a different account on your sign-in page; `oauth.req
 
 Labels need a client that sends the MCP URL as the `resource` when it asks for a token (RFC 8707). The MCP spec requires this. A client that leaves it out gets a token for the plain URL, which a labelled URL refuses, so use the plain URL with that client. They also need an MCP path of their own, such as the default `/mcp`: with `mcp.path: '/'` they are off.
 
-Add a read-only "who am I" entry, so an agent can tell which account each connection is on. Register it as `user.whoami`, and the middleware from step 3 covers it:
+Add a read-only "who am I" entry, so an agent can tell which account each connection is on. Put it next to `fetch` in `bridge/user/index.ts` and register it as `user.whoami`; the middleware from step 3 covers it:
 
 ```ts
+import type { AuthIdentity } from 'typed-bridge'
+
 export const whoami = defineEntry({
     title: 'Who am I',
     description: 'The account this connection is signed in as',
@@ -783,30 +792,80 @@ Skip MCP and talk to models directly. Typed Bridge speaks OpenAI, Anthropic, and
 
 [`tool_script`](#tool_script--run-code-across-tools-in-one-step) is added to whichever list you build once you turn it on with `tbConfig.script.enabled`.
 
-You choose per call, right where you build the tool list. No global state:
+You choose per call, right where you build the tool list. No global state. With OpenAI:
 
 ```ts
-import { getTools, handleToolCall } from 'typed-bridge'
+import OpenAI from 'openai'
+import { getTools, handleToolCall, type Request } from 'typed-bridge'
 import bridge, { entries } from './bridge'
 
-// Build the tool list (openai | anthropic | json-schema). Omit toolMode to use the default, attach_all.
-const tools = getTools(entries, { format: 'openai' })
+const openai = new OpenAI()
 
-// Execute whatever the model called. Pass the incoming request so your middleware chain
-// (auth, context) runs here too.
-const result = await handleToolCall(bridge, entries, toolCall, { req })
+// openai | anthropic | json-schema. Omit toolMode to use the default, attach_all.
+// getTools returns unknown[], so give the list the SDK's own type.
+const tools = getTools(entries, { format: 'openai' }) as OpenAI.Chat.ChatCompletionTool[]
+
+// One turn of the assistant, inside the request of the user it answers
+export const turn = async (req: Request, messages: OpenAI.Chat.ChatCompletionMessageParam[]) => {
+    const message = (await openai.chat.completions.create({ model: 'gpt-5', messages, tools })).choices[0]?.message
+    if (!message) return
+    messages.push(message)
+
+    for (const call of message.tool_calls ?? []) {
+        if (call.type !== 'function') continue
+
+        // OpenAI sends the arguments as a JSON string. Pass the request, so your middleware runs here too.
+        const toolCall = { name: call.function.name, arguments: JSON.parse(call.function.arguments) }
+        const result = await handleToolCall(bridge, entries, toolCall, { req }).catch(error => ({
+            error: error.message
+        }))
+        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) })
+    }
+}
+```
+
+With Anthropic, the tool list has another type, and a call comes as a `tool_use` block:
+
+```ts
+import Anthropic from '@anthropic-ai/sdk'
+import { getTools, handleToolCall, type Request } from 'typed-bridge'
+import bridge, { entries } from './bridge'
+
+const anthropic = new Anthropic()
+const tools = getTools(entries, { format: 'anthropic' }) as Anthropic.Tool[]
+
+export const turn = async (req: Request, messages: Anthropic.MessageParam[]) => {
+    const { content } = await anthropic.messages.create({
+        model: 'claude-sonnet-5-5',
+        max_tokens: 4096,
+        messages,
+        tools
+    })
+    messages.push({ role: 'assistant', content })
+
+    const results: Anthropic.ToolResultBlockParam[] = []
+    for (const block of content) {
+        if (block.type !== 'tool_use') continue
+
+        const toolCall = { name: block.name, arguments: block.input as Record<string, unknown> }
+        const result = await handleToolCall(bridge, entries, toolCall, { req }).catch(error => ({
+            error: error.message
+        }))
+        results.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(result) })
+    }
+    if (results.length) messages.push({ role: 'user', content: results })
+}
 ```
 
 `handleToolCall` dispatches on the tool name, and runs only what the mode lists: in `attach_all` it refuses the discovery tools. A loop that uses `on_demand` passes it to both calls, `getTools(entries, { toolMode: 'on_demand', format })` and `handleToolCall(bridge, entries, toolCall, { req, toolMode: 'on_demand' })`. A single process can run one assistant in each mode.
 
-Your `createMiddleware` chain runs on these tool calls just like it does on HTTP and MCP. An LLM loop is your own code, so you pass the request in: `req` gives middleware the real request, with `req.path` set to the entry name and `req.body` to the tool's arguments, and `headers` alone works when you have no request. The middleware-derived context is merged on top of any `context` you also pass. A failed call throws a `BridgeError` with the message and status your middleware or handler chose; anything else becomes `Internal server error` and is logged. Send the message back to the model as the tool result; the original error is on `error.cause`, for your own logs. See [Errors](#errors).
+Your `createMiddleware` chain runs on these tool calls just like it does on HTTP and MCP. An LLM loop is your own code, so you pass the request in: `req` gives middleware the real request, with `req.path` set to the entry name and `req.body` to the tool's arguments. Pass `headers` alone only when you have no request, because a middleware that reads the caller's IP or URL, as a rate limiter does, finds neither in them. The middleware-derived context is merged on top of any `context` you also pass. A failed call throws a `BridgeError` with the message and status your middleware or handler chose; anything else becomes `Internal server error` and is logged. Send the message back to the model as the tool result; the original error is on `error.cause`, for your own logs. See [Errors](#errors).
 
 ### `attach_all` — every tool, up front (default)
 
 ```ts
 const tools = getTools(entries, { format: 'openai' })
 // → one tool per entry: user_fetch, product_create, ... plus tool_script when it is on
-// Pass `tools` straight into openai.chat.completions.create()
 ```
 
 Best when the model should see all your endpoints at once.
@@ -849,7 +908,7 @@ Why it matters: tool results fetched **inside** the script are not size-limited,
 
 It stays inside the same boundaries as every other tool call: each `callTool` runs your middleware/auth chain, as the same caller, respects `mcp` / `llm` visibility, and on MCP gets only the fields [`res` declares](#what-a-tool-returns). It can only call entries marked `annotations: { readOnlyHint: true }`, so a script can read and aggregate but never write. The sandbox has no access to `fs`, `net`, `process`, or host globals — its only capability is `callTool`.
 
-Turn it on and configure it via `tbConfig.script`:
+**Turn it on only for callers you trust.** The code runs inside your server, and every caller shares the limits below. Turn it on and configure it via `tbConfig.script`:
 
 ```ts
 tbConfig.script.enabled = true // off by default; true lists tool_script
@@ -859,13 +918,13 @@ tbConfig.script.maxToolCalls = 50 // callTool invocations per run; 0 disables th
 tbConfig.script.surfaces = ['llm', 'mcp'] // which surfaces expose it
 ```
 
-- **`timeoutMs`** includes the time a script waits for its `callTool`s. When it is up, no further call starts, but an entry that is already running finishes on the server. Scripts run on your server's own thread, so one that only computes holds up every other request for that long, and several at once add up. Lower it if that is too long for your app.
-- **`memoryBytes`** comes on top of the 16 MB every sandbox starts with. It holds about a third of itself as fetched JSON, so about 20 MB with the default. Past that the script runs out of memory and ends with an error.
-- **`maxToolCalls`** bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered. With `0`, nothing bounds the calls a script makes before its time is up, or the memory your server needs for their arguments.
-- **Fixed limits:** the arguments of one `callTool` may be up to 256 KB and its tool name up to 1,000 characters. Runaway recursion ends as a "stack overflow" error.
+- **`timeoutMs`** counts from when the call arrives, and includes the time a script waits for its `callTool`s. When it is up, no further call starts, but an entry that is already running finishes on the server. Scripts run on your server's own thread, so one that only computes holds up every other request for that long. Scripts that arrive together share that time, but a caller who keeps sending them can hold up the server again and again. Lower it if that is too long for your app.
+- **`memoryBytes`** comes on top of the 16 MB every sandbox starts with. It holds about a third of itself as fetched JSON, so about 20 MB with the default. Past that the script runs out of memory and ends with an error. At most 10 scripts run at once, and the next one gets a 429. Each can take `memoryBytes` plus 16 MB, 800 MB in all with the default, on top of what your server needs itself, so size the server for that or lower `memoryBytes`.
+- **`maxToolCalls`** bounds what a script does to your backend, since every `callTool` runs the full middleware chain. Ten scripts at once can make ten times as many calls. Crossing it rejects that one call rather than killing the run, so a script can catch the error and return what it already gathered. With `0`, nothing bounds the calls a script makes before its time is up, or the memory your server needs for them.
+- **Fixed limits:** the arguments of the calls a script is waiting for may be up to 256 KB together, and a tool name up to 1,000 characters. Runaway recursion ends as a "stack overflow" error.
 - **The returned value** must be one JSON can hold. A function, a BigInt or an object that contains itself ends the script with an error that says so.
 
-The first script compiles the sandbox, which takes about 30 ms. Later ones cost about 2 ms each, plus a fraction of a millisecond per `callTool`.
+The first script compiles the sandbox, which takes about 30 ms. Later ones cost about 3 ms each, plus a fraction of a millisecond per `callTool`.
 
 ---
 
@@ -932,13 +991,30 @@ createMiddleware('user.*', async (req, res) => {
 })
 ```
 
+To guard one entry, use its name as the pattern. Don't compare `req.path` with a fixed string: it is `/user.remove` over HTTP and `user.remove` on a tool call. A middleware that must tell entries apart can use `req.path.split('/').pop()`, which is the entry name everywhere.
+
 A middleware returns one of:
 
 - `{ context }` — merge these values into the context and continue.
 - `{ next: false }` — stop here. Send a response first (`res.status(...).send(...)`); without one the caller gets a 403. The handler never runs.
 - nothing — continue with no context change.
 
-**Sending a response blocks the call too**, even without `{ next: false }`: `send`, `json`, `end` and `sendStatus` do it on every surface. On a tool call, the response becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and writes that send nothing, such as cookies and headers, do nothing. If a response finishes later, such as `sendFile` or a stream over HTTP, await it before you return, or the handler runs meanwhile.
+**Sending a response blocks the call too**, even without `{ next: false }`, whichever way the middleware sends it. A middleware gets Express's own response on every surface, so every response method works. On a tool call nothing is sent. The answer becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and cookies and headers go nowhere. There, an answer that is no 4xx or 5xx, a redirect included, reads as a 403, and `res.on('finish')` fires when the call is done, with `res.statusCode` set to the status the call ended with. An error a middleware throws after it answered is logged and doesn't change the answer. If a response finishes later, such as `sendFile` or a stream, await it before you return, or the handler runs meanwhile.
+
+An Express middleware, such as a rate limiter, works on every surface too. Wrap it in a promise that ends when it calls `next`:
+
+```ts
+import { rateLimit } from 'express-rate-limit'
+import { createMiddleware, type NextFunction, type Request, type Response } from 'typed-bridge'
+
+type ExpressMiddleware = (req: Request, res: Response, next: NextFunction) => unknown
+
+// When the middleware answers instead of calling `next`, its answer refuses the call: a 429 here
+const fromExpress = (middleware: ExpressMiddleware) => (req: Request, res: Response) =>
+    new Promise<void>((resolve, reject) => middleware(req, res, error => (error ? reject(error) : resolve())))
+
+createMiddleware('*', fromExpress(rateLimit({ windowMs: 60_000, limit: 100 })))
+```
 
 The third argument is `{ auth }`, the verified MCP caller, see [Who is calling](#who-is-calling-contextauth).
 
@@ -977,7 +1053,7 @@ A call to `user.remove` runs all three in order — `*` → `user.*` → `user.r
 The pattern stacking above is automatic. When you instead want one middleware to *build on* another's logic, extract a plain function and call it — full control over order and short-circuiting:
 
 ```ts
-import { createMiddleware, Request, Response } from 'typed-bridge'
+import { createMiddleware, type Request, type Response } from 'typed-bridge'
 
 const auth = async (req: Request, res: Response) => {
     const user = await verifyToken(req.get('authorization'))
@@ -1018,11 +1094,11 @@ if (order.paid) throw new BridgeError('This order is already paid', 409)
 | What went wrong | What the caller gets |
 | --- | --- |
 | A `BridgeError` | Its message and status |
-| Arguments that fail validation | 400 and `path: message` for the first 20 problems, then a count of the rest |
+| Arguments that fail validation | 400 and `path: message` for the first 20 problems, then a count of the rest. For a union, what is wrong in the variant that came closest, or `Invalid input` when every variant refuses the value as a whole |
 | A body that can't be read, or is too large | 400 or 415, or a 413 |
 | Anything else: a bug, a driver error, a library's message | `Internal server error`, 500. The real error is logged in full and never sent |
 
-- **HTTP** answers with `{ "error": "<message>" }` and the status. A validation error is the plain text alone.
+- **HTTP** answers with `{ "error": "<message>" }` and the status. A validation error is the plain text alone, sent as `text/plain`.
 - **MCP** returns a tool error holding `{ "error": "<message>", "status": 404 }`, for the model to read. A tool that doesn't exist, or is hidden, is a JSON-RPC error instead (`-32602`).
 - **`handleToolCall`** throws a `BridgeError` with the message and status, and the original error on `cause`.
 
@@ -1049,12 +1125,20 @@ Args and context are logged on every failed call, cut at 10,000 characters each.
 
 `createBridge` also takes:
 
-- **`bodyLimit`** — the largest request body on HTTP and MCP, default `'256kb'`. A larger one gets a 413. An app that takes long texts or files sets its own, only as high as it needs: checking a body full of invalid values can take about 2 GB of memory per MB. On a server with 512 MB of memory, use `'100kb'`. A proxy in front has a limit of its own, 1 MB in nginx by default.
+- **`bodyLimit`** — the largest request body on HTTP and MCP, default `'256kb'`. A larger one gets a 413. An app that takes long texts or files sets its own, only as high as it needs: checking a body full of invalid values can take about 2 GB of memory per MB, and holds up every other request meanwhile, for up to 2 seconds at the default limit. On a server with 512 MB of memory, use `'100kb'`. Every body also stays in memory until its call is done, so many large calls to a slow entry add up: 180 calls of 250 KB to an entry that takes 30 seconds used up a server with 1 GB of memory. Limit requests per caller at your proxy, which has a body limit of its own too, 1 MB in nginx by default.
 - **`cors`** — passed to [`cors()`](https://github.com/expressjs/cors). `WWW-Authenticate` and `Mcp-Protocol-Version` are always exposed.
 
 It returns the underlying Express `app` and `server`, so you can add routes, serve static files, or attach any Express middleware. If the port is taken, the process ends with the error; listen with `server.on('error', ...)` to handle it yourself.
 
-On SIGINT or SIGTERM the server stops taking connections, gives running calls 8 seconds, closes the rest, then runs the function you passed to `onShutdown`. A second signal ends the process at once.
+On SIGINT or SIGTERM the server stops taking connections, and each answer from then on closes its connection, so a busy server stops about when its running calls end. Calls still running after 8 seconds are cut off. Then the function you passed to `onShutdown` runs. A second signal ends the process at once.
+
+The process ends only once nothing else keeps it open, such as a database pool, so close yours there:
+
+```ts
+onShutdown(() => {
+    pool.end()
+})
+```
 
 ### Guarding tool output size
 
@@ -1100,10 +1184,11 @@ That leaves one dead end, by design: an entry with **no narrowing arguments** th
 | Change in 5.0 | What to do |
 | --- | --- |
 | **Node 22.12 or later** is required | Upgrade Node |
+| **Zod 4.6.6 and compression 1.8.2 are the lowest versions accepted**, because older ones have high-severity advisories | If your app pins an older Zod, update it. Zod's types differ between minor versions, so passing your own schemas gives type errors until you do. It still runs |
 | **No deep imports.** The package has an `exports` map, so `typed-bridge/dist/...` no longer resolves | Import from `typed-bridge` and `typed-bridge/oauth` |
 | **`mountMCP` takes an options object.** `mountMCP(app, bridge, entries, path, toolMode)` is now `mountMCP(app, bridge, entries, { path, toolMode })`, and the old call throws | Move the arguments into the object |
 | **`mcp` without `entries` throws** at startup, instead of mounting nothing | Pass `entries` |
-| **Colliding names throw** at startup: two entries with the same tool name (`user.fetch` and `user_fetch`), or one that reads as a built-in tool (`tool.search`) | Rename one, or hide it from both MCP and LLM |
+| **Colliding names throw** at startup: two entries with the same tool name (`user.fetch` and `user_fetch`, or `order:fetch` and `order.fetch`), or one that reads as a built-in tool (`tool.search`) | Rename one, or hide it from both MCP and LLM |
 | **A taken port ends the process** with `EADDRINUSE`. 4.x printed "Server started" and exited with 0 | Nothing, or handle it with `server.on('error', ...)` |
 
 **MCP and LLM tools**
@@ -1111,9 +1196,10 @@ That leaves one dead end, by design: an entry with **no narrowing arguments** th
 | Change in 5.0 | What to do |
 | --- | --- |
 | **`toolMode` defaults to `attach_all`**, on MCP and in `getTools`. `handleToolCall` takes a `toolMode` option too, default `attach_all`, and refuses `tool_search`, `tool_describe` and `tool_use` in that mode | Set `mcp: { toolMode: 'on_demand' }` to keep the 4.x MCP list. A loop that uses `on_demand` passes it to both `getTools` and `handleToolCall`. The top-level `toolMode` option of `createBridge` still works |
-| **Tool names use underscores** on MCP and LLM tools: `user.fetch` is `user_fetch` | Update prompts, allowlists and evals that name tools. HTTP routes and middleware patterns keep the dots, and `handleToolCall` and `callTool` accept both forms |
+| **Tool names use underscores** on MCP and LLM tools: any character other than `a-z`, `A-Z`, `0-9`, `_` and `-` becomes `_`, so `user.fetch` is `user_fetch` | Update prompts, allowlists and evals that name tools. HTTP routes and middleware patterns keep the entry key, and `handleToolCall` and `callTool` accept both forms |
 | **`tool_script` is off by default**, and calls only entries marked `annotations: { readOnlyHint: true }` | Set `tbConfig.script.enabled = true`, and mark the entries scripts should read |
 | **A script's `timeoutMs` includes the time it waits for its `callTool`s** | Raise it if your entries are slow |
+| **At most 10 scripts run at once.** The next one gets a 429 | Nothing; the model can try again. Size the server for 10 sandboxes, see `memoryBytes` |
 | **MCP results are parsed with `res`** when it is a `z.object`. Undeclared keys are stripped, and a result that doesn't match becomes a tool error. The tool gets an `outputSchema`, and its result comes as `structuredContent` next to the text | Make `res` match what the handler returns |
 | **Listed input schemas describe what the caller sends.** A field with a default is no longer required, `additionalProperties: false` is gone, and a union lists its fields instead of none | Update tests and snapshots of the schemas |
 | **An unknown or hidden MCP tool is a JSON-RPC error** (`-32602`), which clients throw. It was a result with `isError` | Update code that reads it |
@@ -1125,10 +1211,10 @@ That leaves one dead end, by design: an entry with **no narrowing arguments** th
 | Change in 5.0 | What to do |
 | --- | --- |
 | **Error text is filtered** on every surface. A `BridgeError` and a validation failure keep their text and status. Anything else, including an error that only carries a `status` property, becomes `Internal server error` with a 500 and is logged in full | Throw `BridgeError` (or `notFound`, `forbidden`, `badRequest`) for any message a caller should see |
-| **Validation errors list the first 20 issues** as `path: message`, joined with `; `, and count the rest. HTTP gave the first one, tools gave Zod's JSON | Update anything that parses them |
-| **A middleware that sends a response blocks the call**, also without `{ next: false }`, whether through `send`, `json`, `end` or `sendStatus`. In 4.x the handler still ran over HTTP, and `end` and `sendStatus` didn't exist on tool calls | Don't send a response in a middleware that should let the call through |
+| **Validation errors list the first 20 issues** as `path: message`, joined with `; `, and count the rest. HTTP gave the first one, as `text/html` where it is now `text/plain`, and tools gave Zod's JSON | Update anything that parses them |
+| **A middleware that sends a response blocks the call**, also without `{ next: false }`, whichever way it sends one. In 4.x the handler still ran over HTTP, and `end` and `sendStatus` didn't exist on tool calls | Don't send a response in a middleware that should let the call through |
 | **A middleware that blocks without responding** gets a 403 (`Access denied`) on HTTP. In 4.x the request hung | Nothing |
-| **Middleware on tool calls gets the real request**, with `req.path` set to the entry name and `req.body` to the arguments. It was a stand-in with headers only | Check code that relied on an empty body on tool calls |
+| **Middleware on tool calls gets the real request and Express's own response.** `req.path` is the entry name (`user.remove`, where HTTP has `/user.remove`), `req.body` the arguments, and the response sends nothing. It was a stand-in with headers only | Check code that relied on an empty body on tool calls, or that compares `req.path` with a fixed string |
 | **`Middleware['handler']` takes a third argument**, `{ auth }` | Pass it on where you call a typed handler yourself |
 | **`context.auth` is reserved.** Typed Bridge writes it after the middleware chain, so a value from a middleware, or in the `context` you pass to `handleToolCall`, is replaced, with `undefined` on HTTP | Rename your own `auth` context key |
 
@@ -1141,7 +1227,8 @@ That leaves one dead end, by design: an entry with **no narrowing arguments** th
 | **A body the server can't read gets JSON**: `{ "error": "Can not parse request!" }` with a 400 or 415, or `{ "error": "Request body too large!" }` with a 413. Bad JSON was plain text, and the handler ran without its arguments for the rest | Update anything that reads the text |
 | **CORS** always exposes `WWW-Authenticate` and `Mcp-Protocol-Version`, and `createBridge` takes a `cors` option for `cors()` | Nothing; headers you add to `exposedHeaders` are kept |
 | **Nullable fields keep `\| null` in the generated client** when your `tsconfig.json` doesn't set `strict` | Regenerate the client and handle the `null`, or set `strict: false` |
-| **Log lines changed.** `ERROR` or `REFUSED` comes before `ARGS` and `CONTEXT`, which are one line each and cut at 10,000 characters. A request whose client left is logged as `aborted` | Update log parsers |
+| **A stopping server waits 8 seconds.** After SIGINT or SIGTERM, calls still running after that are cut off, and a second signal ends the process at once. 4.x waited for every call to finish | Move longer work into a background job, or make it safe to repeat |
+| **Log lines changed.** `ERROR` or `REFUSED` comes before `ARGS` and `CONTEXT`, which are one line each and cut at 10,000 characters. A `REFUSED` line is always one line: line breaks and control characters in it become a space. A request whose client left is logged as `aborted` | Update log parsers |
 
 ---
 
