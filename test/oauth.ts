@@ -2142,6 +2142,18 @@ async function main() {
             assert(lasting.length === 0, `Kept for longer: ${JSON.stringify(lasting)}`)
         })
 
+        // The engine saves a sign-in again with what is left of its life: 0 in its last second,
+        // and below 0 once the request crosses into the next one. No TTL would keep it for good.
+        await test('a sign-in saved at the end of its life still expires', async () => {
+            const store = testStore()
+            for (const model of ['Interaction', 'Session'])
+                for (const expiresIn of [0, -1])
+                    await new (storeAdapter(store))(model).upsert(`${model}${expiresIn}`, { uid: 'u' }, expiresIn)
+
+            const ttls = store.calls.map(call => call.ttlSeconds)
+            assert(ttls.length === 6 && ttls.every(ttl => ttl === 1), `TTLs: ${ttls}`)
+        })
+
         await test('a store that is down during a refresh is a 500, is logged, and costs nobody the sign-in', async () => {
             const client = await register(app)
             const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))

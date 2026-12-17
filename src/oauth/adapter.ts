@@ -44,14 +44,18 @@ export function storeAdapter(store: OAuthStore): new (model: string) => Adapter 
             if (this.model === 'Client' && Buffer.byteLength(JSON.stringify(payload)) > MAX_CLIENT_BYTES)
                 throw new errors.InvalidClientMetadata(`client metadata is larger than ${MAX_CLIENT_BYTES} bytes`)
 
+            // Only a Client comes without a TTL. The engine saves a sign-in again with what is left
+            // of its life, which is 0 in its last second and below 0 past it, and to a store no TTL
+            // means kept for good.
+            const ttl = expiresIn === undefined ? undefined : Math.max(expiresIn, 1)
+
             // `jti` repeats the ID, so a credential's stays out of the value too
             const { jti: _jti, ...withoutId } = payload
             const value = this.isCredential ? withoutId : payload
-            await store.set(this.key(id), value, expiresIn || undefined)
+            await store.set(this.key(id), value, ttl)
 
             // Sessions are also looked up by uid; nothing else is
-            if (this.model === 'Session' && payload.uid)
-                await store.set(storeKeys.sessionUid(payload.uid), id, expiresIn || undefined)
+            if (this.model === 'Session' && payload.uid) await store.set(storeKeys.sessionUid(payload.uid), id, ttl)
         }
 
         // A spent code or refresh token is marked under its own key, so marking it never rewrites

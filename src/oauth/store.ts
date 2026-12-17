@@ -5,7 +5,7 @@
  */
 export type OAuthStore = {
     get: (key: string) => Promise<unknown | null>
-    // `ttlSeconds` unset means no expiry
+    // `ttlSeconds` unset means no expiry. When set, it is at least 1
     set: (key: string, value: unknown, ttlSeconds?: number) => Promise<void>
     delete: (key: string) => Promise<void>
     // Atomic: writes only when the key is absent, and returns true only for that first writer
