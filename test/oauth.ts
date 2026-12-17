@@ -164,6 +164,20 @@ async function quietly<T>(fn: () => Promise<T>, logged: string[] = []): Promise<
     }
 }
 
+// Every line the process logs, still printed as well. The engine prints some notices only the first
+// time, so a test may need to see what an earlier one caused.
+const processLog: string[] = []
+
+function recordProcessLog(): void {
+    for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+        const realMethod = console[method]
+        console[method] = (...values: unknown[]) => {
+            processLog.push(format(...values))
+            realMethod(...values)
+        }
+    }
+}
+
 type TestApp = {
     // Where this instance listens. Not the public URL behind a proxy, or on a second instance.
     listenUrl: string
@@ -761,6 +775,7 @@ function checkTypes(source: string): string[] {
 // --- Tests ---
 
 async function main() {
+    recordProcessLog()
     config.logs.request = false
     config.logs.response = false
 
@@ -1331,18 +1346,20 @@ async function main() {
 
         // Anyone can register a website. Were errors sent on to it, a link on the API's own domain would
         // lead there (RFC 9700 section 4.11.2). The engine reads its flag for this after it has told its
-        // listeners about the error, which its docs don't promise.
+        // listeners about the error, which its docs don't promise. The page is the library's own: the
+        // engine's loads a font from Google, and the first one logs a notice that no option turns off.
         await test('a wrong authorization request ends on an error page, unless it came from an app on localhost', async () => {
             const WEBSITE = 'https://client.example.test/callback'
-            const wrongRequests: Record<string, string | null>[] = [
-                { prompt: 'none' },
-                { prompt: 'none', response_mode: 'form_post' },
-                { prompt: 'none', response_mode: 'fragment' },
-                { prompt: 'none', redirect_uri: null },
-                { code_challenge: null },
-                { resource: 'https://other.example.test/' },
-                { response_type: 'token' },
-                { scope: '"' }
+            // Each with the error the engine names
+            const wrongRequests: [Record<string, string | null>, string][] = [
+                [{ prompt: 'none' }, 'login_required'],
+                [{ prompt: 'none', response_mode: 'form_post' }, 'login_required'],
+                [{ prompt: 'none', response_mode: 'fragment' }, 'login_required'],
+                [{ prompt: 'none', redirect_uri: null }, 'login_required'],
+                [{ code_challenge: null }, 'invalid_request'],
+                [{ resource: 'https://other.example.test/' }, 'invalid_target'],
+                [{ response_type: 'token' }, 'unsupported_response_type'],
+                [{ scope: '"' }, 'invalid_scope']
             ]
             const open = async (redirectUri: string, changes: Record<string, string | null>) => {
                 const client = await register(app, { redirect_uris: [redirectUri] })
@@ -1353,17 +1370,47 @@ async function main() {
 
                 const response = await fetch(url, { redirect: 'manual' })
                 const location = response.headers.get('location')
-                return { status: response.status, location, page: await response.text() }
+                const type = response.headers.get('content-type')
+                return { status: response.status, location, type, page: await response.text() }
             }
 
-            for (const redirectUri of [WEBSITE, 'com.example.app:/callback'])
-                for (const changes of wrongRequests) {
-                    const { status, location, page } = await open(redirectUri, changes)
-                    const what = `${redirectUri} ${JSON.stringify(changes)}`
-                    assert(status === 400 && !location, `${what}: ${status} to ${location}`)
-                    assert(page.includes('<strong>error</strong>'), `${what}: no error on the page`)
-                    assert(!page.includes(redirectUri), `${what}: the page leads on to the client`)
-                }
+            // As an app with every log off runs: the page must log nothing either
+            const appLogs = { ...config.logs }
+            Object.assign(config.logs, { error: false, argsOnError: false, contextOnError: false })
+            const logStart = processLog.length
+            try {
+                for (const redirectUri of [WEBSITE, 'com.example.app:/callback'])
+                    for (const [changes, error] of wrongRequests) {
+                        const { status, location, type, page } = await open(redirectUri, changes)
+                        const what = `${redirectUri} ${JSON.stringify(changes)}`
+                        assert(status === 400 && !location, `${what}: ${status} to ${location}`)
+                        assert(page.includes(error), `${what}: the page does not name ${error}: ${page}`)
+                        assert(type?.startsWith('text/plain;'), `${what}: a page of ${type}`)
+                        assert(!page.includes('fonts.googleapis.com'), `${what}: the page loads a font from Google`)
+                        assert(!page.includes(redirectUri), `${what}: the page leads on to the client`)
+                    }
+
+                // A form on a web page that posts to another endpoint gets the same page
+                const formPost = await fetch(app.metadata.token_endpoint, {
+                    method: 'POST',
+                    headers: { accept: 'text/html' }
+                })
+                const formType = formPost.headers.get('content-type')
+                const formPage = await formPost.text()
+                assert(
+                    formPost.status === 400 &&
+                        formType?.startsWith('text/plain;') &&
+                        formPage.includes('invalid_request'),
+                    `A form posted to the token endpoint: ${formPost.status} ${formType}`
+                )
+            } finally {
+                Object.assign(config.logs, appLogs)
+            }
+            const loggedHere = processLog.slice(logStart)
+            assert(loggedHere.length === 0, `With every log off, the error pages logged: ${loggedHere.join(' | ')}`)
+            // The engine prints its notice once per process, so an earlier test may have shown its page first
+            const notice = processLog.find(line => line.includes('renderError'))
+            assert(!notice, `The engine logged: ${notice}`)
 
             for (const changes of [{ prompt: 'none' }, { resource: 'https://other.example.test/' }]) {
                 const { status, location } = await open(CALLBACK, changes)

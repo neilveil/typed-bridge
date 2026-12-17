@@ -156,6 +156,14 @@ export function createEngine(settings: EngineSettings): Provider {
 
         interactions: { url: (_ctx: unknown, interaction: { uid: string }) => interactionPath(interaction.uid) },
 
+        // The engine's own error page imports a font from Google, and the first one logs a notice that no
+        // option turns off. Plain text, as on the library's other sign-in pages, so nothing from the request
+        // becomes markup. The engine has set the status.
+        renderError: async (ctx: KoaContextWithOIDC, out: EngineErrorOut) => {
+            ctx.type = 'text/plain'
+            ctx.body = errorPageText(out)
+        },
+
         // Accounts are the app's own; the engine only carries the subject through
         findAccount: async (_ctx: unknown, accountId: string) => ({
             accountId,
@@ -253,6 +261,14 @@ type EngineError = Error & {
     // Whether an authorization error goes back to the client's redirect URI
     allow_redirect?: boolean
     cause?: { cause?: { message?: string } }
+}
+
+// What the engine hands its error page. It also passes the request's `state`, which the page leaves out.
+type EngineErrorOut = { error: string; error_description?: string }
+
+function errorPageText({ error, error_description: description }: EngineErrorOut): string {
+    const reason = description ? `${error}: ${description}` : error
+    return `This sign-in request failed (${reason}). Start again from your app.`
 }
 
 const DOCUMENT_FETCH_FAILED = 'client_id metadata document fetch failed'

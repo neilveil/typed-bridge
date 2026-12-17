@@ -71,6 +71,9 @@ declare module 'oidc-provider' {
     // event listeners
     export type KoaContextWithOIDC = {
         status: number
+        // The answer's content type and body, which `renderError` sets
+        type: string
+        body: unknown
         oidc: {
             // The endpoint's name, such as 'authorization' or 'resume'
             route: string
