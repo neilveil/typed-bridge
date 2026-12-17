@@ -117,6 +117,26 @@ function testStore(): TestStore {
     return store
 }
 
+// A valid set of options, for what fails or is decided at startup
+const baseOptions = (): MCPOAuthOptions => ({
+    publicUrl: 'https://api.example.test',
+    secret: SECRET,
+    loginUrl: LOGIN_URL,
+    subject: context => context.userId,
+    store: memoryStore()
+})
+
+// Another store holding everything `source` was given
+function copyOf(source: TestStore): TestStore {
+    const copy = testStore()
+    for (const { operation, key, value, ttlSeconds } of source.calls) {
+        if (operation === 'set') void copy.set(key, value, ttlSeconds)
+        if (operation === 'setIfAbsent') void copy.setIfAbsent(key, value, ttlSeconds)
+        if (operation === 'delete') void copy.delete(key)
+    }
+    return copy
+}
+
 // The key a token or code is stored under: its hash, never the token itself
 const credentialKey = (model: string, value: string) =>
     `oauth:${model}:${createHash('sha256').update(value).digest('base64url')}`
@@ -465,6 +485,7 @@ async function answerAs(app: TestApp, requestId: string, user: string, approve =
 
 type Registered = {
     client_id: string
+    client_secret?: string
     redirect_uris: string[]
     grant_types: string[]
     application_type?: string
@@ -499,6 +520,7 @@ const REFUSED_REDIRECTS = [
     'java\tscript:alert(1)',
     'file:///etc/passwd',
     'ftp://example.test/callback',
+    'ftp://localhost/callback',
     'myapp://callback',
     'cursor://another.extension/oauth/callback',
     'cursor://user:pass@anysphere.cursor-mcp/oauth/callback',
@@ -797,27 +819,71 @@ async function main() {
         assert(reached.length === 0, `oidc-provider is imported by ${reached.join(', ')}`)
     })
 
-    await test('mcpOAuth refuses a short secret, a publicUrl with a path and a relative loginUrl', () => {
-        const base = {
-            publicUrl: 'https://api.example.test',
-            secret: SECRET,
-            loginUrl: LOGIN_URL,
-            subject: () => 'x',
-            store: memoryStore()
-        }
+    await test('mcpOAuth refuses options that would only fail at the first sign-in', () => {
+        const { setIfAbsent: _setIfAbsent, ...incompleteStore } = memoryStore()
         for (const [override, expected] of [
-            [{ secret: 'short' }, 'secret must be at least 32 characters'],
+            [{ secret: 'x'.repeat(31) }, 'secret must be at least 32 characters'],
+            [{ secret: undefined }, 'secret must be at least 32 characters'],
             [{ publicUrl: 'https://api.example.test/api' }, 'publicUrl must be an origin'],
-            [{ loginUrl: '/login' }, 'loginUrl must be an absolute URL']
+            [{ publicUrl: 'https://api.example.test/?tenant=1' }, 'publicUrl must be an origin'],
+            [{ loginUrl: '/login' }, 'loginUrl must be an absolute URL'],
+            [{ loginUrl: 'javascript:alert(1)' }, 'loginUrl must be an absolute URL'],
+            [{ subject: undefined }, 'subject must be a function'],
+            [{ store: undefined }, 'store needs get, set, delete and setIfAbsent'],
+            [{ store: incompleteStore }, 'store needs get, set, delete and setIfAbsent'],
+            [{ accessTokenTtl: 0 }, 'accessTokenTtl must be a positive whole number'],
+            [{ refreshTokenTtl: 1.5 }, 'refreshTokenTtl must be a positive whole number']
         ] as const) {
             let message = ''
             try {
-                mcpOAuth({ ...base, ...override })
+                mcpOAuth({ ...baseOptions(), ...override } as MCPOAuthOptions)
             } catch (error: unknown) {
                 message = (error as Error).message
             }
-            assert(message.includes(expected), `Expected "${expected}", got "${message}"`)
+            assert(message.includes(expected), `${JSON.stringify(override)}: expected "${expected}", got "${message}"`)
         }
+    })
+
+    await test('a publicUrl that ends in a slash gives the same URLs as one that does not', () => {
+        const [plain, slashed] = ['', '/'].map(suffix => {
+            const options = baseOptions()
+            const { publicUrl, authorizationServer } = mcpOAuth({ ...options, publicUrl: options.publicUrl + suffix })
+            return JSON.stringify({ publicUrl, authorizationServer })
+        })
+        assert(slashed === plain, `Expected ${plain}, got ${slashed}`)
+    })
+
+    // It learns its resource URL when it is mounted, so a second endpoint would take over the first
+    await test('one mcpOAuth() serves one MCP endpoint', () => {
+        const auth = mcpOAuth(baseOptions())
+        const mount = (path: string) => mountMCP(express(), defineBridge(appEntries), appEntries, { path, auth })
+        mount('/one')
+        mount('/one/')
+        let message = ''
+        try {
+            mount('/two')
+        } catch (error: unknown) {
+            message = (error as Error).message
+        }
+        assert(message.includes('already serves https://api.example.test/one'), `Got "${message}"`)
+    })
+
+    await test('memoryStore() expires what is due, keeps the rest, and shares no live object', async () => {
+        const store = memoryStore()
+        await store.set('kept', { uses: 1 })
+        await store.set('due', 'first', 5)
+        assert(!(await store.setIfAbsent('due', 'second', 5)), 'Wrote over a live key')
+
+        const copy = (await store.get('kept')) as { uses: number }
+        copy.uses = 2
+        await later(6, async () => {
+            assert((await store.get('due')) === null, 'Read an expired key')
+            assert(await store.setIfAbsent('due', 'second', 5), 'An expired key still counts as present')
+            // Every 1,000 writes it drops all that has expired
+            for (let key = 0; key < 1000; key++) await store.set(`filler-${key}`, key)
+        })
+        const kept = JSON.stringify(await store.get('kept'))
+        assert(kept === '{"uses":1}', `Got ${kept}`)
     })
 
     // The engine signs ID tokens with RS256 unless a client says otherwise. With no such key it
@@ -843,14 +909,7 @@ async function main() {
         for (const [name, jwks] of refused) {
             let message = 'accepted'
             try {
-                mcpOAuth({
-                    publicUrl: 'https://api.example.test',
-                    secret: SECRET,
-                    loginUrl: LOGIN_URL,
-                    subject: () => 'x',
-                    store: memoryStore(),
-                    jwks: jwks as MCPOAuthOptions['jwks']
-                })
+                mcpOAuth({ ...baseOptions(), jwks: jwks as MCPOAuthOptions['jwks'] })
             } catch (error: unknown) {
                 message = (error as Error).message
             }
@@ -861,6 +920,12 @@ async function main() {
             const keyedApp = await startApp({ jwks: { keys } })
             try {
                 await register(keyedApp)
+                const published = (await (await fetch(keyedApp.metadata.jwks_uri)).json()).keys
+                const signer = keys.at(-1) as { n?: string }
+                assert(
+                    published.some((key: { n?: string }) => key.n === signer.n),
+                    'The engine uses another key'
+                )
             } finally {
                 keyedApp.close()
             }
@@ -880,15 +945,7 @@ async function main() {
     })
 
     await test('the metadata follows dcr and cimd', () => {
-        const flows = mcpOAuth({
-            publicUrl: 'https://api.example.test',
-            secret: SECRET,
-            loginUrl: LOGIN_URL,
-            subject: () => 'x',
-            store: memoryStore(),
-            dcr: false,
-            cimd: false
-        })
+        const flows = mcpOAuth({ ...baseOptions(), dcr: false, cimd: false })
         const metadata = flows.authorizationServer as Record<string, unknown>
         assert(metadata.issuer === 'https://api.example.test/oauth', `issuer ${metadata.issuer}`)
         assert(!('registration_endpoint' in metadata), 'A registration endpoint with DCR off')
@@ -899,13 +956,7 @@ async function main() {
     await test("an MCP endpoint at '/' has no account labels, and leaves the app's routes alone", async () => {
         const port = await freePort()
         const publicUrl = `http://127.0.0.1:${port}`
-        const oauth = mcpOAuth({
-            publicUrl,
-            secret: SECRET,
-            loginUrl: LOGIN_URL,
-            subject: context => context.userId,
-            store: memoryStore()
-        })
+        const oauth = mcpOAuth({ ...baseOptions(), publicUrl })
         const rootApp = express()
         mountMCP(rootApp, defineBridge(appEntries), appEntries, { path: '/', auth: oauth })
         rootApp.get('/health', (_req, res) => void res.send('ok'))
@@ -921,6 +972,13 @@ async function main() {
             assert((await statusOf(metadataPath)) === 200, `Its metadata: ${await statusOf(metadataPath)}`)
             const labelled = await statusOf(`${metadataPath}/work`)
             assert(labelled === 404, `A label's metadata: ${labelled}`)
+
+            // A client signs in for the resource as the metadata spells it
+            const { resource } = await (await fetch(`${publicUrl}${metadataPath}`)).json()
+            const instance = { publicUrl, mcpUrl: resource, metadata: oauth.authorizationServer } as TestApp
+            const opened = authorizeUrl(instance, await register(instance))
+            const ended = await new Browser().follow(opened, url => isLoginPage(url) || isRedirectUri(url, CALLBACK))
+            assert(isLoginPage(ended), `A sign-in for ${resource} ended at ${ended}`)
         } finally {
             stop(server)
         }
@@ -1179,6 +1237,51 @@ async function main() {
             assert(allowed.status === 200, `The request was spent: ${allowed.status}`)
         })
 
+        // Anything else would sign several people in as the same account
+        await test('only a non-empty string from subject signs a user in', async () => {
+            const subjects: Record<string, () => unknown> = {
+                'a throw': () => {
+                    throw new TypeError("Cannot read properties of undefined (reading 'id')")
+                },
+                'a number': () => 42,
+                'an empty string': () => '',
+                'an object': () => ({ id: 'alice' })
+            }
+            const subjectApp = await startApp({
+                subject: context => (subjects[context.userId]?.() ?? context.userId) as string
+            })
+            try {
+                const opened = authorizeUrl(subjectApp, await register(subjectApp))
+                const requestId = (await new Browser().follow(opened, isLoginPage)).searchParams.get('request')
+                for (const name of Object.keys(subjects)) {
+                    const { status } = await bridgeCall(subjectApp, 'oauth.decide', { requestId, approve: true }, name)
+                    assert(status === 401, `${name}: expected 401, got ${status}`)
+                }
+                const alice = await bridgeCall(subjectApp, 'oauth.decide', { requestId, approve: true }, 'alice')
+                assert(alice.status === 200, `The request was spent: ${alice.status}`)
+            } finally {
+                subjectApp.close()
+            }
+        })
+
+        await test('a sign-in request can be answered for 10 minutes, and an unknown one is a 404', async () => {
+            const client = await register(app)
+            const statusesFor = async (requestId: string | null) => [
+                (await bridgeCall(app, 'oauth.request', { requestId }, 'alice')).status,
+                (await bridgeCall(app, 'oauth.decide', { requestId, approve: true }, 'alice')).status
+            ]
+            for (const [minutes, expected] of [
+                [9, '200,200'],
+                [11, '404,404']
+            ] as const) {
+                const atLogin = await new Browser().follow(authorizeUrl(app, client), isLoginPage)
+                const statuses = await later(minutes * 60, () => statusesFor(atLogin.searchParams.get('request')))
+                assert(statuses.join() === expected, `After ${minutes} minutes: ${statuses}`)
+            }
+            const unknown = await statusesFor('unknown')
+            assert(unknown.join() === '404,404', `An unknown request: ${unknown}`)
+        })
+
         await test('PKCE: plain and a missing challenge are refused, and the error redirect carries iss', async () => {
             const client = await register(app)
             const browser = new Browser()
@@ -1228,20 +1331,22 @@ async function main() {
         })
 
         await test('a loopback client is accepted on another port, and gets a refresh token without offline_access', async () => {
-            const client = await register(app, { redirect_uris: ['http://127.0.0.1:1111/callback'] })
-            assert(client.application_type === 'native', `application_type ${client.application_type}`)
-            assert(client.grant_types.includes('refresh_token'), `grant_types ${client.grant_types}`)
+            for (const host of ['127.0.0.1', '[::1]', 'localhost']) {
+                const client = await register(app, { redirect_uris: [`http://${host}:1111/callback`] })
+                assert(client.application_type === 'native', `${host}: application_type ${client.application_type}`)
+                assert(client.grant_types.includes('refresh_token'), `${host}: grant_types ${client.grant_types}`)
 
-            const signedIn = await signIn(app, new Browser(), client, 'alice', {
-                redirectUri: 'http://127.0.0.1:2222/callback',
-                scope: 'mcp'
-            })
-            assert(signedIn.params.get('iss') === app.issuer, `No iss on the success redirect: ${signedIn.params}`)
+                const signedIn = await signIn(app, new Browser(), client, 'alice', {
+                    redirectUri: `http://${host}:2222/callback`,
+                    scope: 'mcp'
+                })
+                assert(signedIn.params.get('iss') === app.issuer, `${host}: no iss on the redirect ${signedIn.params}`)
 
-            const tokens = await exchangeCode(app, client, signedIn)
-            assert(tokens.status === 200, `Token request failed: ${JSON.stringify(tokens.body)}`)
-            assert(tokens.body.refresh_token, 'No refresh token without offline_access')
-            assert(tokens.body.scope === 'mcp', `scope ${tokens.body.scope}`)
+                const tokens = await exchangeCode(app, client, signedIn)
+                assert(tokens.status === 200, `${host}: token request failed: ${JSON.stringify(tokens.body)}`)
+                assert(tokens.body.refresh_token, `${host}: no refresh token without offline_access`)
+                assert(tokens.body.scope === 'mcp', `${host}: scope ${tokens.body.scope}`)
+            }
         })
 
         const CURSOR_APP = 'cursor://anysphere.cursor-mcp/oauth/callback'
@@ -1322,22 +1427,28 @@ async function main() {
                 `One registration wrote ${normal.rows}`
             )
 
-            const oversized = await rowsFor({ client_name: 'x'.repeat(50_000) })
-            assert(
-                oversized.status === 400 && oversized.body.error === 'invalid_client_metadata',
-                `A 50 KB name: ${oversized.status} ${JSON.stringify(oversized.body).slice(0, 200)}`
-            )
-            assert(oversized.rows.length === 0, `A refused registration wrote ${oversized.rows}`)
+            // The second one is under 2,000 characters, but each takes three bytes
+            for (const client_name of ['x'.repeat(50_000), '\u754c'.repeat(1900)]) {
+                const oversized = await rowsFor({ client_name })
+                assert(
+                    oversized.status === 400 && oversized.body.error === 'invalid_client_metadata',
+                    `A long name: ${oversized.status} ${JSON.stringify(oversized.body).slice(0, 200)}`
+                )
+                assert(oversized.rows.length === 0, `A refused registration wrote ${oversized.rows}`)
+            }
         })
 
         // The row holds more than the client sent. Were it measured again when it is read, a client
         // just under the limit would register and then be unknown.
         await test('a client just under the size limit can sign in', async () => {
             let client: Registered | undefined
-            for (let length = 5120; !client; length -= 5) {
+            let length = 5120
+            while (!client) {
+                length -= 5
                 const response = await requestRegistration(app, { client_name: 'x'.repeat(length) })
                 if (response.status === 201) client = (await response.json()) as Registered
             }
+            assert(length > 4000, `The longest name that fits has ${length} characters`)
             assert((await signIn(app, new Browser(), client, 'alice')).code, 'No code')
         })
 
@@ -1355,6 +1466,74 @@ async function main() {
             // Without the code grant there is nothing this server can give the client
             const other = await requestRegistration(app, { grant_types: ['client_credentials'] })
             assert(other.status === 400, `client_credentials alone: ${other.status}`)
+        })
+
+        await test('only the code flow and the listed ways to authenticate can be registered', async () => {
+            for (const metadata of [
+                { response_types: ['id_token'], grant_types: ['implicit'] },
+                { response_types: ['code id_token'], grant_types: ['authorization_code', 'implicit'] },
+                { token_endpoint_auth_method: 'client_secret_jwt' },
+                { token_endpoint_auth_method: 'private_key_jwt', jwks: { keys: [] } }
+            ]) {
+                const response = await requestRegistration(app, {
+                    redirect_uris: ['https://client.example.test/callback'],
+                    ...metadata
+                })
+                const { error } = await response.json()
+                assert(
+                    response.status === 400 && error === 'invalid_client_metadata',
+                    `${JSON.stringify(metadata)}: ${response.status} ${error}`
+                )
+            }
+        })
+
+        await test('a client with a secret signs in and refreshes with it, and gets a new refresh token', async () => {
+            for (const method of ['client_secret_post', 'client_secret_basic']) {
+                const client = await register(app, { token_endpoint_auth_method: method })
+                const signedIn = await signIn(app, new Browser(), client, 'alice')
+                const request = (form: Record<string, string>, secret = client.client_secret!) =>
+                    method === 'client_secret_post'
+                        ? tokenRequest(app, { ...form, client_id: client.client_id, client_secret: secret })
+                        : tokenRequest(app, form, {
+                              authorization: `Basic ${Buffer.from(`${client.client_id}:${secret}`).toString('base64')}`
+                          })
+
+                const tokens = await request({
+                    grant_type: 'authorization_code',
+                    code: signedIn.code,
+                    redirect_uri: CALLBACK,
+                    code_verifier: signedIn.verifier
+                })
+                assert(tokens.status === 200, `${method}: ${JSON.stringify(tokens.body)}`)
+
+                const refreshForm = { grant_type: 'refresh_token', refresh_token: tokens.body.refresh_token }
+                const wrongSecret = await request(refreshForm, 'guess')
+                assert(wrongSecret.status === 401, `${method}: a wrong secret got ${wrongSecret.status}`)
+                const refreshed = await request(refreshForm)
+                assert(refreshed.status === 200, `${method}: refresh got ${JSON.stringify(refreshed.body)}`)
+                // The engine's default keeps a confidential client's refresh token the same for good
+                assert(refreshed.body.refresh_token !== tokens.body.refresh_token, `${method}: no rotation`)
+            }
+        })
+
+        await test('a client that names no resource signs in for the plain MCP URL', async () => {
+            const client = await register(app)
+            const { verifier, challenge } = pkce()
+            const params = await new Browser().authorize(
+                authorizeUrl(app, client, { resource: null, challenge }),
+                CALLBACK,
+                requestId => answerAs(app, requestId, 'alice')
+            )
+            const tokens = await tokenRequest(app, {
+                grant_type: 'authorization_code',
+                code: params.get('code')!,
+                redirect_uri: CALLBACK,
+                code_verifier: verifier,
+                client_id: client.client_id
+            })
+            assert(tokens.status === 200, `Token request failed: ${JSON.stringify(tokens.body)}`)
+            const { status, auth } = await whoami(app.mcpUrl, tokens.body.access_token)
+            assert(status === 200 && auth?.resource === app.mcpUrl, `${status} for ${auth?.resource}`)
         })
 
         await test('a client that leaves out scope gets the configured scopes, and the page shows them', async () => {
@@ -1406,9 +1585,10 @@ async function main() {
             const scopedApp = await startApp({ scopes: ['read', 'write'] })
             try {
                 const client = await register(scopedApp)
-                for (const [scope, expected] of [
-                    [null, ['read', 'write']],
-                    ['read', ['read']]
+                for (const [scope, expected, access] of [
+                    [null, ['read', 'write'], 200],
+                    // The endpoint wants every configured scope
+                    ['read', ['read'], 403]
                 ] as const) {
                     shownRequests.length = 0
                     const signedIn = await signIn(scopedApp, new Browser(), client, 'alice', { scope })
@@ -1416,6 +1596,8 @@ async function main() {
                     const shown = shownRequests[0]?.scopes.join(' ')
                     assert(shown === expected.join(' '), `Asked for ${scope}, shown ${shown}`)
                     assert(tokens.body.scope === expected.join(' '), `Asked for ${scope}, got ${tokens.body.scope}`)
+                    const { status } = await whoami(scopedApp.mcpUrl, tokens.body.access_token)
+                    assert(status === access, `Asked for ${scope}, and the endpoint answered ${status}`)
                 }
             } finally {
                 scopedApp.close()
@@ -1437,6 +1619,7 @@ async function main() {
             for (const resource of [
                 'https://evil.example.test/mcp',
                 `${app.mcpUrl}/Not_A_Label`,
+                `${app.mcpUrl}2work`,
                 `${app.publicUrl}/bridge`
             ]) {
                 const params = await new Browser().authorize(
@@ -1514,6 +1697,10 @@ async function main() {
             assert(rotated.status === 200, `Refresh failed: ${JSON.stringify(rotated.body)}`)
             assert(rotated.body.refresh_token !== tokens.body.refresh_token, 'No rotation')
 
+            // The 30 seconds count from the first use, however often it is used again
+            const retried = await later(20, () => refresh(app, client, tokens.body.refresh_token, app.mcpUrl))
+            assert(retried.status === 200, `After 20 seconds: ${JSON.stringify(retried.body)}`)
+
             const reused = await later(31, () => refresh(app, client, tokens.body.refresh_token, app.mcpUrl))
             assert(reused.body.error === 'invalid_grant', `Reuse was not refused: ${JSON.stringify(reused.body)}`)
 
@@ -1554,6 +1741,43 @@ async function main() {
             } finally {
                 app.store.latencyMs = 0
                 second.close()
+            }
+        })
+
+        await test('a sign-in can move between two instances, but not to one with another secret', async () => {
+            const second = await startApp({ store: app.store, publicUrl: app.publicUrl })
+            const stranger = await startApp({ store: app.store, publicUrl: app.publicUrl, secret: 'z'.repeat(40) })
+            const onInstance = (instance: TestApp, url: URL) => new URL(url.pathname + url.search, instance.listenUrl)
+            try {
+                const client = await register(app)
+                const browser = new Browser()
+                const { verifier, challenge } = pkce()
+                const atLogin = await browser.follow(authorizeUrl(app, client, { challenge }), isLoginPage)
+                const requestId = atLogin.searchParams.get('request')!
+                const completion = new URL(await answerAs({ ...app, publicUrl: second.listenUrl }, requestId, 'alice'))
+
+                // Its cookies are signed with the secret
+                const foreign = await browser.request(onInstance(stranger, completion))
+                assert(foreign.status === 400, `Another secret: expected 400, got ${foreign.status}`)
+
+                const completed = await browser.request(onInstance(second, completion))
+                assert(completed.status === 303, `The second instance: ${completed.status} ${await completed.text()}`)
+                const done = await browser.follow(new URL(completed.headers.get('location')!), url =>
+                    isRedirectUri(url, CALLBACK)
+                )
+                const onSecond = { ...app, metadata: { token_endpoint: `${second.listenUrl}/oauth/token` } }
+                const tokens = await exchangeCode(onSecond, client, {
+                    code: done.searchParams.get('code')!,
+                    verifier,
+                    redirectUri: CALLBACK,
+                    resource: app.mcpUrl,
+                    params: done.searchParams
+                })
+                const access = await whoami(app.mcpUrl, tokens.body.access_token)
+                assert(access.status === 200, `Expected 200, got ${access.status} ${JSON.stringify(tokens.body)}`)
+            } finally {
+                second.close()
+                stranger.close()
             }
         })
 
@@ -1680,6 +1904,87 @@ async function main() {
                 accessToken.exp - accessToken.iat === 3600,
                 `Access token lasts ${accessToken.exp - accessToken.iat}s`
             )
+        })
+
+        await test('a sign-in lasts 90 days and an access token as long as accessTokenTtl says', async () => {
+            const defaultApp = await startApp({ refreshTokenTtl: undefined, accessTokenTtl: 120 })
+            try {
+                const client = await register(defaultApp)
+                const signedIn = await signIn(defaultApp, new Browser(), client, 'alice')
+                const { body } = await exchangeCode(defaultApp, client, signedIn)
+                assert(body.expires_in === 120, `expires_in ${body.expires_in}`)
+
+                const day = 24 * 3600
+                for (const [seconds, access, refreshed] of [
+                    [100, 200, 200],
+                    [130, 401, 200],
+                    [89 * day, 401, 200],
+                    [91 * day, 401, 400]
+                ]) {
+                    // A fresh copy of the sign-in each time, as using its refresh token spends it
+                    const copy = await startApp({ store: copyOf(defaultApp.store), publicUrl: defaultApp.publicUrl })
+                    const onCopy = {
+                        ...defaultApp,
+                        metadata: { ...copy.metadata, token_endpoint: `${copy.listenUrl}/oauth/token` }
+                    }
+                    const statuses = await later(seconds, async () => [
+                        (await whoami(`${copy.listenUrl}/bridge/mcp`, body.access_token)).status,
+                        (await refresh(onCopy, client, body.refresh_token)).status
+                    ])
+                    copy.close()
+                    assert(statuses.join() === `${access},${refreshed}`, `After ${seconds} s: ${statuses}`)
+                }
+            } finally {
+                defaultApp.close()
+            }
+        })
+
+        // Without one, a busy server's store only grows
+        await test('only a client registration is stored without an expiry', async () => {
+            app.store.calls.length = 0
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+            await refresh(app, client, tokens.body.refresh_token)
+
+            const writes = app.store.calls.filter(call => call.operation === 'set' || call.operation === 'setIfAbsent')
+            const models = new Set(writes.map(call => call.key.split(':')[1]))
+            assert(models.size > 8, `Wrote only ${[...models]}`)
+            const kept = writes.filter(call => !call.ttlSeconds).map(call => call.key.split(':')[1])
+            assert(kept.join() === 'Client', `Kept for good: ${kept}`)
+
+            // The engine's own session has no use once the sign-in is done
+            const sessions = writes.filter(call => call.key.split(':')[1] === 'Session').map(call => call.ttlSeconds)
+            assert(Math.max(...sessions.map(Number)) === 600, `The engine's session lasts ${sessions} seconds`)
+        })
+
+        // Anyone can start one, so nothing of it may stay around
+        await test('a sign-in nobody answers is gone from the store after 10 minutes', async () => {
+            const client = await register(app)
+            app.store.calls.length = 0
+            await new Browser().follow(authorizeUrl(app, client), isLoginPage)
+
+            const writes = app.store.calls
+                .filter(call => call.operation !== 'get')
+                .map(call => [call.key, call.ttlSeconds])
+            assert(writes.length > 0, 'Nothing was stored')
+            const lasting = writes.filter(([, ttlSeconds]) => !(Number(ttlSeconds) <= 600))
+            assert(lasting.length === 0, `Kept for longer: ${JSON.stringify(lasting)}`)
+        })
+
+        await test('a store that is down during a refresh is a 500, is logged, and costs nobody the sign-in', async () => {
+            const client = await register(app)
+            const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'))
+
+            const logged: string[] = []
+            app.store.failWhen = () => true
+            const failed = await quietly(() => refresh(app, client, tokens.body.refresh_token), logged)
+            app.store.failWhen = undefined
+            assert(failed.status === 500 && failed.body.error === 'server_error', JSON.stringify(failed))
+            assert(!JSON.stringify(failed.body).includes(STORE_ERROR), 'The error leaked')
+            assert(logged.join().includes('OAUTH |') && logged.join().includes(STORE_ERROR), `Log: ${logged}`)
+
+            const again = await refresh(app, client, tokens.body.refresh_token)
+            assert(again.status === 200, `The sign-in was lost: ${JSON.stringify(again.body)}`)
         })
 
         await test('DPoP is off: a token request with a DPoP proof gets a plain Bearer token', async () => {
@@ -1956,6 +2261,46 @@ async function main() {
             assert(result.frameAncestors === "frame-ancestors 'none'", `CSP: ${result.frameAncestors}`)
         })
 
+        // A cookie reaches only its own sign-in's URLs, so a browser never sends another one's. A
+        // program can.
+        await test("the completion URL fails with another sign-in's cookie, or one that was tampered with", async () => {
+            const victim = new Browser()
+            const completion = await answered(victim)
+            const attacker = new Browser()
+            await answered(attacker)
+
+            const cookiesOf = (browser: Browser) => browser.received.filter(c => c.name.includes('_interaction'))
+            const statusWith = async (cookies: Cookie[]) => {
+                const cookie = cookies.map(({ name, value }) => `${name}=${value}`).join('; ')
+                const response = await fetch(completion, { redirect: 'manual', headers: { cookie } })
+                await response.text()
+                return response.status
+            }
+            const [own, signature] = cookiesOf(victim)
+            assert(signature?.name === `${own.name}.sig`, `Expected a signed cookie, got ${signature?.name}`)
+            const forged = { ...signature, value: signature.value.replace(/^./, first => (first === 'A' ? 'B' : 'A')) }
+
+            for (const [name, cookies] of Object.entries({
+                "another sign-in's": cookiesOf(attacker),
+                'no signature': [own],
+                'a changed signature': [own, forged]
+            }))
+                assert((await statusWith(cookies)) === 400, `${name}: passed`)
+
+            const real = await statusWith([own, signature])
+            assert(real === 303, `The real cookie failed after the attempts: ${real}`)
+        })
+
+        await test('the completion nonce is 32 random bytes', async () => {
+            const nonces = [await answered(new Browser()), await answered(new Browser())].map(
+                url => url.searchParams.get('nonce') ?? ''
+            )
+            assert(
+                nonces.every(nonce => Buffer.from(nonce, 'base64url').length === 32) && nonces[0] !== nonces[1],
+                `Got ${nonces}`
+            )
+        })
+
         await test('the completion URL fails without the nonce, and with another request’s nonce', async () => {
             const victim = new Browser()
             const completion = await answered(victim)
@@ -2085,8 +2430,10 @@ async function main() {
                 const finished = await open(new URL(completed.location))
                 assert(finished.location.startsWith(CALLBACK), `Finished at ${finished.location} (${finished.status})`)
                 assert(cookies.length > 4, `Only ${cookies.length} cookies were set`)
-                const insecure = cookies.filter(line => !/; secure/i.test(line))
-                assert(insecure.length === 0, `Without Secure: ${insecure}`)
+                for (const attribute of ['secure', 'httponly', 'samesite=lax']) {
+                    const without = cookies.filter(line => !line.toLowerCase().split('; ').includes(attribute))
+                    assert(without.length === 0, `Without ${attribute}: ${without}`)
+                }
 
                 const discovery = JSON.parse(
                     (await open(new URL(`${proxied.issuer}/.well-known/openid-configuration`))).body
@@ -2294,6 +2641,57 @@ async function main() {
             const broken = await quietly(() => bridgeCall(cimdApp, 'oauth.request', { requestId }, 'carol'))
             cimdApp.store.failWhen = undefined
             assert(broken.status === 500, `With the store down: ${broken.status} ${JSON.stringify(broken.body)}`)
+        })
+
+        await test('with dcr, cimd and accountLabels off, each is refused and no document is downloaded', async () => {
+            let downloads = 0
+            const clientId = 'https://client.example.test/off.json'
+            serveClientMetadataInProcess(
+                new Map([
+                    [clientId, () => Response.json({ ...cimdDocument, client_id: clientId, downloads: ++downloads })]
+                ])
+            )
+            const closedApp = await startApp({ dcr: false, cimd: false, accountLabels: false })
+            serveClientMetadataInProcess(undefined)
+            try {
+                const registrationUrl = `${closedApp.issuer}/reg`
+                const registration = await fetch(registrationUrl, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ redirect_uris: [CALLBACK], token_endpoint_auth_method: 'none' })
+                })
+                assert(registration.status === 404, `Registration: ${registration.status}`)
+
+                const opened = authorizeUrl(closedApp, { client_id: clientId } as Registered)
+                const page = await fetch(opened, { redirect: 'manual' })
+                const text = await page.text()
+                assert(page.status === 400 && text.includes('invalid_client'), `CIMD: ${page.status}`)
+                assert(downloads === 0, 'CIMD: the document was downloaded')
+
+                const labelled = await whoami(`${closedApp.mcpUrl}/work`, 'x')
+                assert(labelled.status === 404, `A label's URL: ${labelled.status}`)
+            } finally {
+                closedApp.close()
+            }
+
+            const unlabelledApp = await startApp({ accountLabels: false, loginUrl: `${LOGIN_URL}?lang=en` })
+            try {
+                const client = await register(unlabelledApp)
+                const open = (resource: string) =>
+                    new Browser().follow(
+                        authorizeUrl(unlabelledApp, client, { resource }),
+                        url => isLoginPage(url) || isRedirectUri(url, CALLBACK)
+                    )
+                const labelled = (await open(`${unlabelledApp.mcpUrl}/work`)).searchParams.get('error')
+                assert(labelled === 'invalid_target', `A sign-in for a label: ${labelled}`)
+
+                // The app's login page keeps the query it was configured with
+                const plain = await open(unlabelledApp.mcpUrl)
+                assert(isLoginPage(plain) && plain.searchParams.get('lang') === 'en', `Sent to ${plain}`)
+                assert(plain.searchParams.get('request'), `No request ID: ${plain}`)
+            } finally {
+                unlabelledApp.close()
+            }
         })
 
         // The engine would download it with no size limit, once per registration or CIMD request
