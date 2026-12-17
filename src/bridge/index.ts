@@ -225,6 +225,10 @@ export const createBridge = (
 const bridgeHandler =
     (bridge: Bridge): any =>
     async (req: Request, res: Response) => {
+        // The client always POSTs. A GET from a link on another site carries the user's cookies, and would run
+        // an entry that takes no arguments.
+        if (req.method !== 'POST') return res.status(405).set('Allow', 'POST').json({ error: 'Method not allowed' })
+
         let args: any = {}
         let context: any = {}
 

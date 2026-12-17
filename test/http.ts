@@ -21,6 +21,9 @@ import { formatForLog } from '../src/helpers'
 // How often the handler of `admin.remove` ran
 let adminRemovals = 0
 
+// How often the handler of `session.endAll` ran
+let sessionEnds = 0
+
 // How often the handler of `left.remove` ran, and whether its guard has returned
 let leftRemovals = 0
 let hasLeftGuardReturned = false
@@ -76,6 +79,14 @@ const entries = {
         handler: async () => {
             adminRemovals++
             return { removed: true }
+        }
+    }),
+    // A write without arguments, such as signing a user out everywhere
+    'session.endAll': defineEntry({
+        res: z.any(),
+        handler: async () => {
+            sessionEnds++
+            return { ended: true }
         }
     }),
     'left.remove': defineEntry({
@@ -219,6 +230,26 @@ async function main() {
             assert(result.status === 404, `${name}: expected 404, got ${result.status} ${result.text}`)
             assert(adminRemovals === 0, `${name}: the handler ran`)
         }
+    })
+
+    // A link on another site opens an entry with a GET, and the browser sends the user's cookies along. The
+    // client always POSTs.
+    await test('an entry answers only POST, and any other method gets a 405', async () => {
+        for (const method of ['GET', 'HEAD', 'PUT', 'DELETE']) {
+            const response = await fetch(`${origin}/bridge/session.endAll`, { method })
+            const text = await response.text()
+
+            assert(response.status === 405, `${method}: expected 405, got ${response.status} ${text}`)
+            assert(response.headers.get('allow') === 'POST', `${method}: Allow is ${response.headers.get('allow')}`)
+            if (method !== 'HEAD') assert(text === '{"error":"Method not allowed"}', `${method}: got ${text}`)
+        }
+        assert(sessionEnds === 0, `The handler ran ${sessionEnds} times`)
+
+        const health = await fetch(`${origin}/bridge/health`)
+        assert(health.status === 200, `GET /health: expected 200, got ${health.status}`)
+
+        const { status } = await call('session.endAll', {})
+        assert(status === 200 && sessionEnds === 1, `POST: got ${status}, and the handler ran ${sessionEnds} times`)
     })
 
     // Args hold what users typed, so an app turns them off on their own
