@@ -287,19 +287,18 @@ type JSONSchema = {
 
 type ObjectSchema = JSONSchema & { type: 'object' }
 
-const NO_ARGS_SCHEMA: ObjectSchema = { type: 'object', properties: {}, additionalProperties: false }
-
 // A tool's args are what the model sends, so they're listed in input mode: a `.default()`
 // field is optional there, as Zod treats it when parsing. MCP needs an object root, and
 // Anthropic and OpenAI refuse a whole request when one tool has `anyOf`, `oneOf` or `allOf` at
 // its root, so a union or an intersection is listed as one flat object with every variant's
 // fields. Zod still checks the real schema when the tool is called.
 export function toToolInputSchema(args?: z.ZodType): ObjectSchema {
-    if (!args) return { ...NO_ARGS_SCHEMA }
+    if (!args) return { type: 'object', properties: {}, additionalProperties: false }
 
     const { $defs = {}, ...root }: JSONSchema = schemaToJSONSchema(args, 'input')
     const objectSchema = mergeObjects(objectVariantsOf(root, $defs), 'anyOf')
-    if (!objectSchema) return { ...NO_ARGS_SCHEMA }
+    // `z.any()` and the like, which JSON Schema has no fields for: the entry does take arguments
+    if (!objectSchema) return { type: 'object', properties: {} }
 
     // Recursive and shared schemas are listed once here, and referred to from the fields
     return Object.keys($defs).length ? { ...objectSchema, $defs } : objectSchema

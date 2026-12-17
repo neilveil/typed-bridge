@@ -1268,6 +1268,32 @@ async function runSafetyAndSchemaTests() {
         )
     })
 
+    // A closed object without fields tells the model to send nothing, and a client may drop what it does send
+    await test('args that can be anything are listed as an open object, and no args as a closed one', () => {
+        const open = { type: 'object', properties: {} }
+        const anything: Record<string, z.ZodType> = {
+            any: z.any(),
+            unknown: z.unknown(),
+            optional: z.any().optional(),
+            nullable: z.any().nullable(),
+            described: z.any().describe('A filter'),
+            custom: z.custom<{ id: string }>(),
+            transformed: z.any().transform(value => value)
+        }
+        for (const [kind, args] of Object.entries(anything)) {
+            const listed = toToolInputSchema(args)
+            assert(isDeepStrictEqual(listed, open), `${kind}: got ${JSON.stringify(listed)}`)
+        }
+
+        for (const args of [undefined, z.strictObject({})]) {
+            const listed = toToolInputSchema(args)
+            assert(
+                isDeepStrictEqual(listed, { ...open, additionalProperties: false }),
+                `no args: got ${JSON.stringify(listed)}`
+            )
+        }
+    })
+
     // The Anthropic and OpenAI APIs refuse a whole request when one tool has any of these at its root
     await test('no listed tool has anyOf, oneOf or allOf at its root, and every $ref resolves', async () => {
         const listings: Record<string, ListedSchema[]> = {
