@@ -2138,10 +2138,12 @@ async function runDenialTests() {
 
 const responseEntries = {
     'response.run': defineEntry({
-        args: z.object({ fail: z.boolean().optional() }),
-        res: z.object({ ok: z.boolean() }),
+        args: z.object({ fail: z.boolean().optional(), result: z.enum(['unlike res', 'too large']).optional() }),
+        res: z.object({ ok: z.boolean(), code: z.number().max(10).optional(), note: z.string().optional() }),
         handler: async args => {
             if (args.fail) throw new BridgeError('Nothing here', 404)
+            if (args.result === 'unlike res') return { ok: true, code: 99 }
+            if (args.result === 'too large') return { ok: true, note: 'x'.repeat(200_000) }
             return { ok: true }
         }
     })
@@ -2159,12 +2161,15 @@ async function runResponseTests() {
     const { server, origin } = await startBridgeServer(responseBridge, responseEntries, true)
 
     // The status each surface ends with, for a call that its middleware let through or not
-    const callEverywhere: Record<string, (args?: { fail?: boolean }) => Promise<number>> = {
+    const callEverywhere: Record<
+        string,
+        (args?: z.input<(typeof responseEntries)['response.run']['args']>) => Promise<number>
+    > = {
         HTTP: async args => (await postRaw(`${origin}/bridge/response.run`, JSON.stringify(args ?? {}))).status,
         MCP: async args => toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run', args)).status ?? 200,
         LLM: async args => {
             try {
-                await handleToolCall(responseBridge, responseEntries, { name: 'response_run', arguments: args })
+                await handleToolCall(responseBridge, responseEntries, { name: 'response_run', arguments: args ?? {} })
                 return 200
             } catch (error: unknown) {
                 return (error as BridgeError).status
@@ -2245,6 +2250,58 @@ async function runResponseTests() {
                 const timeout = new Promise<string>(resolve => setTimeout(resolve, 2000, 'no answer in 2 seconds'))
                 const status = await Promise.race([call(), timeout])
                 assert(status === 429, `${surface}: got ${status}`)
+            }
+        })
+
+        // On HTTP `send` returns and the middleware goes on, to log or count the refusal. On a tool call it
+        // used to throw.
+        await test('code after an answer still runs, and the answer refuses the call', async () => {
+            for (const [surface, call] of Object.entries(callEverywhere)) {
+                let ranAfter = false
+                useResponse = (_req, res) => {
+                    res.status(401).send('No key')
+                    ranAfter = true
+                }
+                const status = await call()
+                assert(
+                    status === 401 && ranAfter,
+                    `${surface}: got ${status}, and code after the answer ran: ${ranAfter}`
+                )
+            }
+        })
+
+        // A guard that refuses by throwing, or an auth service that is down
+        await test('an error a middleware throws reaches the caller as one from the handler would', async () => {
+            const answerEverywhere: Record<string, () => Promise<{ status?: number; error?: string }>> = {
+                HTTP: async () => {
+                    const { status, text } = await postRaw(`${origin}/bridge/response.run`, '{}')
+                    return { status, error: JSON.parse(text).error }
+                },
+                MCP: async () => toolErrorOf(await callTool(`${origin}/bridge/mcp`, 'response_run')),
+                LLM: async () => {
+                    const error = await rejectionOf(() =>
+                        handleToolCall(responseBridge, responseEntries, { name: 'response_run', arguments: {} })
+                    )
+                    return error instanceof BridgeError ? { status: error.status, error: error.message } : {}
+                }
+            }
+            const thrown: [Error, { status: number; error: string }][] = [
+                [new BridgeError('No plan', 402), { status: 402, error: 'No plan' }],
+                [new Error('auth service is down'), { status: 500, error: 'Internal server error' }]
+            ]
+
+            for (const [error, expected] of thrown) {
+                useResponse = () => {
+                    throw error
+                }
+                for (const [surface, answer] of Object.entries(answerEverywhere)) {
+                    const { result, logs } = await captureErrors(answer)
+                    assert(isDeepStrictEqual(result, expected), `${surface}: got ${JSON.stringify(result)}`)
+
+                    // The caller sees only the fixed text, so the log is the one place the fault shows up
+                    if (expected.status === 500)
+                        assert(logs.join().includes('auth service is down'), `${surface}: logged ${logs}`)
+                }
             }
         })
 
@@ -2337,6 +2394,30 @@ async function runResponseTests() {
                 return [mcp.status, toolErrorOf(mcp).status, llm]
             })
             assert(statuses.join() === '200,500,500', `Got ${statuses.join()}`)
+        })
+
+        // Express hands a folder on to `next()` with no error, and on HTTP the request ends in a 404
+        await test('a folder sent as a file refuses the call with a 404', async () => {
+            useResponse = (_req, res) => {
+                // Without `dotfiles`, a folder under a hidden one, such as a copy in .tmp/, is "not found"
+                res.status(401).sendFile(__dirname, { dotfiles: 'allow' })
+                return new Promise(() => {})
+            }
+            for (const [surface, call] of Object.entries(callEverywhere)) {
+                const status = await call()
+                assert(status === 404, `${surface}: got ${status}`)
+            }
+        })
+
+        // What a middleware that counts failed calls reads, such as a rate limit that skips successful ones
+        await test('a call whose result cannot be returned ends its response with that status', async () => {
+            const statuses: number[] = []
+            useResponse = (_req, res) => void res.on('finish', () => statuses.push(res.statusCode))
+
+            await callEverywhere.MCP({ result: 'unlike res' })
+            await callEverywhere.MCP({ result: 'too large' })
+            await callEverywhere.LLM({ result: 'too large' })
+            assert(statuses.join() === '500,400,400', `Finished with ${statuses.join()}`)
         })
 
         await test('req.res is the response of the call, not that of the MCP request', async () => {
