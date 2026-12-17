@@ -135,6 +135,9 @@ export function mountMCPEndpoint(
 
     const handler = createMcpHandler(() => createMCPServer(bridge, entries, options, entryTools), {
         legacy: 'stateless',
+        // Otherwise a 2026-07-28 call sends nothing until it is done, and clients and proxies give up
+        // after 60 seconds. An event stream gets a keepalive every 15.
+        responseMode: 'sse',
         maxRequestBodySize: maxBodyBytes,
         onerror
     })

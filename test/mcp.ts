@@ -51,6 +51,7 @@ const adminHeaders = { authorization: 'Bearer 1', 'x-admin': 'true' }
 
 type MCPResponse = {
     status: number
+    contentType: string | null
     sessionId: string | null
     body?: {
         result?: {
@@ -782,8 +783,8 @@ async function main() {
         )
     })
 
-    await test('tools/call on 2026-07-28 returns resultType "complete"', async () => {
-        const response = await mcpPost(
+    const callProductOn2026 = () =>
+        mcpPost(
             namedUrl,
             {
                 jsonrpc: '2.0',
@@ -793,10 +794,20 @@ async function main() {
             },
             { 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'product.fetch' }
         )
+
+    await test('tools/call on 2026-07-28 returns resultType "complete"', async () => {
+        const response = await callProductOn2026()
         const result = response.body?.result
         assert(response.status === 200, `Expected 200, got ${response.status}: ${JSON.stringify(response.body)}`)
         assert(result?.resultType === 'complete', `Expected resultType "complete", got "${result?.resultType}"`)
         assert(JSON.parse(result?.content?.[0]?.text || '{}').id === 1, 'Expected product 1 in the result')
+    })
+
+    // Only a stream gets keepalives. Claude Code gives up on a tool that sent nothing for 60 seconds,
+    // and the model then runs a write again that did finish.
+    await test('tools/call on 2026-07-28 is answered as an event stream', async () => {
+        const { contentType } = await callProductOn2026()
+        assert(contentType === 'text/event-stream', `Expected text/event-stream, got ${contentType}`)
     })
 
     await test('a 2026-07-28 request without Mcp-Method gets 400 -32020', async () => {
@@ -3430,6 +3441,7 @@ async function mcpPost(
 
     return {
         status: response.status,
+        contentType: response.headers.get('content-type'),
         sessionId: response.headers.get('mcp-session-id'),
         body: parseMCPBody(await response.text())
     }
