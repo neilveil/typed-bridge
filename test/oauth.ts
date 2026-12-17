@@ -2969,6 +2969,30 @@ async function main() {
             assert(logged.join().includes('ENOTFOUND client.example.test'), `Log: ${logged}`)
         })
 
+        // Anyone can name a client ID whose document says what they like, and V8 quotes the start of
+        // one that isn't JSON, line breaks included. Nothing is kept on a failure, so each request
+        // logs again.
+        await test('CIMD: a document that is not JSON leaves one log line, whatever it says', async () => {
+            const client = { client_id: 'https://client.example.test/forged-log.json' } as Registered
+            const forged = () => new Response('\nERROR | 9 :: x', { headers: { 'content-type': 'application/json' } })
+            served.set(client.client_id, forged)
+
+            const routes: [string, () => Promise<unknown>][] = [
+                ['sign-in', async () => (await fetch(authorizeUrl(cimdApp, client), { redirect: 'manual' })).text()],
+                ['refresh', () => refresh(cimdApp, client, 'any-token')],
+                ['revocation', async () => (await requestRevocation(cimdApp, client.client_id, 'any-token')).text()]
+            ]
+            const wrong: string[] = []
+            for (const [route, send] of routes) {
+                const logged: string[] = []
+                await quietly(send, logged)
+                const lines = logged.join('\n').split('\n')
+                const isReason = lines[0].includes('document fetch failed') && lines[0].includes('is not valid JSON')
+                if (lines.length !== 1 || !isReason) wrong.push(`${route}: ${JSON.stringify(logged)}`)
+            }
+            assert(wrong.length === 0, wrong.join(' | '))
+        })
+
         await test("CIMD: oauth.request says so when the client's document is gone mid sign-in", async () => {
             const document = { ...cimdDocument, client_id: 'https://client.example.test/vanishing.json' }
             served.set(document.client_id, document)

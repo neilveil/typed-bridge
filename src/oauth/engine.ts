@@ -2,6 +2,7 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { OAuthMetadata } from '@modelcontextprotocol/server'
 import Provider, { Adapter, AdapterPayload, Client, ClientMetadata, errors, KoaContextWithOIDC } from 'oidc-provider'
 import { config } from '../config'
+import { toOneLine } from '../error'
 import { labelOfResource, MCPResource } from '../mcp/auth'
 import { storeAdapter } from './adapter'
 import { OAuthStore } from './store'
@@ -297,8 +298,10 @@ const DOCUMENT_FETCH_FAILED = 'client_id metadata document fetch failed'
 function logFailedDocument(error: EngineError): void {
     if (!config.logs.error) return
 
+    // Anyone can name a client ID, and a document that isn't JSON is quoted in the reason, line
+    // breaks included, so it gets one line
     const reason = error.cause?.cause?.message ?? error.error_detail
-    console.error('OAUTH | client metadata document fetch failed ::', reason)
+    console.error(`OAUTH | client metadata document fetch failed :: ${toOneLine(String(reason))}`)
 }
 
 /**
