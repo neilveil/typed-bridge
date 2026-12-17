@@ -2590,13 +2590,19 @@ async function main() {
 
         // The MCP spec requires one, and the page would have no name to show
         await test('CIMD: a document without a client_name is refused', async () => {
-            const clientId = 'https://client.example.test/nameless.json'
-            const { client_name: _name, ...nameless } = { ...cimdDocument, client_id: clientId }
-            served.set(clientId, nameless)
-            const opened = authorizeUrl(cimdApp, nameless as unknown as Registered)
-            const response = await fetch(opened, { redirect: 'manual' })
-            const page = await response.text()
-            assert(response.status === 400 && page.includes('client_name'), `${response.status} ${page.slice(0, 200)}`)
+            // A URL's scheme may be written in capitals too
+            for (const scheme of ['https', 'HTTPS']) {
+                const clientId = `${scheme}://client.example.test/nameless.json`
+                const { client_name: _name, ...nameless } = { ...cimdDocument, client_id: clientId }
+                served.set(clientId, nameless)
+                const opened = authorizeUrl(cimdApp, nameless as unknown as Registered)
+                const response = await fetch(opened, { redirect: 'manual' })
+                const page = await response.text()
+                assert(
+                    response.status === 400 && page.includes('client_name'),
+                    `${scheme}: ${response.status} ${page.slice(0, 200)}`
+                )
+            }
 
             // A client that registers itself may leave it out (RFC 7591)
             const registered = await requestRegistration(cimdApp, { client_name: undefined })

@@ -87,7 +87,7 @@ export function createEngine(settings: EngineSettings): Provider {
             clientIdMetadataDocument: {
                 enabled: settings.cimd,
                 ack: 'draft-03',
-                allowFetch: async (_ctx: unknown, clientId: string) => URL.parse(clientId)?.protocol === 'https:'
+                allowFetch: async (_ctx: unknown, clientId: string) => isHttps(clientId)
             },
             resourceIndicators: {
                 enabled: true,
@@ -276,7 +276,7 @@ function applyClientPolicy(_ctx: unknown, key: string, _value: unknown, metadata
 
     // Only a CIMD client's ID is a URL. The MCP spec requires a name in its document, and without
     // one the sign-in page could not say who is asking.
-    if (String(metadata.client_id).startsWith('https:') && !metadata.client_name)
+    if (isHttps(String(metadata.client_id)) && !metadata.client_name)
         throw new errors.InvalidClientMetadata('client_name is missing from the client metadata document')
 
     const redirects = (Array.isArray(metadata.redirect_uris) ? metadata.redirect_uris : []).map(uri =>
@@ -323,6 +323,9 @@ function isAllowedRedirect(url: URL): boolean {
     const isApp = url.protocol.includes('.') || KNOWN_APPS.includes(`${url.protocol}//${url.host}`)
     return isApp && !url.username && !url.password
 }
+
+// Parsed, because a scheme may be written in capitals
+const isHttps = (url: string): boolean => URL.parse(url)?.protocol === 'https:'
 
 export function isLoopbackHttp(uri: unknown): boolean {
     const url = typeof uri === 'string' ? URL.parse(uri) : null
