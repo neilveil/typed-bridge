@@ -136,6 +136,13 @@ export function mcpOAuth(options: MCPOAuthOptions): MCPOAuth {
                 )
             resource = mcpResource
 
+            // Express ignores letter case and a proxy doesn't, so '/OAUTH/reg' would get around a rate
+            // limit on '/oauth/'. An app may mount this under a prefix, hence only the end.
+            app.use('/oauth', (req, res, next) => {
+                if (req.baseUrl.endsWith('/oauth')) return next()
+                res.status(404).json({ error: 'Not found' })
+            })
+
             // Public, and read from no cookie, so a client running in any web page may use them. The
             // engine sends CORS headers for its token and revocation endpoints itself, and the
             // authorization endpoint must have none (RFC 9700 section 2.1).

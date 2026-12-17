@@ -2712,6 +2712,56 @@ async function main() {
             assert(broken.status === 500, `With the store down: ${broken.status} ${JSON.stringify(broken.body)}`)
         })
 
+        // nginx tells '/OAUTH/' from '/oauth/' and Express doesn't, so registrations would pass beside the
+        // proxy's limit
+        await test('the sign-in answers in lowercase only, so no spelling gets around a rate limit on /oauth/', async () => {
+            let downloads = 0
+            const document = { ...cimdDocument, client_id: 'https://client.example.test/other-case.json' }
+            served.set(document.client_id, () => {
+                downloads++
+                return Response.json(document)
+            })
+            cimdApp.store.calls.length = 0
+
+            for (const path of ['/OAUTH', '/Oauth']) {
+                const issuer = `${cimdApp.publicUrl}${path}`
+                const otherCase = { ...cimdApp, metadata: { registration_endpoint: `${issuer}/reg` } }
+                const registered = await requestRegistration(otherCase, {})
+                assert(registered.status === 404, `POST ${path}/reg: ${registered.status}`)
+
+                const opened = authorizeUrl(
+                    { ...cimdApp, metadata: { authorization_endpoint: `${issuer}/auth` } },
+                    document as unknown as Registered
+                )
+                const page = await fetch(opened, { redirect: 'manual' })
+                assert(page.status === 404, `GET ${path}/auth: ${page.status}`)
+
+                const discovery = await fetch(`${issuer}/.well-known/openid-configuration`)
+                assert(discovery.status === 404, `GET ${path}/.well-known: ${discovery.status}`)
+            }
+            assert(cimdApp.store.calls.length === 0, `The store was used: ${JSON.stringify(cimdApp.store.calls)}`)
+            assert(downloads === 0, `${downloads} documents were downloaded`)
+        })
+
+        // Behind a proxy that adds a prefix of its own to every path
+        await test('an app mounted under a prefix keeps its sign-in, also in lowercase only', async () => {
+            const options = baseOptions()
+            const inner = express()
+            mountMCP(inner, defineBridge(appEntries), appEntries, { path: '/mcp', auth: mcpOAuth(options) })
+            const server = express().use('/Api', inner).listen(0, '127.0.0.1')
+            await once(server, 'listening')
+
+            try {
+                const prefix = `http://127.0.0.1:${(server.address() as AddressInfo).port}/Api`
+                const statuses = await Promise.all(
+                    ['/oauth/jwks', '/OAUTH/jwks'].map(async path => (await fetch(prefix + path)).status)
+                )
+                assert(statuses.join() === '200,404', `Got ${statuses}`)
+            } finally {
+                stop(server)
+            }
+        })
+
         await test('with dcr, cimd and accountLabels off, each is refused and no document is downloaded', async () => {
             let downloads = 0
             const clientId = 'https://client.example.test/off.json'
