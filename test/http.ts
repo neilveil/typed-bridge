@@ -13,6 +13,7 @@ import { Agent, request as httpRequest, Server as HttpServer } from 'node:http'
 import { createServer, Server } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { inspect } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { createBridge, createMiddleware, defineBridge, defineEntry, mountMCP, notFound, tbConfig, z } from '../src'
 import { formatForLog } from '../src/helpers'
@@ -161,8 +162,8 @@ async function main() {
     await test('a value that refuses to be printed still gets a log line', () => {
         const value = {
             balance: 10n,
-            get [Symbol.toStringTag]() {
-                throw new Error('this getter always fails')
+            [inspect.custom]: () => {
+                throw new Error('this always fails')
             }
         }
         assert(formatForLog(value) === '[unprintable value]', `Got ${formatForLog(value)}`)
