@@ -4193,7 +4193,7 @@ async function callWithoutCrash<T>(call: () => Promise<T>): Promise<{ answer?: T
     process.on('uncaughtException', collect)
 
     let timer: NodeJS.Timeout | undefined
-    const noAnswer = new Promise<undefined>(resolve => (timer = setTimeout(resolve, 2000)))
+    const noAnswer = new Promise<undefined>(resolve => (timer = setTimeout(() => resolve(undefined), 2000)))
 
     try {
         const answer = await Promise.race([call(), noAnswer])
