@@ -9,9 +9,13 @@ import { createBridge, defineBridge, defineEntry, onShutdown, z } from '../src'
 
 const entries = {
     'call.hang': defineEntry({ res: z.any(), handler: () => new Promise<never>(() => {}) }),
+    // Says when it starts, so a test can tell a call that never reached the server from one cut off
     'call.slow': defineEntry({
         res: z.string(),
-        handler: () => new Promise<string>(resolve => setTimeout(() => resolve('done'), 500))
+        handler: () => {
+            console.log('CALL SLOW STARTED')
+            return new Promise<string>(resolve => setTimeout(() => resolve('done'), 500))
+        }
     })
 }
 

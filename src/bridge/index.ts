@@ -77,18 +77,27 @@ export const createBridge = (
     const bodyLimit = options?.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES
     const bodyLimitBytes = toBytes(bodyLimit)
 
-    // Once the server is stopping, each answer ends its connection too. A proxy keeps its connections
+    // Once the server is stopping, each connection ends with its answer. A proxy keeps its connections
     // open and would go on sending calls over them, so the server would never run out of calls.
-    // Added first, so it runs last, right before Node writes the headers. The MCP SDK passes its own
-    // 'keep-alive' to `writeHead`, and compression() below has made that a set header by then, which
-    // this one replaces.
     let shutdownStartedAt = 0
     app.use((_req, res, next) => {
+        // An answer that starts from now on says so, and the client opens a new connection for its next
+        // call. Added first, so it runs last, right before Node writes the headers. The MCP SDK passes
+        // its own 'keep-alive' to `writeHead`, and compression() below has made that a set header by
+        // then, which this one replaces.
         const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => Response
         res.writeHead = (...args: unknown[]) => {
             if (shutdownStartedAt) res.setHeader('Connection', 'close')
             return writeHead(...args)
         }
+
+        // An MCP stream sent its headers when its call started, too early to say so. Its connection is
+        // closed as soon as it ends, like the idle ones `server.close` closed at the signal. A call the
+        // client sends on it at that moment is refused before it runs.
+        res.on('finish', () => {
+            if (shutdownStartedAt) server.closeIdleConnections()
+        })
+
         next()
     })
 

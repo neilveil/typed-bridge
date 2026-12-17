@@ -486,15 +486,24 @@ async function main() {
             assert((await exitOf(child, 10_000)) === 0, `Exit code ${child.process.exitCode}`)
             assert(Date.now() - stoppedAt < 2000, `Still running ${Date.now() - stoppedAt} ms after the signal`)
 
-            // Over HTTP the running call is the last one. An MCP stream sent its headers when its call
-            // started, so there the connection takes one more.
-            for (const [index, mostAfterSignal] of [1, 2].entries()) {
+            const started = child.output().split('CALL SLOW STARTED').length - 1
+            const answered = clients.reduce((total, { answers }) => total + answers.length, 0)
+            assert(started === answered, `${started} calls started and ${answered} were answered`)
+
+            // The running call is the last one on each connection. Over HTTP its answer says so. An MCP
+            // stream sent its headers when its call started, so its connection is closed as it ends, and
+            // a call sent on it at that moment never reaches the server.
+            const lastCalls = [
+                { connections: /^(keep-alive,)+close$/, nextCallErrors: ['ECONNREFUSED'] },
+                { connections: /^(keep-alive,)+keep-alive$/, nextCallErrors: ['ECONNREFUSED', 'ECONNRESET'] }
+            ]
+            for (const [index, { connections, nextCallErrors }] of lastCalls.entries()) {
                 const { answers, firstError } = clients[index]
                 const error = await firstError
-                assert(error === 'ECONNREFUSED', `A call that had started failed with ${error}`)
-                assert(/^(keep-alive,)+close$/.test(answers.join()), `Got connections ${answers.join()}`)
+                assert(nextCallErrors.includes(error), `The next call failed with ${error}`)
+                assert(connections.test(answers.join()), `Got connections ${answers.join()}`)
                 const afterSignal = answers.length - answersBefore[index]
-                assert(afterSignal <= mostAfterSignal, `${afterSignal} answers after the signal`)
+                assert(afterSignal === 1, `${afterSignal} answers after the signal`)
             }
         }),
 

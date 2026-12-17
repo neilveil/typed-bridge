@@ -1130,7 +1130,7 @@ Args and context are logged on every failed call, cut at 10,000 characters each.
 
 It returns the underlying Express `app` and `server`, so you can add routes, serve static files, or attach any Express middleware. If the port is taken, the process ends with the error; listen with `server.on('error', ...)` to handle it yourself.
 
-On SIGINT or SIGTERM the server stops taking connections, and each answer from then on closes its connection, so a busy server stops about when its running calls end. Calls still running after 8 seconds are cut off. Then the function you passed to `onShutdown` runs. A second signal ends the process at once.
+On SIGINT or SIGTERM the server stops taking connections, and each connection closes once its running call is answered, so a busy server stops about when its running calls end. A call sent on a connection at the moment it closes gets a connection error and never runs, so it is safe to send again. Calls still running after 8 seconds are cut off. Then the function you passed to `onShutdown` runs. A second signal ends the process at once.
 
 The process ends only once nothing else keeps it open, such as a database pool, so close yours there:
 
