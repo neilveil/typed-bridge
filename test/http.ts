@@ -10,7 +10,7 @@ import express from 'express'
 import { ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Agent, request as httpRequest, Server as HttpServer } from 'node:http'
-import { createServer, Server } from 'node:net'
+import { connect, createServer, Server } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { inspect } from 'node:util'
@@ -28,6 +28,13 @@ let sessionChecks = 0
 // How often the handler of `left.remove` ran, and whether its guard has returned
 let leftRemovals = 0
 let hasLeftGuardReturned = false
+
+// How often the handler of `piped.remove` ran, how many of its guards have started and returned, and what
+// the guard does while it runs
+let pipedRemovals = 0
+let pipedGuardsStarted = 0
+let pipedGuardsReturned = 0
+let pipedGuard: (req: express.Request) => Promise<unknown> = async () => {}
 
 const entries = {
     'log.notFound': defineEntry({
@@ -97,6 +104,13 @@ const entries = {
             return { removed: true }
         }
     }),
+    'piped.remove': defineEntry({
+        res: z.any(),
+        handler: async () => {
+            pipedRemovals++
+            return { removed: true }
+        }
+    }),
     'call.hang': defineEntry({ res: z.any(), handler: () => new Promise<never>(() => {}) }),
     'call.slow': defineEntry({
         res: z.string(),
@@ -126,7 +140,17 @@ createMiddleware('left.*', async (_req, res) => {
     hasLeftGuardReturned = true
 })
 
+createMiddleware('piped.*', async req => {
+    pipedGuardsStarted++
+    await pipedGuard(req)
+    pipedGuardsReturned++
+})
+
 const FORM = { 'content-type': 'application/x-www-form-urlencoded' }
+
+// One call to piped.remove, written as it goes on the wire, so a test can send several at once
+const PIPED_CALL =
+    'POST /bridge/piped.remove HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}'
 
 let passed = 0
 let failed = 0
@@ -466,6 +490,55 @@ async function main() {
         await until(() => hasLeftGuardReturned, 'the guard to return')
         await sleep(20)
         assert(leftRemovals === 0, `The handler ran ${leftRemovals} times`)
+    })
+
+    // A client may send its next calls before the first is answered. Their answers wait their turn, so they
+    // have no connection of their own yet, but they would go out on the one that is gone.
+    await test('calls pipelined on a connection that is gone never reach the handler', async () => {
+        const port = await portOf(server)
+        const ends: Record<string, { guard: (req: express.Request) => Promise<unknown>; callerLeaves: boolean }> = {
+            // A guard that bans a caller after a lookup
+            'a guard that runs req.socket.destroy() after an await': {
+                guard: async req => {
+                    await sleep(5)
+                    req.socket.destroy()
+                },
+                callerLeaves: false
+            },
+            'a guard that runs req.socket.end() after an await': {
+                guard: async req => {
+                    await sleep(5)
+                    req.socket.end()
+                },
+                callerLeaves: false
+            },
+            'a caller that leaves while the guard runs': {
+                guard: req => once(req.socket, 'close'),
+                callerLeaves: true
+            }
+        }
+
+        for (const [end, { guard, callerLeaves }] of Object.entries(ends)) {
+            pipedRemovals = 0
+            pipedGuardsStarted = 0
+            pipedGuardsReturned = 0
+            pipedGuard = guard
+
+            const client = connect(port, '127.0.0.1')
+            let answer = ''
+            client.on('data', chunk => (answer += chunk)).on('error', () => {})
+            client.write(PIPED_CALL.repeat(3))
+
+            await until(() => pipedGuardsStarted === 3, `${end}: the three guards to start`)
+            if (callerLeaves) client.destroy()
+            await until(() => pipedGuardsReturned === 3, `${end}: the three guards to return`)
+            // The handler would run right after its guard, so give it that moment
+            await sleep(20)
+            client.destroy()
+
+            assert(pipedRemovals === 0, `${end}: the handler ran ${pipedRemovals} times`)
+            assert(answer === '', `${end}: the caller got "${answer}"`)
+        }
     })
 
     await test('the RES line has its own request ID, and says when the client left', async () => {

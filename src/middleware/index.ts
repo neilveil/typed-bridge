@@ -233,5 +233,6 @@ export const runMiddlewaresForTool = async (
 }
 
 // The connection the answer would go out on is gone or closing, so nobody is left to take a result.
-// A response still queued behind an earlier one on its connection has no socket yet.
-const isClosed = (res: Response): boolean => res.destroyed || res.socket?.writable === false
+// An HTTP response still queued behind an earlier one on its connection, as with pipelined calls, has
+// no socket yet: it would go out on its request's. A tool call's response always has its own.
+const isClosed = (res: Response): boolean => res.destroyed || (res.socket ?? res.req.socket)?.writable === false
