@@ -149,13 +149,15 @@ Start it with `npx tsx server.ts`. That is it. You now have a typed HTTP API and
 
 ## Superpower 1: The typed client
 
-Generate a standalone client file for your frontend:
+Generate a standalone client file for your frontend. Run it from the folder that holds `server.ts`:
 
 ```bash
-npx typed-bridge gen-typed-bridge-client --src ./src/bridge/index.ts --dest ./bridge.ts
+npx typed-bridge gen-typed-bridge-client --src ./bridge/index.ts --dest ../web/src/bridge.ts
 ```
 
-Call your backend like it lives in the same file:
+Point `--dest` at your frontend's source. A `bridge.ts` next to the server's `bridge` folder takes that folder's place in `import ... from './bridge'`, which breaks `server.ts`.
+
+In your frontend, call your backend like it lives in the same file:
 
 ```ts
 import bridge, { typedBridgeConfig } from './bridge'
