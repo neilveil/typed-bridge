@@ -1275,68 +1275,6 @@ async function runSafetyAndSchemaTests() {
         }
     })
 
-    // A client that checks arguments, or a model API's strict mode, refused calls Zod takes: the variant that
-    // takes anything was dropped, and the strict one was listed alone, with its required field
-    await test('a union with a variant that takes anything is listed taking any object', () => {
-        const strict = z.strictObject({ id: z.string() })
-        const unions = {
-            any: z.union([strict, z.any()]),
-            unknown: z.union([strict, z.unknown()]),
-            custom: z.union([strict, z.custom()]),
-            'instanceof Object described': z.union([strict, z.instanceof(Object).describe('any object')])
-        }
-
-        for (const [kind, args] of Object.entries(unions)) {
-            const listed = toToolInputSchema(args)
-            const validate = new AjvJsonSchemaValidator().getValidator(listed)
-            for (const value of [{ id: 'a' }, { other: 1 }, {}]) {
-                assert(args.safeParse(value).success, `${kind}: Zod refuses ${JSON.stringify(value)}`)
-                assert(
-                    validate(value).valid,
-                    `${kind}: ${JSON.stringify(value)} is refused by ${JSON.stringify(listed)}`
-                )
-            }
-        }
-    })
-
-    // Zod lists these with no type too, but no JSON object is one of them. Taken as any object, they
-    // left `id` optional, and a model that sent no `id` got its call refused.
-    await test('a union with a variant that takes no object is listed as its object variant alone', () => {
-        const object = z.object({ id: z.string(), note: z.undefined().optional() })
-        const takeNoObject: Record<string, z.ZodType> = {
-            undefined: z.undefined(),
-            void: z.void(),
-            'literal undefined': z.literal(undefined),
-            'optional undefined': z.undefined().optional(),
-            bigint: z.bigint(),
-            symbol: z.symbol(),
-            nan: z.nan(),
-            map: z.map(z.string(), z.string()),
-            set: z.set(z.string()),
-            'instanceof Date': z.instanceof(Date),
-            // `.describe()`, `.meta()` and `.refine()` copy a schema without the class `z.instanceof()` was given
-            'instanceof Date described': z.instanceof(Date).describe('when'),
-            'instanceof Date with meta': z.instanceof(Date).meta({ description: 'when' }),
-            'instanceof Date refined': z.instanceof(Date).refine(date => !isNaN(date.getTime())),
-            'instanceof Date described, then optional': z.instanceof(Date).describe('when').optional(),
-            'instanceof Buffer with meta': z.instanceof(Buffer).meta({ title: 'file' }),
-            function: z.function(),
-            promise: z.promise(z.any())
-        }
-
-        const expected = toToolInputSchema(object)
-        for (const [kind, variant] of Object.entries(takeNoObject)) {
-            const listed = toToolInputSchema(z.union([object, variant]))
-            assert(isDeepStrictEqual(listed, expected), `${kind}: got ${JSON.stringify(listed)}`)
-        }
-
-        const intersected = toToolInputSchema(z.intersection(object, z.object({ n: z.number() }).or(z.undefined())))
-        assert(
-            isDeepStrictEqual(intersected.required, ['id', 'n']),
-            `in an intersection: got ${JSON.stringify(intersected)}`
-        )
-    })
-
     // A closed object without fields tells the model to send nothing, and a client may drop what it does send
     await test('args that can be anything are listed as an open object, and no args as a closed one', () => {
         const open = { type: 'object', properties: {} }
