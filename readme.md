@@ -432,6 +432,7 @@ try {
 - **Always show where the sign-in goes.** `redirectHost` is the host that gets it. `localhost` or `127.0.0.1` there means a program on this computer, and `localhostRedirect` is then `true`. When it opens an app instead, `redirectHost` is `null` and `redirectScheme` names the app's URL scheme.
 - **Open `redirectTo` with a full-page navigation,** never `fetch`. It lands on Typed Bridge, which checks a cookie it set in this browser when the sign-in started.
 - **Don't let another site frame the page.** Send it with the header `Content-Security-Policy: frame-ancestors 'none'`, so nobody can trick a user into clicking Approve.
+- **If the page signs in with a cookie, let only its own origin call `oauth.request` and `oauth.decide`.** Never reflect any origin with credentials there: a site that can call `oauth.decide` with the user's cookie and read the answer connects its own client to that account.
 - **Keep the request ID private.** Don't log the page's URL, and don't load third-party scripts that can read it. Anyone signed in to your app who gets the ID can answer the request before the real user does.
 
 **5. Give it a store.** Registered clients, pending sign-ins, codes and tokens live in a store you provide, so every instance of your app sees the same state. A store is four functions:
@@ -447,6 +448,7 @@ type OAuthStore = {
 
 - **A key stays for exactly its TTL,** or for good without one. Past its TTL it must read as absent. A store that evicts keys early breaks sign-ins.
 - **`get` must see every write that has finished,** so run all four functions on the primary. A read replica that lags even 20 ms fails every sign-in.
+- **A finished write must survive a restart and a failover.** Turn on Redis persistence (AOF), and write to MongoDB with `w: "majority"`: a primary-secondary-arbiter set defaults to `w: 1`. A store that restarts empty signs every user out and forgets every registered client. A Redis failover, or a MongoDB failover with `w: 1`, signs out whoever refreshed in its last moments. Neither is logged.
 - **`setIfAbsent` must be atomic** and return `true` only for the first writer: it is what stops two racing requests from both using one code, or both answering one sign-in.
 
 `memoryStore()` from `typed-bridge/oauth` works for tests and a single instance, and loses everything on restart.
@@ -525,7 +527,7 @@ async setIfAbsent(key, value, ttlSeconds) {
 }
 ```
 
-Use a Redis that never evicts: `maxmemory-policy noeviction`, with room for [the rows each refresh keeps](#with-the-sign-in). When it is full, sign-ins and refreshes fail with a logged error until it has room again, and nothing saved is lost. Managed Redis (ElastiCache, Azure Cache, Memorystore) defaults to `volatile-lru`, which drops sign-in rows when memory fills: users are signed out with nothing logged, and a spent refresh token can work again. Don't share it with a cache.
+Use a Redis that never evicts and keeps its data through a restart (persistence on): `maxmemory-policy noeviction`, with room for [the rows each refresh keeps](#with-the-sign-in). When it is full, sign-ins and refreshes fail with a logged error until it has room again, and nothing saved is lost. Managed Redis (ElastiCache, Azure Cache, Memorystore) defaults to `volatile-lru`, which drops sign-in rows when memory fills: users are signed out with nothing logged, and a spent refresh token can work again. Don't share it with a cache.
 
 **Options**
 
@@ -693,7 +695,7 @@ const app = express()
 mountMCP(app, bridge, entries, { path: '/bridge/mcp', auth: oauth })
 
 // The two calls your sign-in page makes, and no other entry. The page is on another
-// origin, so give this route your app's CORS settings too.
+// origin, so allow only that page's origin on this route.
 app.post(['/bridge/oauth.request', '/bridge/oauth.decide'], express.json(), async (req, res) => {
     const name = req.path.endsWith('decide') ? 'oauth.decide' : 'oauth.request'
     const session = await sessions.find(req.get('authorization'))
