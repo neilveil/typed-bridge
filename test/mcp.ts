@@ -2093,6 +2093,12 @@ async function runErrorTests() {
                 answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
                 lines: []
             },
+            // A chunked body has no Content-Length, so a check for an unread body can't wait for one
+            'MCP, the same batch sent chunked': {
+                send: () => sendBatchWithNoBreakSpace(`${origin}/bridge/mcp`, { 'transfer-encoding': 'chunked' }),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
             // The SDK writes the parsed body out again. Where this Node's JSON.stringify can't go as deep as its
             // JSON.parse, that fails; telling it apart first would mean writing out every body twice, so it stays
             // a 500. Where it can, the call is served.
@@ -5189,7 +5195,8 @@ function sendRequest(
             {
                 method,
                 headers: {
-                    'content-length': Buffer.byteLength(body),
+                    // A chunked body carries no length
+                    ...(!headers['transfer-encoding'] && { 'content-length': Buffer.byteLength(body) }),
                     accept: 'application/json, text/event-stream',
                     ...headers
                 }
