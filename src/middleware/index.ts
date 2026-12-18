@@ -59,7 +59,7 @@ export const createMiddleware = (pattern: string, handler: Middleware['handler']
 // so nothing after it may run.
 // Surface-agnostic: the HTTP path passes the real Express req/res; tool surfaces pass a
 // derived req and a response that goes nowhere. On a tool call, ending the connection through
-// `req` refuses nothing: that connection carries many calls, such as a batch or an LLM loop's.
+// `req` refuses nothing: that connection carries many calls, such as an LLM loop's.
 // `auth` is written last, so neither a caller nor a middleware can set `context.auth`.
 export const runMiddlewares = async (
     name: string,
@@ -93,8 +93,8 @@ const createToolReq = (name: string, args: unknown, caller: ToolCaller): Request
     const base = caller.req ?? headerOnlyRequest(caller.headers || {})
 
     // Each call gets its own headers, as on HTTP, so a middleware that rewrites one in place changes
-    // it for this call only, also in a batch of calls on one MCP request. The answer is read back as
-    // text and never sent, so the call accepts it only uncompressed.
+    // it for this call only, also when an LLM loop passes one request to many calls. The answer is
+    // read back as text and never sent, so the call accepts it only uncompressed.
     const headers = { ...base.headers, 'accept-encoding': 'identity' }
 
     // `path` is a getter on Express's request prototype, so it is defined, not assigned

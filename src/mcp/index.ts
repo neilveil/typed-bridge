@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { posix } from 'node:path'
-import { Application, NextFunction, Request, RequestHandler, Response } from 'express'
+import { Application, json, NextFunction, Request, RequestHandler, Response } from 'express'
 import { hostHeaderValidation, originValidation } from '@modelcontextprotocol/express'
 import { toNodeHandler } from '@modelcontextprotocol/node'
 import {
@@ -151,8 +151,8 @@ export function mountMCPEndpoint(
     })
     const nodeHandler = toNodeHandler(handler, { maxRequestBodySize: maxBodyBytes, onerror })
 
-    // `express.json()` has already drained the request stream, so the parsed body is handed
-    // over as-is. The handler ignores Express's `next`.
+    // A JSON body was read before this, by the app's parser or the endpoint's own, so the SDK takes it as
+    // parsed. The handler ignores Express's `next`.
     const serve = (req: Request, res: Response) => {
         if (!isRequestableHost(req))
             return void res.status(400).json(jsonRpcError(INVALID_REQUEST, 'Invalid Host header'))
@@ -165,12 +165,19 @@ export function mountMCPEndpoint(
                 .set('Allow', 'POST')
                 .json(jsonRpcError(METHOD_NOT_ALLOWED, 'Method not allowed.'))
 
+        // MCP 2025-06-18 removed batching, but the SDK serves a batch on every version but 2026-07-28, and
+        // the caller picks the version. One small POST of tools/list calls then holds a whole tool list
+        // per call, for as long as the client doesn't read it.
+        if (Array.isArray(req.body))
+            return void res.status(400).json(jsonRpcError(INVALID_REQUEST, 'Batch requests are not supported'))
+
         return expressRequestStore.run(req, () => nodeHandler(req, res, req.body))
     }
 
-    // A body the app's parser refused never reaches the handler; answer it in JSON-RPC, which
-    // is all an MCP client can read.
-    app.use(mountPath, handleMCPBodyError)
+    // A body the parser refused never reaches the handler; answer it in JSON-RPC, which is all an MCP
+    // client can read
+    const readBody = readEndpointBody(maxBodyBytes)
+    app.use(mountPath, readBody, handleMCPBodyError)
 
     const guards = requestGuards(options)
 
@@ -182,7 +189,7 @@ export function mountMCPEndpoint(
     app.all(mountPath, ...guards, mcpAuthGate(options.auth, resource, false), serve)
 
     if (resource.accountLabels) {
-        app.use(`${mountPath}/:label`, handleMCPBodyError)
+        app.use(`${mountPath}/:label`, readBody, handleMCPBodyError)
         app.all(`${mountPath}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
     }
 }
@@ -192,6 +199,14 @@ export function mountMCPEndpoint(
 const isRequestableHost = (req: Request): boolean => {
     const url = URL.parse(`http://${req.headers.host ?? 'localhost'}${req.url}`)
     return !!url && !url.username && !url.password
+}
+
+// Reads a JSON body the app's parser didn't, so `serve` sees a batch before the SDK could read and serve
+// it. Only at the endpoint's own URL: below an endpoint at '/' is every route of the app, which reads its
+// own bodies, with its own limits.
+function readEndpointBody(maxBodyBytes: number): RequestHandler {
+    const parseJson = json({ limit: maxBodyBytes })
+    return (req, res, next) => (req.path === '/' ? parseJson(req, res, next) : next())
 }
 
 // The SDK's refusals of a malformed request, and a request it can't read: a body nested deeper than

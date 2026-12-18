@@ -1519,6 +1519,12 @@ const INVALID_HOST_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32600,"message":"
 const METHOD_NOT_ALLOWED_ANSWER =
     '405 POST {"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed."},"id":null}'
 
+// A JSON-RPC batch, which MCP 2025-06-18 removed: each item asks for the whole tool list
+const LIST_BATCH = Array.from({ length: 100 }, (_, index) => ({ jsonrpc: '2.0', id: index + 1, method: 'tools/list' }))
+
+// What MCP answers a batch, on any protocol version
+const BATCH_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32600,"message":"Batch requests are not supported"},"id":null}'
+
 // An MCP request whose arguments are nested deeper than JSON.stringify can go
 const TOO_DEEP = '['.repeat(5000) + ']'.repeat(5000)
 const TOO_DEEP_CALL = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"db_fail","arguments":{"doc":${TOO_DEEP}}}}`
@@ -1870,6 +1876,15 @@ async function runErrorTests() {
             return `${status} ${text}`
         }
 
+        // A batch with these headers, and the status and body it is answered with
+        const sendBatch = async (headers: Record<string, string>) => {
+            const { status, text } = await postRaw(`${origin}/bridge/mcp`, JSON.stringify(LIST_BATCH), {
+                accept: 'application/json, text/event-stream',
+                ...headers
+            })
+            return `${status} ${text}`
+        }
+
         // An MCP request with this method, and the status, Allow header and body it is answered with
         const sendWithMethod = async (method: string) => {
             const { status, allow, text } = await sendRequest(`${origin}/bridge/mcp`, method, '')
@@ -1988,6 +2003,18 @@ async function runErrorTests() {
             'MCP, a DELETE request': {
                 send: () => sendWithMethod('DELETE'),
                 answer: METHOD_NOT_ALLOWED_ANSWER,
+                lines: []
+            },
+            // One small POST made the server hold a tool list per item, for as long as the client didn't read
+            // it. The caller picks the protocol version, so no version may batch.
+            'MCP, a batch with no protocol version': {
+                send: () => sendBatch({}),
+                answer: `400 ${BATCH_ANSWER}`,
+                lines: []
+            },
+            'MCP, a batch on protocol version 2025-11-25': {
+                send: () => sendBatch({ 'mcp-protocol-version': '2025-11-25' }),
+                answer: `400 ${BATCH_ANSWER}`,
                 lines: []
             },
             // The SDK writes the parsed body out again, and JSON.stringify can't go as deep as JSON.parse.
@@ -2140,6 +2167,50 @@ async function runErrorTests() {
             } finally {
                 appServer.close()
             }
+        }
+    })
+
+    // With nothing ahead of it to read the body, the SDK read it itself, and served the batch
+    await test('mountMCP refuses a batch on an app with no body parser, and serves one request', async () => {
+        const app = express()
+        mountMCP(app, errorBridge, errorEntries)
+        const { server: bareServer, origin: bareOrigin } = await listen(app)
+        const accept = { accept: 'application/json, text/event-stream' }
+
+        try {
+            const batch = await postRaw(`${bareOrigin}/mcp`, JSON.stringify(LIST_BATCH), accept)
+            assert(batch.status === 400 && batch.text === BATCH_ANSWER, `A batch: got ${batch.status} ${batch.text}`)
+
+            const single = await mcpPost(`${bareOrigin}/mcp`, LIST_BATCH[0])
+            assert(!!single.body?.result?.tools?.length, `One request: got ${single.status}`)
+        } finally {
+            bareServer.close()
+        }
+    })
+
+    // Every route of the app is below an endpoint at '/', so it reads only its own body. An app's route with a
+    // larger limit got the endpoint's 413.
+    await test("mountMCP at '/' leaves the body of the app's other routes to the app", async () => {
+        const app = express()
+        mountMCP(app, errorBridge, errorEntries, { path: '/' })
+        app.post(
+            '/upload',
+            express.json({ limit: '1mb' }),
+            (req, res) => void res.json({ keys: Object.keys(req.body) })
+        )
+        const { server: rootServer, origin: rootOrigin } = await listen(app)
+
+        try {
+            const { status, text } = await postRaw(
+                `${rootOrigin}/upload`,
+                JSON.stringify({ file: 'x'.repeat(300_000) })
+            )
+            assert(status === 200 && text === '{"keys":["file"]}', `Got ${status} ${text.slice(0, 200)}`)
+
+            const batch = await postRaw(`${rootOrigin}/`, JSON.stringify(LIST_BATCH))
+            assert(batch.status === 400 && batch.text === BATCH_ANSWER, `A batch: got ${batch.status} ${batch.text}`)
+        } finally {
+            rootServer.close()
         }
     })
 }
@@ -2604,7 +2675,7 @@ async function runResponseTests() {
             })
 
         // A guard can drop a caller through the request too. Over HTTP the call has that connection to itself, so
-        // it never runs. On a tool call one connection carries many calls, such as a batch or an LLM loop's, so
+        // it never runs. On a tool call one connection carries many calls, such as an LLM loop's, so
         // ending it refuses none of them: a guard refuses with `{ next: false }`, an answer or a throw.
         await test("ending the caller's connection through req doesn't refuse a tool call; { next: false } after it does", async () => {
             // An app's own route that runs a tool call of its LLM loop with its request, as the readme shows
@@ -2880,9 +2951,9 @@ async function runResponseTests() {
             assert(responseRuns === 0, `The handler ran ${responseRuns} times`)
         })
 
-        // Some auth middleware rewrites a header in place, such as one that strips "Bearer ". The calls of one
-        // MCP batch share its request, and each must still see the header as the client sent it.
-        await test('a header a middleware changes stays changed for its own call only, also in a batch', async () => {
+        // Some auth middleware rewrites a header in place, such as one that strips "Bearer ". The calls of an LLM
+        // loop share its request, and each must still see the header as the client sent it.
+        await test('a header a middleware changes stays changed for its own call only, also in an LLM loop', async () => {
             const seen: unknown[] = []
             useResponse = (req, res) => {
                 const authorization = req.headers.authorization
@@ -2892,22 +2963,25 @@ async function runResponseTests() {
             }
             responseRuns = 0
 
-            const batch = [1, 2, 3].map(id => ({
-                jsonrpc: '2.0',
-                id,
-                method: 'tools/call',
-                params: { name: 'response_run', arguments: {} }
-            }))
-            const response = await fetch(`${origin}/bridge/mcp`, {
-                method: 'POST',
-                headers: {
-                    'content-type': 'application/json',
-                    accept: 'application/json, text/event-stream',
-                    authorization: 'Bearer 1'
-                },
-                body: JSON.stringify(batch)
+            // An app's own route that runs three tool calls of its LLM loop with its request
+            const loopApp = express()
+            loopApp.post('/chat', async (req, res) => {
+                for (let turn = 1; turn <= 3; turn++)
+                    await handleToolCall(
+                        responseBridge,
+                        responseEntries,
+                        { name: 'response_run', arguments: {} },
+                        { req }
+                    ).catch(() => undefined)
+                res.json({ done: true })
             })
-            await response.text()
+            const loop = await listen(loopApp)
+
+            try {
+                await postRaw(`${loop.origin}/chat`, '{}', { authorization: 'Bearer 1' })
+            } finally {
+                loop.server.close()
+            }
 
             assert(seen.join() === 'Bearer 1,Bearer 1,Bearer 1', `The middleware saw ${seen.join()}`)
             assert(responseRuns === 3, `The handler ran ${responseRuns} times`)
