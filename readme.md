@@ -525,7 +525,7 @@ async setIfAbsent(key, value, ttlSeconds) {
 }
 ```
 
-Use a Redis that never evicts: `maxmemory-policy noeviction`, with room for [the rows each refresh keeps](#run-it-in-production). When it is full, sign-ins and refreshes fail with a logged error until it has room again, and nothing saved is lost. Managed Redis (ElastiCache, Azure Cache, Memorystore) defaults to `volatile-lru`, which drops sign-in rows when memory fills: users are signed out with nothing logged, and a spent refresh token can work again. Don't share it with a cache.
+Use a Redis that never evicts: `maxmemory-policy noeviction`, with room for [the rows each refresh keeps](#with-the-sign-in). When it is full, sign-ins and refreshes fail with a logged error until it has room again, and nothing saved is lost. Managed Redis (ElastiCache, Azure Cache, Memorystore) defaults to `volatile-lru`, which drops sign-in rows when memory fills: users are signed out with nothing logged, and a spent refresh token can work again. Don't share it with a cache.
 
 **Options**
 
@@ -553,47 +553,7 @@ An authorization request with a mistake in it, or with `prompt=none`, ends on a 
 
 **What it serves.** `mcpOAuth` answers under `/oauth` and serves its discovery documents under `/.well-known/`, so keep both free. Its cookies are named `_tb_oauth_*` and are sent only to `/oauth`.
 
-### Run it in production
-
-- **Limit requests to `/oauth/` at your proxy.** Registration is open to anyone, and a registered client (up to 5 KB) is kept for good, because some clients remember their ID and never register again. A limiter you add to the `app` that `createBridge` returns runs too late. Token refreshes from hosted clients such as claude.ai and ChatGPT, or from one office, arrive from a few addresses, so give `/oauth/token` a looser limit of its own. If all your clients support CIMD, set `dcr: false` instead.
-- **Pass the original `Host` on** when you set `allowedHosts`, which checks it. nginx sends its own by default. The sign-in needs no `X-Forwarded-*` header, but a rate limiter in your app that keys on the caller's address needs `X-Forwarded-For`, see [Middleware](#middleware-when-you-need-it).
-- **Allow outbound https** for `cimd`. When a client's document can't be downloaded, the client gets a temporary 503 and your log says `OAUTH | client metadata document fetch failed`.
-- **Share the store and the `secret`** between instances.
-- **Keep class names if you bundle.** A minifier that renames `oidc-provider`'s classes breaks every sign-in, so `mcpOAuth` refuses to start. Use `esbuild --keep-names` or terser's `keep_classnames`, or leave `oidc-provider` out of the bundle.
-- **Size the store for refreshes.** Each refresh keeps two rows, about 1 KB in Postgres or 700 bytes of Redis memory, for `refreshTokenTtl` after that refresh, also after a revoke, so the cleanup below doesn't remove them. A client that refreshes every hour keeps about 2,000 refreshes' worth, about 2 MB in Postgres for each user who stays connected. A shorter `refreshTokenTtl` lowers this.
-- **Delete expired rows now and then** in SQL: `delete from oauth_store where expires_at <= now()`. Client rows have no expiry; leave them.
-
-With nginx:
-
-```nginx
-limit_req_zone $binary_remote_addr zone=oauth:10m rate=1r/s;
-limit_req_zone $binary_remote_addr zone=oauth_token:10m rate=20r/s;
-limit_req_status 429;
-
-server {
-    listen 443 ssl;
-    server_name api.acme.com;
-    ssl_certificate /etc/ssl/acme.pem;
-    ssl_certificate_key /etc/ssl/acme.key;
-
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-    }
-
-    location /oauth/ {
-        limit_req zone=oauth burst=20 nodelay;
-        proxy_pass http://127.0.0.1:8080;
-    }
-
-    location = /oauth/token {
-        limit_req zone=oauth_token burst=100 nodelay;
-        proxy_pass http://127.0.0.1:8080;
-    }
-}
-```
+**Before you go live,** read [Run it in production](#run-it-in-production).
 
 ### Keep API keys working
 
@@ -1002,7 +962,7 @@ const fromExpress = (middleware: ExpressMiddleware) => (req: Request, res: Respo
 createMiddleware('*', fromExpress(rateLimit({ windowMs: 60_000, limit: 100 })))
 ```
 
-Behind a proxy, every caller arrives from the proxy's address, so all of them share this one limit, and the `REQ` log line shows that address for each. Have the proxy send `X-Forwarded-For`, as the nginx sample in [Run it in production](#run-it-in-production) does, and trust it on the `app` that `createBridge` returns: `app.set('trust proxy', 'loopback')` when the proxy runs on the same machine, or the number of proxies in front of the app. Set both or neither: trusting the proxy without that header lets a caller choose its own address.
+Behind a proxy, every caller arrives from the proxy's address, so all of them share this one limit until you tell Express which proxy to trust, see [Run it in production](#run-it-in-production).
 
 The third argument is `{ auth }`, the verified MCP caller, see [Who is calling](#who-is-calling-contextauth).
 
@@ -1149,6 +1109,58 @@ That leaves one dead end, by design: an entry with **no narrowing arguments**. T
 
 ---
 
+## Run it in production
+
+### Every app
+
+- **Close the app's port to everything but the proxy,** with a firewall rule or a container port that isn't published. `createBridge` listens on every interface, so otherwise a caller can skip the proxy's limits, and with a `trust proxy` hop count choose its own address.
+- **Tell Express which proxy to trust.** Behind a proxy, every caller arrives from the proxy's address, so a rate limiter that keys on the address gives all of them one limit, and the `REQ` log line shows that address for each. Have the proxy send `X-Forwarded-For`, as the nginx sample below does, and trust it on the `app` that `createBridge` returns: `app.set('trust proxy', 'loopback')` when the proxy connects over 127.0.0.1, as in the sample. A proxy in its own container or on another host connects from its own address, so trust that address, or the number of proxies (`1`) when only the proxy can reach the app's port. The `REQ` line should then show your callers' addresses, not the proxy's. Set both or neither: trusting the proxy without that header lets a caller choose its own address.
+- **Pass the original `Host` on** when you set `allowedHosts`, which checks it. nginx sends its own by default.
+- **Behind a load balancer that reuses connections,** such as AWS ALB (60 s idle by default), Google Cloud's (600 s) or ingress-nginx, set `server.keepAliveTimeout` above its idle timeout on the `server` that `createBridge` returns, for example `server.keepAliveTimeout = 65_000` for ALB. Otherwise a call that arrives as Node closes an idle connection gets a 502. The nginx sample below opens a new connection for each request and doesn't need it.
+
+### With the sign-in
+
+- **Limit requests to `/oauth/` at your proxy.** Registration is open to anyone, and a registered client (up to 5 KB) is kept for good, because some clients remember their ID and never register again. A limiter you add to the `app` that `createBridge` returns runs too late, and a caller that reaches the app's port directly skips the proxy's, so [close that port](#every-app). Token refreshes from hosted clients such as claude.ai and ChatGPT, or from one office, arrive from a few addresses, so give `/oauth/token` a looser limit of its own. If all your clients support CIMD, set `dcr: false` instead.
+- **Allow outbound https** for `cimd`. When a client's document can't be downloaded, the client gets a temporary 503 and your log says `OAUTH | client metadata document fetch failed`.
+- **Share the store and the `secret`** between instances.
+- **Keep class names if you bundle.** A minifier that renames `oidc-provider`'s classes breaks every sign-in, so `mcpOAuth` refuses to start. Use `esbuild --keep-names` or terser's `keep_classnames`, or leave `oidc-provider` out of the bundle.
+- **Size the store for refreshes.** Each refresh keeps two rows, about 1 KB in Postgres or 700 bytes of Redis memory, for `refreshTokenTtl` after that refresh, also after a revoke, so the cleanup below doesn't remove them. A client that refreshes every hour keeps about 2,000 refreshes' worth, about 2 MB in Postgres for each user who stays connected. A shorter `refreshTokenTtl` lowers this.
+- **Delete expired rows now and then** in SQL: `delete from oauth_store where expires_at <= now()`. Client rows have no expiry; leave them.
+
+With nginx:
+
+```nginx
+limit_req_zone $binary_remote_addr zone=oauth:10m rate=1r/s;
+limit_req_zone $binary_remote_addr zone=oauth_token:10m rate=20r/s;
+limit_req_status 429;
+
+server {
+    listen 443 ssl;
+    server_name api.acme.com;
+    ssl_certificate /etc/ssl/acme.pem;
+    ssl_certificate_key /etc/ssl/acme.key;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /oauth/ {
+        limit_req zone=oauth burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location = /oauth/token {
+        limit_req zone=oauth_token burst=100 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+    }
+}
+```
+
+---
+
 ## Adding a new route
 
 1. Define the entry with `defineEntry` in `bridge/<module>/index.ts` (description, args, res, handler, plus `title`, `annotations` and any `mcp`/`llm` flags).
@@ -1210,7 +1222,7 @@ That leaves one dead end, by design: an entry with **no narrowing arguments**. T
 | **Nullable fields keep `\| null` in the generated client** when your `tsconfig.json` doesn't set `strict` | Regenerate the client and handle the `null`, or set `strict: false` |
 | **A stopping server waits 8 seconds.** After SIGINT or SIGTERM, calls still running after that are cut off, and a second signal ends the process at once. 4.x waited for every call to finish | Move longer work into a background job, or make it safe to repeat |
 | **Log lines changed.** `ERROR` or `REFUSED` comes before `ARGS` and `CONTEXT`, which are cut at 10,000 characters. A `REFUSED`, `ARGS` or `CONTEXT` line is always one line: line breaks and control characters in it become a space. An MCP request the SDK refuses as malformed logs one `MCP | REFUSED ::` line, without a stack. A request whose client left is logged as `aborted` | Update log parsers |
-| **The `REQ` line shows `req.ip`**, the address Express's `trust proxy` setting picks. 4.x showed the first `X-Forwarded-For` entry, which any caller can set, so behind a proxy without `trust proxy` the line now shows the proxy's address | Behind a proxy, set `trust proxy` as [Middleware](#middleware-when-you-need-it) says |
+| **The `REQ` line shows `req.ip`**, the address Express's `trust proxy` setting picks. 4.x showed the first `X-Forwarded-For` entry, which any caller can set, so behind a proxy without `trust proxy` the line now shows the proxy's address | Behind a proxy, set `trust proxy` as [Run it in production](#run-it-in-production) says |
 
 ---
 
