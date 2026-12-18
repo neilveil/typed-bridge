@@ -2129,29 +2129,40 @@ async function runErrorTests() {
 
         // Not a refusal, so the log needs to show where it failed. No request causes one, so an option that
         // fails when the server is built for a request stands in for it.
+        // A RangeError or an error with a code is a fault too, unless it is one of the two a request causes: a
+        // body nested too deep to write out, and an upload the client cut off
         await test('a fault inside the MCP handler is logged with its stack', async () => {
-            const app = express().use(express.json())
-            mountMCP(app, errorBridge, errorEntries, {
-                path: '/mcp',
-                get icons(): never {
-                    throw new Error('the icons are unreadable')
+            const faults = [
+                new Error('the icons are unreadable'),
+                new RangeError('Invalid string length'),
+                Object.assign(new Error('the icons are unreadable'), { code: 'EACCES' })
+            ]
+
+            for (const fault of faults) {
+                const app = express().use(express.json())
+                mountMCP(app, errorBridge, errorEntries, {
+                    path: '/mcp',
+                    get icons(): never {
+                        throw fault
+                    }
+                })
+                const { server: faultyServer, origin: faultyOrigin } = await listen(app)
+
+                try {
+                    const message = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: MODERN_ENVELOPE } }
+                    const { result, logs } = await captureErrors(() => mcpPost(`${faultyOrigin}/mcp`, message, listing))
+                    const logged = JSON.stringify(logs)
+
+                    assert(result.status === 500, `${fault.name}: answered ${result.status}`)
+                    assert(
+                        logs.length === 1 &&
+                            logs[0].startsWith(`MCP | request failed :: ${fault.name}: ${fault.message}`),
+                        `Logged ${logged}`
+                    )
+                    assert(STACK_FRAME.test(logs[0]), `The fault was logged without its stack: ${logged}`)
+                } finally {
+                    faultyServer.close()
                 }
-            })
-            const { server: faultyServer, origin: faultyOrigin } = await listen(app)
-
-            try {
-                const message = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: MODERN_ENVELOPE } }
-                const { result, logs } = await captureErrors(() => mcpPost(`${faultyOrigin}/mcp`, message, listing))
-                const logged = JSON.stringify(logs)
-
-                assert(result.status === 500, `Answered ${result.status}`)
-                assert(
-                    logs.length === 1 && logs[0].startsWith('MCP | request failed :: Error: the icons are unreadable'),
-                    `Logged ${logged}`
-                )
-                assert(STACK_FRAME.test(logs[0]), `The fault was logged without its stack: ${logged}`)
-            } finally {
-                faultyServer.close()
             }
         })
 
