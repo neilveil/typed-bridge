@@ -929,7 +929,16 @@ createMiddleware('user.*', async (req, res) => {
 
 To guard one entry, use its name as the pattern. Don't compare `req.path` with a fixed string: it is `/user.remove` over HTTP and `user.remove` on a tool call. A middleware that must tell entries apart can use `req.path.split('/').pop()`, which is the entry name everywhere.
 
-An app that signs users in with a cookie needs CSRF protection beyond `SameSite=Lax`, for example a `'*'` middleware that refuses HTTP calls without `content-type: application/json`.
+An app that signs users in with a cookie needs CSRF protection beyond `SameSite=Lax`, for example a `'*'` middleware that refuses an HTTP call that isn't JSON. Tell an HTTP call by its `req.path`, which starts with `/`: a tool call's path is the bare entry name, and a headers-only LLM call may carry no `content-type`.
+
+```ts
+createMiddleware('*', async (req, res) => {
+    if (req.path.startsWith('/') && !req.is('application/json')) {
+        res.status(415).send('Send JSON')
+        return { next: false }
+    }
+})
+```
 
 A middleware returns one of:
 
@@ -937,7 +946,7 @@ A middleware returns one of:
 - `{ next: false }` — stop here. Send a response first (`res.status(...).send(...)`); without one the caller gets a 403. The handler never runs.
 - nothing — continue with no context change.
 
-**Sending a response blocks the call too**, even without `{ next: false }`, whichever way the middleware sends it. So does ending the connection, such as `res.destroy(err)`, `res.socket.destroy()` or a `pipeline` whose source fails: over HTTP the caller gets no answer, and the handler never runs. The same goes for an HTTP caller that leaves while a middleware runs. On a tool call, one connection carries many calls (an LLM loop's, for example), so ending it through `req.socket` doesn't refuse the call: return `{ next: false }` or answer as well. A middleware gets Express's own response on every surface, so every response method works. On a tool call nothing is sent. The answer becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and cookies and headers go nowhere. There, an answer that is no 4xx or 5xx, a redirect included, reads as a 403, and so does ending the connection through `res`. `res.on('finish')` fires when the call is done, with `res.statusCode` set to the status the call ended with. An error a middleware throws after it answered is logged and doesn't change the answer. If a response finishes later, such as `sendFile` or a stream, await it before you return, or the handler runs meanwhile.
+**Sending a response blocks the call too**, even without `{ next: false }`, whichever way the middleware sends it. So does ending the connection, such as `res.destroy(err)`, `res.socket.destroy()` or a `pipeline` whose source fails: over HTTP the caller gets no answer, and the handler never runs. The same goes for an HTTP caller that leaves while a middleware runs. A tool call goes on when its caller leaves: MCP doesn't treat leaving as cancelling, and the handler's result goes nowhere. On a tool call, one connection carries many calls (an LLM loop's, for example), so ending it through `req.socket` doesn't refuse the call: return `{ next: false }` or answer as well. A middleware gets Express's own response on every surface, so every response method works. On a tool call nothing is sent. The answer becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and cookies and headers go nowhere. There, an answer that is no 4xx or 5xx, a redirect included, reads as a 403, and so does ending the connection through `res`. `res.on('finish')` fires when the call is done, with `res.statusCode` set to the status the call ended with. An error a middleware throws after it answered is logged and doesn't change the answer. If a response finishes later, such as `sendFile` or a stream, await it before you return, or the handler runs meanwhile.
 
 An Express middleware that decides before the handler runs, such as a rate limiter or a token check, works on every surface too. Wrap it in a promise that ends when it calls `next`:
 
