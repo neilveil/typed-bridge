@@ -26,6 +26,10 @@ const MAX_CLIENT_BYTES = 5120
 const epochNow = () => Math.floor(Date.now() / 1000)
 const hashOf = (id: string) => createHash('sha256').update(id).digest('base64url')
 
+// No ID the engine hands out holds NUL, and a store can fail on a key that does: Postgres text
+// can't hold one. A made-up ID holding it is unknown, not a store fault and a 500.
+const holdsNul = (id: string) => id.includes('\0')
+
 /**
  * The engine's storage adapter, built on an OAuthStore. One instance per model ('Client',
  * 'Grant', 'AccessToken', …).
@@ -61,6 +65,8 @@ export function storeAdapter(store: OAuthStore): new (model: string) => Adapter 
         // A spent code or refresh token is marked under its own key, so marking it never rewrites
         // the token itself. The engine answers a token returned as `consumed` by revoking its Grant.
         async find(id: string): Promise<AdapterPayload | undefined> {
+            if (holdsNul(id)) return undefined
+
             const payload = (await store.get(this.key(id))) as AdapterPayload | null
             if (!payload) return undefined
             if (!this.isCredential) return payload
@@ -72,6 +78,8 @@ export function storeAdapter(store: OAuthStore): new (model: string) => Adapter 
         }
 
         async findByUid(uid: string): Promise<AdapterPayload | undefined> {
+            if (holdsNul(uid)) return undefined
+
             const id = await store.get(storeKeys.sessionUid(uid))
             return typeof id === 'string' ? this.find(id) : undefined
         }

@@ -2290,6 +2290,61 @@ async function main() {
             assert(again.status === 200, `The sign-in was lost: ${JSON.stringify(again.body)}`)
         })
 
+        // Postgres text can't hold NUL, so the readme's store throws on such a key: before, anyone
+        // could get a 500 and a logged stack on every request by sending a made-up ID holding one
+        await test('an ID holding NUL is unknown, as on Postgres: no 500, and no fault logged', async () => {
+            const client = await register(app)
+            const answersFor = async (id: string) => {
+                const signInStart = authorizeUrl(app, { ...client, client_id: id })
+                const tokenForm = { grant_type: 'refresh_token', refresh_token: 'x', client_id: id }
+                const signInRedirect = `${app.issuer}/interaction/${encodeURIComponent(id)}`
+                const decision = { requestId: id, approve: true }
+                return {
+                    'sign-in start': (await fetch(signInStart, { redirect: 'manual' })).status,
+                    token: (await tokenRequest(app, tokenForm)).status,
+                    revocation: (await requestRevocation(app, id, 'x')).status,
+                    'sign-in redirect': (await fetch(signInRedirect, { redirect: 'manual' })).status,
+                    'oauth.request': (await bridgeCall(app, 'oauth.request', { requestId: id }, 'alice')).status,
+                    'oauth.decide': (await bridgeCall(app, 'oauth.decide', decision, 'alice')).status
+                }
+            }
+            const unknown = {
+                'sign-in start': 400,
+                token: 401,
+                revocation: 401,
+                'sign-in redirect': 404,
+                'oauth.request': 404,
+                'oauth.decide': 404
+            }
+
+            for (const id of ['an-unknown-id', 'a\0b', '\0']) {
+                const logged: string[] = []
+                app.store.failWhen = call => call.key.includes('\0')
+                const answers = await quietly(() => answersFor(id), logged)
+                app.store.failWhen = undefined
+
+                // The two entries log their 404 as a refusal, as for any unknown ID. A fault is the
+                // engine's or the bridge's error line, or the store's error anywhere.
+                const faults = logged.filter(line => /^(OAUTH|ERROR) \|/.test(line) || line.includes(STORE_ERROR))
+                assert(isDeepStrictEqual(answers, unknown), `${JSON.stringify(id)}: ${JSON.stringify(answers)}`)
+                assert(faults.length === 0, `${JSON.stringify(id)} logged: ${faults.join('\n').slice(0, 300)}`)
+            }
+        })
+
+        await test('find and findByUid answer an ID holding NUL without asking the store', async () => {
+            const store = testStore()
+            const answers = []
+            for (const model of ['Client', 'Interaction', 'Session', 'Grant', 'AccessToken', 'RefreshToken']) {
+                const adapter = new (storeAdapter(store))(model)
+                answers.push(await adapter.find('a\0b'), await adapter.findByUid('a\0b'))
+            }
+
+            const found = answers.filter(answer => answer !== undefined)
+            const keys = store.calls.map(call => call.key)
+            assert(found.length === 0, `Found: ${JSON.stringify(found)}`)
+            assert(keys.length === 0, `The store got: ${JSON.stringify(keys)}`)
+        })
+
         await test('DPoP is off: a token request with a DPoP proof gets a plain Bearer token', async () => {
             const client = await register(app)
             const tokens = await exchangeCode(app, client, await signIn(app, new Browser(), client, 'alice'), {
