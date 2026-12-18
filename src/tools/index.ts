@@ -312,7 +312,7 @@ function rootObjectOf(args: z.ZodType): ObjectSchema {
     // That would be the merged object below, which leaves out everything that isn't one.
     const { properties = {}, $defs }: JSONSchema = schemaToJSONSchema(z.object({ args }), 'input')
     const objectSchema = mergeObjects(objectVariantsOf(properties.args, $defs ?? {}), 'anyOf')
-    // `z.any()` and the like, which JSON Schema has no fields for: the entry does take arguments
+    // No object in it, such as `z.string()`: Zod refuses every call, but the entry does take arguments
     if (!objectSchema) return { type: 'object' }
 
     return withDefinitions(objectSchema, $defs)
@@ -331,10 +331,17 @@ function objectVariantsOf(schema: JSONSchema | undefined, $defs: Record<string, 
         return merged ? [merged] : []
     }
 
-    return (schema.anyOf ?? schema.oneOf ?? []).flatMap(variant => objectVariantsOf(variant, $defs))
+    const variants = schema.anyOf ?? schema.oneOf
+    if (variants) return variants.flatMap(variant => objectVariantsOf(variant, $defs))
+
+    // `z.any()`, `z.unknown()` and what JSON Schema can't describe are listed with no type, and take any object
+    return takesAnyValue(schema) ? [{ type: 'object' }] : []
 }
 
 const isObjectSchema = (schema: JSONSchema): schema is ObjectSchema => schema.type === 'object'
+
+const takesAnyValue = (schema: JSONSchema): boolean =>
+    !['type', 'not', 'enum', 'const'].some(keyword => Object.hasOwn(schema, keyword))
 
 // One object with the fields of them all. The parts of an intersection ('allOf') each require
 // their own fields; a union ('anyOf') requires only what every variant does.

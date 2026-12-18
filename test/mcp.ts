@@ -1275,6 +1275,25 @@ async function runSafetyAndSchemaTests() {
         }
     })
 
+    // A client that checks arguments, or a model API's strict mode, refused calls Zod takes: the variant that
+    // takes anything was dropped, and the strict one was listed alone, with its required field
+    await test('a union with a variant that takes anything is listed taking any object', () => {
+        const strict = z.strictObject({ id: z.string() })
+        const unions = { any: z.union([strict, z.any()]), unknown: z.union([strict, z.unknown()]) }
+
+        for (const [kind, args] of Object.entries(unions)) {
+            const listed = toToolInputSchema(args)
+            const validate = new AjvJsonSchemaValidator().getValidator(listed)
+            for (const value of [{ id: 'a' }, { other: 1 }, {}]) {
+                assert(args.safeParse(value).success, `${kind}: Zod refuses ${JSON.stringify(value)}`)
+                assert(
+                    validate(value).valid,
+                    `${kind}: ${JSON.stringify(value)} is refused by ${JSON.stringify(listed)}`
+                )
+            }
+        }
+    })
+
     // A closed object without fields tells the model to send nothing, and a client may drop what it does send
     await test('args that can be anything are listed as an open object, and no args as a closed one', () => {
         const open = { type: 'object', properties: {} }
