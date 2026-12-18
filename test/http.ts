@@ -34,7 +34,7 @@ let hasLeftGuardReturned = false
 let pipedRemovals = 0
 let pipedGuardsStarted = 0
 let pipedGuardsReturned = 0
-let pipedGuard: (req: express.Request) => Promise<unknown> = async () => {}
+let pipedGuard: (req: express.Request, res: express.Response) => Promise<unknown> = async () => {}
 
 const entries = {
     'log.notFound': defineEntry({
@@ -140,9 +140,9 @@ createMiddleware('left.*', async (_req, res) => {
     hasLeftGuardReturned = true
 })
 
-createMiddleware('piped.*', async req => {
+createMiddleware('piped.*', async (req, res) => {
     pipedGuardsStarted++
-    await pipedGuard(req)
+    await pipedGuard(req, res)
     pipedGuardsReturned++
 })
 
@@ -496,7 +496,7 @@ async function main() {
     // have no connection of their own yet, but they would go out on the one that is gone.
     await test('calls pipelined on a connection that is gone never reach the handler', async () => {
         const port = await portOf(server)
-        const ends: Record<string, { guard: (req: express.Request) => Promise<unknown>; callerLeaves: boolean }> = {
+        const ends: Record<string, { guard: typeof pipedGuard; callerLeaves: boolean }> = {
             // A guard that bans a caller after a lookup
             'a guard that runs req.socket.destroy() after an await': {
                 guard: async req => {
@@ -515,6 +515,15 @@ async function main() {
             'a caller that leaves while the guard runs': {
                 guard: req => once(req.socket, 'close'),
                 callerLeaves: true
+            },
+            // A guard that drops a caller by ending the response, on the queued calls while the first still
+            // holds the connection. Only the response itself shows that those are gone.
+            'a guard that runs res.destroy() on the queued calls first': {
+                guard: async (_req, res) => {
+                    if (res.socket) await until(() => pipedGuardsReturned === 2, 'the queued guards to return')
+                    res.destroy()
+                },
+                callerLeaves: false
             }
         }
 
