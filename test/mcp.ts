@@ -2648,25 +2648,61 @@ async function runResponseTests() {
         })
 
         // The caller already has its answer, so the log is the only place the fault shows up, and an
-        // attempt to answer once more would only hide it under a second stack
+        // attempt to answer once more would only hide it under a second stack. On a tool call the answer
+        // settles the call at once, so a fault after an await came too late for it, and went unlogged.
         await test('an error a middleware throws after it answered is logged, and causes no other', async () => {
-            useResponse = (_req, res) => {
-                res.status(401).send('No key')
-                throw new Error('connection refused by db-1')
+            const throwsAfterAnswer: Record<string, typeof useResponse> = {
+                'at once': (_req, res) => {
+                    res.status(401).send('No key')
+                    throw new Error('connection refused by db-1')
+                },
+                'after an await': async (_req, res) => {
+                    res.status(401).send('No key')
+                    await new Promise(resolve => setTimeout(resolve, 5))
+                    throw new Error('connection refused by db-1')
+                }
             }
-            for (const [surface, call] of Object.entries(callEverywhere)) {
-                const { result: status, logs } = await captureErrors(async () => {
-                    const status = await call()
-                    // Express logs what a handler throws after the caller has its answer
-                    await new Promise(resolve => setTimeout(resolve, 20))
-                    return status
-                })
-                assert(status === 401, `${surface}: got ${status}`)
-                const errors = logs.filter(line => /^(ERROR|TOOL) \|/.test(line) || line.includes('Error'))
-                assert(
-                    errors.length === 1 && errors[0].includes('connection refused by db-1'),
-                    `${surface}: logged ${JSON.stringify(logs)}`
-                )
+
+            // An app's own route that runs a tool call of its LLM loop with its request, and answers its status
+            const loopApp = express()
+            loopApp.post('/chat', async (req, res) => {
+                const outcome = await handleToolCall(
+                    responseBridge,
+                    responseEntries,
+                    { name: 'response_run', arguments: {} },
+                    { req }
+                ).catch((error: unknown) => error)
+                res.json({ status: outcome instanceof BridgeError ? outcome.status : 200 })
+            })
+            const loop = await listen(loopApp)
+            const surfaces = {
+                ...callEverywhere,
+                'LLM with req': async () => JSON.parse((await postRaw(`${loop.origin}/chat`, '{}')).text).status
+            }
+
+            try {
+                for (const [when, throwing] of Object.entries(throwsAfterAnswer))
+                    for (const [surface, call] of Object.entries(surfaces)) {
+                        useResponse = throwing
+                        responseRuns = 0
+                        const { result: status, logs } = await captureErrors(async () => {
+                            const status = await call()
+                            // Express logs what a handler throws after the caller has its answer
+                            await new Promise(resolve => setTimeout(resolve, 20))
+                            return status
+                        })
+
+                        const what = `${surface}, ${when}`
+                        assert(status === 401, `${what}: got ${status}`)
+                        assert(responseRuns === 0, `${what}: the handler ran ${responseRuns} times`)
+                        const errors = logs.filter(line => /^(ERROR|TOOL) \|/.test(line) || line.includes('Error'))
+                        assert(
+                            errors.length === 1 && errors[0].includes('connection refused by db-1'),
+                            `${what}: logged ${JSON.stringify(logs)}`
+                        )
+                    }
+            } finally {
+                loop.server.close()
             }
         })
 

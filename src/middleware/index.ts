@@ -212,8 +212,13 @@ export const runMiddlewaresForTool = async (
 
     try {
         // An answer counts as soon as it is out, as on HTTP. An Express middleware never calls
-        // `next` after it, so one wrapped in a promise would hold up the call forever.
-        const chain = runMiddlewares(name, req, res, caller.auth)
+        // `next` after it, so one wrapped in a promise would hold up the call forever. The answer
+        // can win the race before the chain settles, so a fault after it is logged here.
+        const chain = runMiddlewares(name, req, res, caller.auth).catch((error: unknown) => {
+            if (!res.headersSent) throw error
+            logFaultAfterAnswer(name, error)
+            return { blocked: true, context: undefined }
+        })
         const result = await Promise.race([chain, closed, failed])
 
         if (result && !result.blocked) return { context: result.context, finish }
@@ -223,13 +228,18 @@ export const runMiddlewaresForTool = async (
             throw error
         }
 
-        // As on HTTP, an answer stands whatever goes wrong after it. The caller never hears of this
-        // fault, so the log is the only place it shows up.
-        if (config.logs.error) console.error(`TOOL | ${name} ::`, error)
+        // A `req.next(error)` that came with the answer, which the chain never sees
+        logFaultAfterAnswer(name, error)
     }
 
     await finish(403)
     throw toDenial()
+}
+
+// As on HTTP, an answer stands whatever goes wrong after it. The caller never hears of the fault, so the
+// log is the only place it shows up.
+const logFaultAfterAnswer = (name: string, error: unknown): void => {
+    if (config.logs.error) console.error(`TOOL | ${name} ::`, error)
 }
 
 // The connection the answer would go out on is gone or closing, so nobody is left to take a result.
