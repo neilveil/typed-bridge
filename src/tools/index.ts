@@ -310,13 +310,42 @@ function rootObjectOf(args: z.ZodType): ObjectSchema {
 
     // Converted again as a field, because a recursive schema refers to itself as the root ('#').
     // That would be the merged object below, which leaves out everything that isn't one.
-    const { properties = {}, $defs }: JSONSchema = schemaToJSONSchema(z.object({ args }), 'input')
+    const { properties = {}, $defs }: JSONSchema = schemaToJSONSchema(z.object({ args }), 'input', markNoObject)
     const objectSchema = mergeObjects(objectVariantsOf(properties.args, $defs ?? {}), 'anyOf')
     // No object in it, such as `z.string()`: Zod refuses every call, but the entry does take arguments
     if (!objectSchema) return { type: 'object' }
 
-    return withDefinitions(objectSchema, $defs)
+    return withoutMarks(withDefinitions(objectSchema, $defs))
 }
+
+// Zod lists `z.any()` and `z.undefined()` alike, with no type, but only the first takes an object, and only
+// the Zod type tells them apart. So a type that takes none is marked while the root is merged, and unmarked after.
+const TAKES_NO_OBJECT = '~typedBridgeTakesNoObject'
+
+const NO_OBJECT_TYPES = new Set([
+    'undefined',
+    'void',
+    'literal',
+    'bigint',
+    'symbol',
+    'nan',
+    'map',
+    'set',
+    'function',
+    'promise'
+])
+
+function markNoObject({ zodSchema, jsonSchema }: SchemaNode): void {
+    if (Object.hasOwn(jsonSchema, 'type')) return
+
+    const { def, bag } = zodSchema._zod
+    // A JSON object is an instance of `Object` and nothing else
+    const isInstanceOfAnother = def.type === 'custom' && bag.Class !== undefined && bag.Class !== Object
+    if (NO_OBJECT_TYPES.has(def.type) || isInstanceOfAnother) jsonSchema[TAKES_NO_OBJECT] = true
+}
+
+const withoutMarks = <T extends JSONSchema>(schema: T): T =>
+    JSON.parse(JSON.stringify(schema, (key, value: unknown) => (key === TAKES_NO_OBJECT ? undefined : value)))
 
 // The object shapes a value of `schema` can take. Anything else in a union (a null, a string) can't
 // be a tool's arguments, so it is left out.
@@ -334,14 +363,14 @@ function objectVariantsOf(schema: JSONSchema | undefined, $defs: Record<string, 
     const variants = schema.anyOf ?? schema.oneOf
     if (variants) return variants.flatMap(variant => objectVariantsOf(variant, $defs))
 
-    // `z.any()`, `z.unknown()` and what JSON Schema can't describe are listed with no type, and take any object
+    // `z.any()`, `z.unknown()` and `z.custom()` are listed with no type, and take any object
     return takesAnyValue(schema) ? [{ type: 'object' }] : []
 }
 
 const isObjectSchema = (schema: JSONSchema): schema is ObjectSchema => schema.type === 'object'
 
 const takesAnyValue = (schema: JSONSchema): boolean =>
-    !['type', 'not', 'enum', 'const'].some(keyword => Object.hasOwn(schema, keyword))
+    ![TAKES_NO_OBJECT, 'type', 'not', 'enum', 'const'].some(keyword => Object.hasOwn(schema, keyword))
 
 // One object with the fields of them all. The parts of an intersection ('allOf') each require
 // their own fields; a union ('anyOf') requires only what every variant does.
