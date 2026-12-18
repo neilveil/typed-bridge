@@ -1576,9 +1576,10 @@ const BATCH_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32600,"message":"Batch r
 const PARSE_ERROR_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}'
 const TOO_LARGE_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Request body too large"},"id":null}'
 
-// An MCP request whose arguments are nested deeper than JSON.stringify can go
+// An MCP request whose arguments are nested deeper than JSON.stringify goes before Node 26. Node 26's goes as
+// deep as JSON.parse. The tool drops the unknown field and answers, so a call that is served logs nothing.
 const TOO_DEEP = '['.repeat(5000) + ']'.repeat(5000)
-const TOO_DEEP_CALL = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"db_fail","arguments":{"doc":${TOO_DEEP}}}}`
+const TOO_DEEP_CALL = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"post_save","arguments":{"doc":${TOO_DEEP}}}}`
 
 // What an app throws when a status comes from somewhere else: an upstream response, a config value. A
 // redirect among them would answer HTTP with a 302 that goes nowhere, and a model can't follow one.
@@ -2081,13 +2082,21 @@ async function runErrorTests() {
                 answer: `400 ${BATCH_ANSWER}`,
                 lines: []
             },
-            // The SDK writes the parsed body out again, and JSON.stringify can't go as deep as JSON.parse.
-            // Telling it apart first would mean writing out every body twice, so it stays a 500.
-            'MCP, a body nested too deep to write out': {
-                send: async () => String((await postRaw(`${origin}/bridge/mcp`, TOO_DEEP_CALL)).status),
-                answer: '500',
-                lines: ['MCP | REFUSED :: '],
-                holds: 'Maximum call stack size exceeded'
+            // The SDK writes the parsed body out again. Where this Node's JSON.stringify can't go as deep as its
+            // JSON.parse, that fails; telling it apart first would mean writing out every body twice, so it stays
+            // a 500. Where it can, the call is served.
+            'MCP, a body nested 5,000 deep': {
+                send: async () =>
+                    String(
+                        (
+                            await postRaw(`${origin}/bridge/mcp`, TOO_DEEP_CALL, {
+                                accept: 'application/json, text/event-stream'
+                            })
+                        ).status
+                    ),
+                ...(canWriteOut(TOO_DEEP)
+                    ? { answer: '200', lines: [] }
+                    : { answer: '500', lines: ['MCP | REFUSED :: '], holds: 'Maximum call stack size exceeded' })
             },
             // Only a JSON body is read before the SDK, which reads any other itself
             'MCP, an upload the client cuts off': {
@@ -4985,6 +4994,17 @@ async function listen(app: express.Express): Promise<{ server: Server; origin: s
     if (!address || typeof address === 'string') throw new Error('Expected an assigned TCP port')
 
     return { server, origin: `http://127.0.0.1:${address.port}` }
+}
+
+// Whether this Node's JSON.stringify writes out again what its JSON.parse read. V8 before Node 26 stops
+// thousands of levels short.
+function canWriteOut(json: string): boolean {
+    try {
+        JSON.stringify(JSON.parse(json))
+        return true
+    } catch {
+        return false
+    }
 }
 
 // A POST with the body as given, for bodies that are not valid JSON
