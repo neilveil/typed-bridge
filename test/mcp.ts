@@ -2335,6 +2335,25 @@ async function runErrorTests() {
             )
         })
 
+        // SDK 2.5.0 answered these with -32603 (Internal error) and the whole validation report
+        const invalidParams: Record<string, object> = {
+            'a tools/list cursor that is a number': { method: 'tools/list', params: { cursor: 5 } },
+            'a tools/call name that is a number': { method: 'tools/call', params: { name: 5 } },
+            'a tools/call with no params': { method: 'tools/call' }
+        }
+
+        await test("params that don't match the method's schema get -32602, and nothing is logged", async () => {
+            for (const [name, message] of Object.entries(invalidParams)) {
+                const { result, logs } = await captureErrors(() =>
+                    mcpPost(`${origin}/bridge/mcp`, { jsonrpc: '2.0', id: 1, ...message })
+                )
+
+                const code = result.body?.error?.code
+                assert(code === -32602, `${name}: got ${result.status} ${JSON.stringify(result.body).slice(0, 200)}`)
+                assert(!logs.length, `${name}: logged ${JSON.stringify(logs).slice(0, 300)}`)
+            }
+        })
+
         // A media type's case doesn't matter, and it may carry a charset. A proxy may pass the body on chunked,
         // with no length. Each is a JSON body, which a check on the Content-Type must still let through.
         await test('a message is served whatever the case and charset of its Content-Type, and sent chunked', async () => {
