@@ -10,6 +10,7 @@ import {
     createMcpHandler,
     Icon,
     Implementation,
+    isJsonContentType,
     ProtocolError,
     ProtocolErrorCode,
     Server,
@@ -167,8 +168,10 @@ export function mountMCPEndpoint(
 
         // Only a body a parser read as JSON reaches the SDK. One no parser read, the SDK would read itself, by its
         // own Content-Type rules, past the checks here; one read as a form or text, it refuses as a fault, with a
-        // stack in the log. This is the SDK's own 415.
-        if (req.body === undefined || !req.is('application/json'))
+        // stack in the log. This is the SDK's own 415. body-parser 1.x leaves `req.body` as {} where it reads
+        // nothing, which `req.is` tells apart. The SDK's own test refuses what body-parser still reads as JSON,
+        // a comma among the parameters.
+        if (req.body === undefined || !req.is('application/json') || !isJsonContentType(req.get('content-type')))
             return void res
                 .status(415)
                 .json(

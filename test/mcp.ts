@@ -2128,14 +2128,28 @@ async function runErrorTests() {
                 answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
                 lines: []
             },
+            // body-parser reads it as JSON, but the SDK takes no Content-Type with a comma after its ';', and
+            // refused it the same way
+            'MCP, a JSON body whose Content-Type has a comma among its parameters': {
+                send: () => postMessageAs(`${origin}/bridge/mcp`, 'application/json;,'),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
             "MCP, a text body that an app's own express.text reads ahead of mountMCP": {
-                send: () => postMessageToMCPBehind(express.text(), 'text/plain'),
+                send: () => sendToMCPBehind(express.text(), url => postMessageAs(url, 'text/plain')),
                 answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
                 lines: []
             },
             // body-parser 1.x, on Express 4, leaves `req.body` as {} where it reads nothing
             'MCP, a text body behind a parser that leaves an empty object': {
-                send: () => postMessageToMCPBehind(leaveEmptyBody, 'text/plain'),
+                send: () => sendToMCPBehind(leaveEmptyBody, url => postMessageAs(url, 'text/plain')),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
+            // body-parser reads no type that ends in a no-break space as JSON, so the {} was all that reached the
+            // SDK. The SDK trims the byte off, takes the type, and took the {} as the message.
+            'MCP, a batch whose Content-Type ends in a no-break space, behind a parser that leaves an empty object': {
+                send: () => sendToMCPBehind(leaveEmptyBody, sendBatchWithNoBreakSpace),
                 answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
                 lines: []
             },
@@ -2143,7 +2157,9 @@ async function runErrorTests() {
             // refuses the rest the same way
             "MCP, a +json body that an app's own express.json reads ahead of mountMCP": {
                 send: () =>
-                    postMessageToMCPBehind(express.json({ type: 'application/*+json' }), 'application/vnd.api+json'),
+                    sendToMCPBehind(express.json({ type: 'application/*+json' }), url =>
+                        postMessageAs(url, 'application/vnd.api+json')
+                    ),
                 answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
                 lines: []
             },
@@ -5261,12 +5277,16 @@ async function postMessageAs(url: string, contentType: string): Promise<string> 
     return `${status} ${text}`
 }
 
-// The same, to a mountMCP app that runs `beforeMCP` between express.json and the endpoint
-async function postMessageToMCPBehind(beforeMCP: express.RequestHandler, contentType: string): Promise<string> {
+// Sends `send` to a mountMCP app that runs `beforeMCP` between express.json and the endpoint, and resolves
+// with what it resolves with
+async function sendToMCPBehind(
+    beforeMCP: express.RequestHandler,
+    send: (url: string) => Promise<string>
+): Promise<string> {
     const { server, url } = await startMCPServer({}, errorEntries, beforeMCP)
 
     try {
-        return await postMessageAs(url, contentType)
+        return await send(url)
     } finally {
         server.close()
     }
