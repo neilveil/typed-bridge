@@ -773,8 +773,8 @@ export type ToolOutputLimitContext = {
 /**
  * Serialize a tool result and enforce `tbConfig.maxToolOutputChars`. Oversized results
  * throw (instead of truncating to invalid JSON) so the model gets a loud failure it can act
- * on rather than a silently shortened payload it cannot detect. Returns the serialized JSON
- * (callers may discard it; it's used only to measure).
+ * on rather than a silently shortened payload it cannot detect. Returns the serialized JSON,
+ * which is what MCP sends.
  */
 export function enforceToolOutputLimit(result: unknown, limitContext?: ToolOutputLimitContext): string {
     const serialized = JSON.stringify(result) ?? ''
@@ -857,7 +857,7 @@ async function toReturnedResult(
     name: string,
     result: unknown,
     res: z.ZodType | undefined,
-    { entry }: ToolUseOptions
+    { entry, surface }: ToolUseOptions
 ): Promise<unknown> {
     try {
         const data = res ? await parseResult(name, res, result) : result
@@ -866,6 +866,11 @@ async function toReturnedResult(
         // MCP reads `structuredContent` back from this text, and `res` checked the value, not the
         // text: a `toJSON` can write out something other than an object, or nothing at all
         if (res && !text.startsWith('{')) throw new Error(`The result of ${name} is not an object once written as JSON`)
+
+        // MCP writes the result out again to send it, where a `toJSON` or a getter that runs a second
+        // time can fail or write out more, so it gets the text that was checked. An app's own loop gets
+        // the handler's value, dates and all.
+        if (surface === 'mcp') return text ? JSON.parse(text) : undefined
 
         return data
     } catch (error: unknown) {

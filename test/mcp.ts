@@ -3893,6 +3893,16 @@ const write = async (result: unknown): Promise<any> => {
 
 const readOnly = { annotations: { readOnlyHint: true } }
 
+// A value that writes out as `first` once, and as `later()` every time after
+const changesOnSecondWrite = (first: unknown, later: () => unknown) => {
+    let timesWritten = 0
+    return { toJSON: () => (timesWritten++ ? later() : first) }
+}
+
+const failToWrite = () => {
+    throw new Error('Written out a second time')
+}
+
 const accountEntries = {
     'account.get': defineEntry({ ...readOnly, res: accountSchema, handler: async () => accountRow }),
     'account.large': defineEntry({ ...readOnly, res: accountSchema, handler: async () => largeRow }),
@@ -3942,6 +3952,20 @@ const accountEntries = {
     'save.unlisted': defineEntry({
         res: z.object({ id: brokenLazy }),
         handler: () => write(accountRow)
+    }),
+    // Writes whose result `res` passes through as it is, and which write out differently the second time
+    'save.throwsLater': defineEntry({
+        res: z.object({ id: z.any() }),
+        handler: () => write({ id: changesOnSecondWrite(1, failToWrite) })
+    }),
+    'save.growsLater': defineEntry({
+        res: z.object({ id: z.any() }),
+        handler: () => write({ id: changesOnSecondWrite(1, () => 'x'.repeat(config.maxToolOutputChars)) })
+    }),
+    // No outputSchema, so the result goes out as text alone
+    'save.textThrowsLater': defineEntry({
+        res: z.unknown(),
+        handler: () => write(changesOnSecondWrite({ id: 1 }, failToWrite))
     })
 }
 
@@ -4037,6 +4061,20 @@ async function runReturnedResultTests() {
             )
             assert(error instanceof BridgeError && error.message.startsWith(completed), `LLM: got ${String(error)}`)
             assert(error.cause instanceof TypeError, `LLM: expected the original error, got ${String(error.cause)}`)
+        })
+
+        // MCP wrote the result out again to send it. A `toJSON` that ran again failed a completed write
+        // without saying so, or sent 4 MB past the cap.
+        await test('a result is written out once on MCP, and what goes out is what was checked', async () => {
+            for (const name of ['save_throwsLater', 'save_growsLater', 'save_textThrowsLater']) {
+                writes = 0
+                for (const { isError, json, logs } of await callBothWays(name)) {
+                    assert(!isError, `${name}: got the error ${JSON.stringify(json)}`)
+                    assert(isDeepStrictEqual(json, { id: 1 }), `${name}: got ${JSON.stringify(json).slice(0, 200)}`)
+                    assert(logs.length === 0, `${name}: logged ${JSON.stringify(logs)}`)
+                }
+                assert(writes === 2, `${name}: expected one write per call, got ${writes} for 2`)
+            }
         })
 
         await test('a read-only entry over the cap may be called again', async () => {
