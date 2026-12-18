@@ -1139,7 +1139,7 @@ That leaves one dead end, by design: an entry with **no narrowing arguments**. T
 
 ### With the sign-in
 
-- **Limit requests to `/oauth/` at your proxy.** Registration is open to anyone, and a registered client (up to 5 KB) is kept for good, because some clients remember their ID and never register again. A limiter you add to the `app` that `createBridge` returns runs too late, and a caller that reaches the app's port directly skips the proxy's, so [close that port](#every-app). Token refreshes from hosted clients such as claude.ai and ChatGPT, or from one office, arrive from a few addresses, so give `/oauth/token` a looser limit of its own. If all your clients support CIMD, set `dcr: false` instead.
+- **Limit requests to `/oauth/` at your proxy.** Registration at `/oauth/reg` is open to anyone, and a registered client (up to 5 KB) is kept for good, because some clients remember their ID and never register again. Give it the strictest limit, or set `dcr: false` if all your clients support CIMD. A sign-in makes 4 requests under `/oauth/` from the user's browser, and people behind one office address share a limit, so size the rest of `/oauth/` for how many sign in at once. A limit hit after the user approves shows the proxy's error page, and the sign-in never finishes. Token refreshes from hosted clients such as claude.ai and ChatGPT, or from one office, arrive from a few addresses, so give `/oauth/token` a looser limit of its own. A limiter you add to the `app` that `createBridge` returns runs too late, and a caller that reaches the app's port directly skips the proxy's, so [close that port](#every-app).
 - **Allow outbound https** for `cimd`. When a client's document can't be downloaded, the client gets a temporary 503 and your log says `OAUTH | client metadata document fetch failed`.
 - **Share the store and the `secret`** between instances.
 - **Keep class names if you bundle.** A minifier that renames `oidc-provider`'s classes breaks every sign-in, so `mcpOAuth` refuses to start. Use `esbuild --keep-names` or terser's `keep_classnames`, or leave `oidc-provider` out of the bundle.
@@ -1149,7 +1149,8 @@ That leaves one dead end, by design: an entry with **no narrowing arguments**. T
 With nginx:
 
 ```nginx
-limit_req_zone $binary_remote_addr zone=oauth:10m rate=1r/s;
+limit_req_zone $binary_remote_addr zone=oauth_reg:10m rate=1r/s;
+limit_req_zone $binary_remote_addr zone=oauth:10m rate=5r/s;
 limit_req_zone $binary_remote_addr zone=oauth_token:10m rate=20r/s;
 limit_req_status 429;
 
@@ -1167,7 +1168,13 @@ server {
     }
 
     location /oauth/ {
-        limit_req zone=oauth burst=20 nodelay;
+        limit_req zone=oauth burst=50 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    # Case-insensitive and a prefix, because /oauth/REG and /oauth/reg/ register too
+    location ~* ^/oauth/reg {
+        limit_req zone=oauth_reg burst=20 nodelay;
         proxy_pass http://127.0.0.1:8080;
     }
 
