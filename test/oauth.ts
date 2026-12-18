@@ -2974,7 +2974,10 @@ async function main() {
         // logs again.
         await test('CIMD: a document that is not JSON leaves one log line, whatever it says', async () => {
             const client = { client_id: 'https://client.example.test/forged-log.json' } as Registered
-            const forged = () => new Response('\nERROR | 9 :: x', { headers: { 'content-type': 'application/json' } })
+            // Each of these starts a line for some reader of the log: a terminal, a log shipper or an editor. V8
+            // quotes a document this short in full.
+            const text = '\r\n\u2028\u2029ERROR | 9 :: x'
+            const forged = () => new Response(text, { headers: { 'content-type': 'application/json' } })
             served.set(client.client_id, forged)
 
             const routes: [string, () => Promise<unknown>][] = [
@@ -2986,7 +2989,7 @@ async function main() {
             for (const [route, send] of routes) {
                 const logged: string[] = []
                 await quietly(send, logged)
-                const lines = logged.join('\n').split('\n')
+                const lines = logged.join('\n').split(/[\p{Cc}\u2028\u2029]/u)
                 const isReason = lines[0].includes('document fetch failed') && lines[0].includes('is not valid JSON')
                 if (lines.length !== 1 || !isReason) wrong.push(`${route}: ${JSON.stringify(logged)}`)
             }
