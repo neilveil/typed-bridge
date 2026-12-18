@@ -7,7 +7,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { builtinModules } from 'node:module'
 import { dirname, join } from 'node:path'
 import { buildSync } from 'esbuild'
@@ -110,6 +110,15 @@ async function main() {
     await test("the published types need no @types package except express's", () => {
         const untyped = [...importsOfPublishedTypes()].filter(name => name !== 'express' && !hasOwnTypes(name))
         assert(!untyped.length, `Imports untyped packages: ${untyped.join(', ')}`)
+    })
+
+    // Each one downloads with every install of the package. quickjs-emscripten, 8.4 MB, stayed on after the
+    // code that loaded it was gone.
+    await test('every dependency is loaded by the published code', () => {
+        const manifest = JSON.parse(readFileSync(join(PACKAGE, 'package.json'), 'utf8'))
+        const loaded = packagesLoadedBy(join(PACKAGE, 'dist'))
+        const unused = Object.keys(manifest.dependencies ?? {}).filter(name => !loaded.has(name))
+        assert(!unused.length, `Nothing loads ${unused.join(', ')}`)
     })
 
     console.log('\n--- Imports ---\n')
@@ -277,6 +286,26 @@ function importsOfPublishedTypes(): Set<string> {
 
             const target = join(dirname(file), specifier)
             queue.push([`${target}.d.ts`, join(target, 'index.d.ts')].find(existsSync) ?? `${target}.d.ts`)
+        }
+    }
+
+    return packages
+}
+
+// Every package the JavaScript in a folder loads, by `require`, `require.resolve` or `import()`
+function packagesLoadedBy(folder: string): Set<string> {
+    const packages = new Set<string>()
+
+    for (const file of readdirSync(folder, { recursive: true, encoding: 'utf8' })) {
+        if (!file.endsWith('.js')) continue
+
+        const source = readFileSync(join(folder, file), 'utf8')
+        for (const [, specifier] of source.matchAll(/\b(?:require(?:\.resolve)?|import)\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+            if (specifier.startsWith('.')) continue
+
+            // '@scope/name/sub' and 'name/sub' are installed as '@scope/name' and 'name'
+            const parts = specifier.split('/')
+            packages.add(parts.slice(0, specifier.startsWith('@') ? 2 : 1).join('/'))
         }
     }
 
