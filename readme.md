@@ -450,7 +450,7 @@ type OAuthStore = {
 
 - **A key stays for exactly its TTL,** or for good without one. Past its TTL it must read as absent. A store that evicts keys early breaks sign-ins.
 - **`get` must see every write that has finished,** so run all four functions on the primary. A read replica that lags even 20 ms fails every sign-in.
-- **A finished write must survive a restart and a failover.** Turn on Redis persistence (AOF), and write to MongoDB with `w: "majority"`: a primary-secondary-arbiter set defaults to `w: 1`. A store that restarts empty signs every user out and forgets every registered client. A Redis failover, or a MongoDB failover with `w: 1`, signs out whoever refreshed in its last moments. Neither is logged.
+- **A finished write must survive a restart and a failover.** Turn on Redis persistence (AOF). On MongoDB, use a replica set with no arbiter, such as three data-bearing members, where writes default to `w: "majority"`. A primary-secondary-arbiter set can't keep this. With its default `w: 1`, a failover loses the last writes. With `w: "majority"`, every sign-in and refresh waits for as long as the secondary is down, and once those writes hold all the driver's connections, every tool call waits too. MongoDB advises against `w: "majority"` on such a set. A store that restarts empty signs every user out and forgets every registered client. A Redis failover, or a MongoDB failover with `w: 1`, signs out whoever refreshed in its last moments. Neither is logged.
 - **`setIfAbsent` must be atomic** and return `true` only for the first writer: it is what stops two racing requests from both using one code, or both answering one sign-in.
 
 `memoryStore()` from `typed-bridge/oauth` works for tests and a single instance, and loses everything on restart.
