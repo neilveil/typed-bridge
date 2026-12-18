@@ -2325,18 +2325,31 @@ async function runErrorTests() {
         }
     })
 
-    // An account label's URL is a route of its own, below the endpoint's, so it reads its own body too
-    await test("mountMCP on an app with no body parser refuses a batch at an account label's URL", async () => {
+    // With auth, the endpoint's URL and an account label's are routes of their own, so each reads its own body.
+    // The readme's own app mounts this way, before any body parser.
+    await test("mountMCP with auth on an app with no body parser reads the body at its URL and a label's", async () => {
         const app = express()
         mountMCP(app, errorBridge, errorEntries, { auth: stubAuth() })
         const { server: bareServer, origin: bareOrigin } = await listen(app)
+        const withToken = { accept: 'application/json, text/event-stream', authorization: 'Bearer hdb_static' }
 
         try {
-            const { status, text } = await postRaw(`${bareOrigin}/mcp/work`, JSON.stringify(LIST_BATCH), {
-                accept: 'application/json, text/event-stream',
-                authorization: 'Bearer hdb_static'
-            })
-            assert(status === 400 && text === BATCH_ANSWER, `Got ${status} ${text.slice(0, 200)}`)
+            for (const url of [`${bareOrigin}/mcp`, `${bareOrigin}/mcp/work`]) {
+                const batch = await postRaw(url, JSON.stringify(LIST_BATCH), withToken)
+                assert(
+                    batch.status === 400 && batch.text === BATCH_ANSWER,
+                    `A batch to ${url}: got ${batch.status} ${batch.text.slice(0, 200)}`
+                )
+
+                const single = await mcpPost(url, LIST_BATCH[0], withToken)
+                assert(!!single.body?.result?.tools?.length, `One request to ${url}: got ${single.status}`)
+
+                const unread = await sendBatchWithNoBreakSpace(url, { authorization: withToken.authorization })
+                assert(
+                    unread === `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                    `A batch with a no-break space to ${url}: got ${unread.slice(0, 200)}`
+                )
+            }
         } finally {
             bareServer.close()
         }
