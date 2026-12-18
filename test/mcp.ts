@@ -184,6 +184,38 @@ async function main() {
         )
     })
 
+    // The OpenAI and Anthropic APIs answer a field they don't know with a 400, so the whole request fails.
+    // `includeResponse` added one to each tool.
+    await test('the openai and anthropic formats carry only the keys their APIs document', async () => {
+        const hasOnly = (value: object, keys: string[]) => Object.keys(value).every(key => keys.includes(key))
+
+        const openai = getTools(entries, { format: 'openai' }) as { function: object }[]
+        for (const tool of openai) {
+            assert(hasOnly(tool, ['type', 'function']), `openai: ${Object.keys(tool).join(', ')}`)
+            const { function: definition } = tool
+            assert(
+                hasOnly(definition, ['name', 'description', 'parameters']),
+                `openai function: ${Object.keys(definition).join(', ')}`
+            )
+        }
+
+        const anthropic = getTools(entries, { format: 'anthropic' }) as object[]
+        for (const tool of anthropic)
+            assert(hasOnly(tool, ['name', 'description', 'input_schema']), `anthropic: ${Object.keys(tool).join(', ')}`)
+
+        for (const format of ['openai', 'anthropic'] as const)
+            await expectReject(
+                async () => getTools(entries, { format, includeResponse: true }),
+                "includeResponse is only for format 'json-schema'"
+            )
+
+        const described = getTools(entries, { format: 'json-schema', includeResponse: true }) as { response?: object }[]
+        assert(
+            described.every(tool => !!tool.response),
+            'json-schema lost the response schema'
+        )
+    })
+
     // --- getTools: attach_all + surface visibility ---
 
     await test('attach_all (llm surface) attaches every entry as a tool', () => {

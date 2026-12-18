@@ -87,6 +87,7 @@ export const toolNotFound = (name: string): ToolNotFoundError => new ToolNotFoun
 
 export interface ToLLMToolsOptions {
     format?: LLMToolFormat
+    // Adds each entry's response schema as `response`. Only for format 'json-schema'
     includeResponse?: boolean
     surface?: ToolSurface
 }
@@ -95,6 +96,7 @@ export interface GetToolsOptions {
     toolMode?: ToolMode
     format?: LLMToolFormat
     surface?: ToolSurface
+    // Adds each entry's response schema as `response`. Only for format 'json-schema'
     includeResponse?: boolean
 }
 
@@ -546,6 +548,10 @@ export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) 
     if (!isLLMToolFormat(format))
         throw new Error(`Invalid LLM tool format: ${format}. Expected one of ${LLM_TOOL_FORMATS.join(', ')}`)
 
+    // The OpenAI and Anthropic tool formats have no field for it, and both APIs refuse the whole
+    // request over a field they don't know
+    if (includeResponse && format !== 'json-schema') throw new Error("includeResponse is only for format 'json-schema'")
+
     const tools: unknown[] = []
 
     for (const [key, entry] of Object.entries(entries)) {
@@ -560,19 +566,11 @@ export function toLLMTools(entries: BridgeEntries, options?: ToLLMToolsOptions) 
 
         switch (format) {
             case 'openai':
-                tools.push({
-                    type: 'function',
-                    function: { name, description, parameters, ...(response ? { response } : {}) }
-                })
+                tools.push({ type: 'function', function: { name, description, parameters } })
                 break
 
             case 'anthropic':
-                tools.push({
-                    name,
-                    description,
-                    input_schema: parameters,
-                    ...(response ? { output_schema: response } : {})
-                })
+                tools.push({ name, description, input_schema: parameters })
                 break
 
             case 'json-schema':
