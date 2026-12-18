@@ -147,10 +147,9 @@ export function mountMCPEndpoint(
         // Otherwise a 2026-07-28 call sends nothing until it is done, and clients and proxies give up
         // after 60 seconds. An event stream gets a keepalive every 15.
         responseMode: 'sse',
-        maxRequestBodySize: maxBodyBytes,
         onerror
     })
-    const nodeHandler = toNodeHandler(handler, { maxRequestBodySize: maxBodyBytes, onerror })
+    const nodeHandler = toNodeHandler(handler, { onerror })
 
     // The SDK only ever gets a body the app's parser or the endpoint's own already read, as parsed, so it never
     // reads the request itself. The handler ignores Express's `next`.

@@ -2293,10 +2293,9 @@ async function runErrorTests() {
         // A check on the size of initialize would refuse a real client that sends its icon inline
         await test('an initialize whose client icon is a 100 KB data: URI is served', async () => {
             const icon = { src: `data:image/png;base64,${'A'.repeat(100_000)}`, mimeType: 'image/png' }
-            const clientInfo = { ...INITIALIZE.params.clientInfo, icons: [icon] }
             const response = await mcpPost(`${origin}/bridge/mcp`, {
                 ...INITIALIZE,
-                params: { ...INITIALIZE.params, clientInfo }
+                params: { ...INITIALIZE.params, clientInfo: { ...clientInfo, icons: [icon] } }
             })
 
             assert(
