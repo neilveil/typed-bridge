@@ -457,10 +457,10 @@ type OAuthStore = {
 
 Access tokens, refresh tokens and codes reach the store only as SHA-256 hashes, so a copy of it holds no working token.
 
-With Postgres, one table holds it all. Add it as a migration:
+With Postgres, one table holds it all. Add it as a migration, with `value` as `json`: `jsonb` refuses a string that holds NUL, which any caller can send in a sign-in, and that request then fails with a 500.
 
 ```sql
-create table oauth_store (key text primary key, value jsonb not null, expires_at timestamptz);
+create table oauth_store (key text primary key, value json not null, expires_at timestamptz);
 ```
 
 `bridge/oauth-store.ts`, with the `pg` driver (`npm i pg` and `npm i -D @types/pg`):
@@ -501,7 +501,7 @@ export const postgresStore = (pool: Pool): OAuthStore => ({
 })
 ```
 
-With an ORM, add the table as a model and run the same four queries through its raw SQL call. Don't build `setIfAbsent` from a read and then a write: two requests can both read before either writes.
+With an ORM, add the table as a model, with `value` as `json`, and run the same four queries through its raw SQL call. Don't build `setIfAbsent` from a read and then a write: two requests can both read before either writes.
 
 With MongoDB, store `{ _id: key, value, expiresAt }` and let the unique `_id` decide who wrote first. A TTL index (`{ expiresAt: 1 }, { expireAfterSeconds: 0 }`) removes old documents, but it runs only once a minute, so `get` must still check `expiresAt`:
 
