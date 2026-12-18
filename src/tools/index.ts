@@ -338,10 +338,18 @@ const NO_OBJECT_TYPES = new Set([
 function markNoObject({ zodSchema, jsonSchema }: SchemaNode): void {
     if (Object.hasOwn(jsonSchema, 'type')) return
 
-    const { def, bag } = zodSchema._zod
+    const { type } = zodSchema._zod.def
+    const Class = classOf(zodSchema)
     // A JSON object is an instance of `Object` and nothing else
-    const isInstanceOfAnother = def.type === 'custom' && bag.Class !== undefined && bag.Class !== Object
-    if (NO_OBJECT_TYPES.has(def.type) || isInstanceOfAnother) jsonSchema[TAKES_NO_OBJECT] = true
+    const isInstanceOfAnother = type === 'custom' && Class !== undefined && Class !== Object
+    if (NO_OBJECT_TYPES.has(type) || isInstanceOfAnother) jsonSchema[TAKES_NO_OBJECT] = true
+}
+
+// The class given to `z.instanceof()`. `.describe()`, `.meta()` and `.refine()` copy a schema without it,
+// and keep the schema they copied as its `parent`.
+function classOf(schema: z.core.$ZodType): unknown {
+    const { bag, parent } = schema._zod
+    return bag.Class ?? (parent && classOf(parent))
 }
 
 const withoutMarks = <T extends JSONSchema>(schema: T): T =>

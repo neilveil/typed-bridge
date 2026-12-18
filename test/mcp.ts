@@ -1282,7 +1282,8 @@ async function runSafetyAndSchemaTests() {
         const unions = {
             any: z.union([strict, z.any()]),
             unknown: z.union([strict, z.unknown()]),
-            custom: z.union([strict, z.custom()])
+            custom: z.union([strict, z.custom()]),
+            'instanceof Object described': z.union([strict, z.instanceof(Object).describe('any object')])
         }
 
         for (const [kind, args] of Object.entries(unions)) {
@@ -1313,6 +1314,12 @@ async function runSafetyAndSchemaTests() {
             map: z.map(z.string(), z.string()),
             set: z.set(z.string()),
             'instanceof Date': z.instanceof(Date),
+            // `.describe()`, `.meta()` and `.refine()` copy a schema without the class `z.instanceof()` was given
+            'instanceof Date described': z.instanceof(Date).describe('when'),
+            'instanceof Date with meta': z.instanceof(Date).meta({ description: 'when' }),
+            'instanceof Date refined': z.instanceof(Date).refine(date => !isNaN(date.getTime())),
+            'instanceof Date described, then optional': z.instanceof(Date).describe('when').optional(),
+            'instanceof Buffer with meta': z.instanceof(Buffer).meta({ title: 'file' }),
             function: z.function(),
             promise: z.promise(z.any())
         }
