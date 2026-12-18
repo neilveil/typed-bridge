@@ -2781,6 +2781,11 @@ async function runResponseTests() {
                     res.status(401).send('No key')
                     await new Promise(resolve => setTimeout(resolve, 5))
                     throw new Error('connection refused by db-1')
+                },
+                // Where Express hands on an error. On a tool call the chain never sees it.
+                'through req.next': (req, res) => {
+                    res.status(401).send('No key')
+                    req.next?.(new Error('connection refused by db-1'))
                 }
             }
 
@@ -2822,7 +2827,20 @@ async function runResponseTests() {
                             `${what}: logged ${JSON.stringify(logs)}`
                         )
                     }
+
+                // The app turns this log off with the others. Over HTTP it is Express's own.
+                config.logs.error = false
+                for (const [when, throwing] of Object.entries(throwsAfterAnswer))
+                    for (const surface of ['MCP', 'LLM', 'LLM with req'] as const) {
+                        useResponse = throwing
+                        const { logs } = await captureErrors(async () => {
+                            await surfaces[surface]()
+                            await new Promise(resolve => setTimeout(resolve, 20))
+                        })
+                        assert(!logs.length, `${surface}, ${when}, with logs.error off: logged ${JSON.stringify(logs)}`)
+                    }
             } finally {
+                config.logs.error = true
                 loop.server.close()
             }
         })
