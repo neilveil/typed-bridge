@@ -1198,12 +1198,14 @@ server {
 | --- | --- |
 | **`toolMode` defaults to `attach_all`**, on MCP and in `getTools`. `handleToolCall` takes a `toolMode` option too, default `attach_all`, and refuses `tool_search`, `tool_describe` and `tool_use` in that mode | Set `mcp: { toolMode: 'on_demand' }` to keep the 4.x MCP list. A loop that uses `on_demand` passes it to both `getTools` and `handleToolCall`. The top-level `toolMode` option of `createBridge` still works |
 | **Tool names use underscores** on MCP and LLM tools: any character other than `a-z`, `A-Z`, `0-9`, `_` and `-` becomes `_`, so `user.fetch` is `user_fetch` | Update prompts, allowlists and evals that name tools. HTTP routes and middleware patterns keep the entry key, and `handleToolCall` accepts both forms |
-| **`tool_script` is removed**, with `tbConfig.script`. It ran the model's code on your server's own thread, so one caller who kept sending scripts held up every other request. A call to it is now an unknown tool, and a result over `maxToolOutputChars` no longer points the model at it | Delete your `tbConfig.script` settings. Give data-heavy entries arguments that narrow what they return |
+| **`tool_script` is removed**, with `tbConfig.script`. It ran the model's code on your server's own thread, so one caller who kept sending scripts held up every other request. A call to it is now an unknown tool, and a result over `maxToolOutputChars` no longer points the model at it | Delete your `tbConfig.script` settings. A leftover line such as `tbConfig.script.enabled = false` throws a `TypeError` at startup (a type error under `tsc`). Give data-heavy entries arguments that narrow what they return |
 | **MCP results are parsed with `res`** when it is a `z.object`. Undeclared keys are stripped, and a result that doesn't match becomes a tool error. The tool gets an `outputSchema`, and its result comes as `structuredContent` next to the text | Make `res` match what the handler returns |
 | **Listed input schemas describe what the caller sends.** A field with a default is no longer required, `additionalProperties: false` is gone, and a union lists its fields instead of none | Update tests and snapshots of the schemas |
 | **An unknown or hidden MCP tool is a JSON-RPC error** (`-32602`), which clients throw. It was a result with `isError` | Update code that reads it |
 | **MCP tool errors carry the status**: `{ "error": "...", "status": 401 }`, was `{ "error": "..." }` | Update anything that parses them |
 | **`handleToolCall` throws a filtered error**, with the original on `error.cause` | Log `error.cause` |
+
+A connected client keeps the tool list it fetched until it reconnects. During a rolling upgrade, a client that listed tools on a 5.0 instance gets "Tool not found" from a 4.x one, so move MCP traffic over at once (blue-green) or expect failed calls until the rollout ends. If you let `toolMode` change to `attach_all`, a client that listed `tool_search` before the upgrade gets `-32602` until it reconnects.
 
 **Middleware and errors**
 
