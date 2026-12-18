@@ -3853,6 +3853,11 @@ const accountEntries = {
     'save.large': defineEntry({ args: z.object({}), res: z.any(), handler: () => write(largeRow) }),
     'save.mismatch': defineEntry({ res: accountSchema, handler: () => write({ id: 'one' }) }),
     'save.bigint': defineEntry({ res: z.any(), handler: () => write({ id: 1n }) }),
+    // `res` accepts it, but its `toJSON` writes it out as nothing, where an outputSchema promises an object
+    'save.unwritten': defineEntry({
+        res: z.object({ toJSON: z.any() }),
+        handler: () => write({ toJSON: () => undefined })
+    }),
     'save.check': defineEntry({ res: accountSchema.refine(refuseToRun), handler: () => write(accountRow) }),
     'save.unlisted': defineEntry({
         res: z.object({ id: brokenLazy }),
@@ -3932,6 +3937,7 @@ async function runReturnedResultTests() {
                 ['save_large', 400, 'Result too large'],
                 ['save_mismatch', 500, 'Result did not match the declared schema'],
                 ['save_bigint', 500, 'Internal server error'],
+                ['save_unwritten', 500, 'Internal server error'],
                 ['save_check', 500, 'Internal server error']
             ]
 

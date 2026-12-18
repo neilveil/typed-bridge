@@ -861,7 +861,11 @@ async function toReturnedResult(
 ): Promise<unknown> {
     try {
         const data = res ? await parseResult(name, res, result) : result
-        enforceToolOutputLimit(data, { entry })
+        const text = enforceToolOutputLimit(data, { entry })
+
+        // MCP reads `structuredContent` back from this text, and `res` checked the value, not the
+        // text: a `toJSON` can write out something other than an object, or nothing at all
+        if (res && !text.startsWith('{')) throw new Error(`The result of ${name} is not an object once written as JSON`)
 
         return data
     } catch (error: unknown) {

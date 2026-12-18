@@ -372,8 +372,9 @@ const directOutputSchema = (entries: BridgeEntries, name: string): Tool['outputS
     isMetaToolName(name) ? undefined : toToolOutputSchema(visibleEntry(entries, name, 'mcp').entry.res)
 
 // A result with an outputSchema goes out as `structuredContent`, and as the same JSON in text
-// for clients that read only text. handleToolCall has already stripped it to what `res` declares.
-// The SDK projects it to whatever the negotiated protocol version expects.
+// for clients that read only text. handleToolCall has already stripped it to what `res` declares,
+// and checked that it writes out as an object. The SDK projects it to whatever the negotiated
+// protocol version expects.
 function toCallToolResult(server: Server, outputSchema: Tool['outputSchema'], result: unknown): CallToolResult {
     const text = JSON.stringify(result) ?? ''
     const content: CallToolResult['content'] = [{ type: 'text', text }]
