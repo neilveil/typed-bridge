@@ -2122,6 +2122,23 @@ async function runErrorTests() {
                 answer: '415',
                 lines: []
             },
+            // A parser read these, but not as JSON. The SDK answered its own 415 as a fault, with its stack.
+            'MCP, a form body, which createBridge reads': {
+                send: () => postMessageAs(`${origin}/bridge/mcp`, 'application/x-www-form-urlencoded'),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
+            "MCP, a text body that an app's own express.text reads ahead of mountMCP": {
+                send: () => postMessageToMCPBehind(express.text(), 'text/plain'),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
+            // body-parser 1.x, on Express 4, leaves `req.body` as {} where it reads nothing
+            'MCP, a text body behind a parser that leaves an empty object': {
+                send: () => postMessageToMCPBehind(leaveEmptyBody, 'text/plain'),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
             'MCP, a key in the tool arguments': {
                 send: async () => (await callMCP('bulk.byName', { [FORGED]: 'x' })).error,
                 answer: `${FORGED}: Invalid input: expected array, received string`,
@@ -5185,6 +5202,33 @@ async function sendBatchWithNoBreakSpace(url: string, extraHeaders: Record<strin
         ...extraHeaders
     })
     return `${status} ${text}`
+}
+
+// One tools/list sent as `contentType`, as a client that names the wrong type would, and the status and body
+// it is answered with
+async function postMessageAs(url: string, contentType: string): Promise<string> {
+    const { status, text } = await postRaw(url, JSON.stringify(LIST_BATCH[0]), {
+        'content-type': contentType,
+        accept: 'application/json, text/event-stream'
+    })
+    return `${status} ${text}`
+}
+
+// The same, to a mountMCP app that runs `beforeMCP` between express.json and the endpoint
+async function postMessageToMCPBehind(beforeMCP: express.RequestHandler, contentType: string): Promise<string> {
+    const { server, url } = await startMCPServer({}, errorEntries, beforeMCP)
+
+    try {
+        return await postMessageAs(url, contentType)
+    } finally {
+        server.close()
+    }
+}
+
+// What body-parser 1.x does with a body of a type it doesn't read
+function leaveEmptyBody(req: express.Request, _res: express.Response, next: express.NextFunction): void {
+    req.body ??= {}
+    next()
 }
 
 // Sends a request the way `fetch` won't, with a Host of its own, a method such as TRACE or a header byte

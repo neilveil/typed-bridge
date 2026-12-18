@@ -151,8 +151,8 @@ export function mountMCPEndpoint(
     })
     const nodeHandler = toNodeHandler(handler, { onerror })
 
-    // The SDK only ever gets a body the app's parser or the endpoint's own already read, as parsed, so it never
-    // reads the request itself. The handler ignores Express's `next`.
+    // The SDK only ever gets a JSON body the app's parser or the endpoint's own already read, as parsed, so it
+    // never reads the request itself. The handler ignores Express's `next`.
     const serve = (req: Request, res: Response) => {
         if (!isRequestableHost(req))
             return void res.status(400).json(jsonRpcError(INVALID_REQUEST, 'Invalid Host header'))
@@ -165,9 +165,10 @@ export function mountMCPEndpoint(
                 .set('Allow', 'POST')
                 .json(jsonRpcError(METHOD_NOT_ALLOWED, 'Method not allowed.'))
 
-        // A body no parser read would be read by the SDK, by its own Content-Type rules, past the checks here.
-        // This is the SDK's own 415.
-        if (req.body === undefined)
+        // Only a body a parser read as JSON reaches the SDK. One no parser read, the SDK would read itself, by its
+        // own Content-Type rules, past the checks here; one read as a form or text, it refuses as a fault, with a
+        // stack in the log. This is the SDK's own 415.
+        if (req.body === undefined || !req.is('application/json'))
             return void res
                 .status(415)
                 .json(
