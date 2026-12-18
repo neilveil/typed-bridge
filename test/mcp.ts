@@ -31,6 +31,7 @@ import { BridgeError } from '../src/error'
 import { MCPOptions, mountMCP } from '../src/mcp'
 import { MCPAuth } from '../src/mcp/auth'
 import { createMiddleware } from '../src/middleware'
+import { mcpOAuth, memoryStore } from '../src/oauth'
 import {
     defineBridge,
     defineEntry,
@@ -2211,6 +2212,46 @@ async function runErrorTests() {
             assert(batch.status === 400 && batch.text === BATCH_ANSWER, `A batch: got ${batch.status} ${batch.text}`)
         } finally {
             rootServer.close()
+        }
+    })
+
+    // The router decodes a route's parameters before any of its handlers run. A bad escape failed there, as
+    // Express's HTML error page with a stack, in the page and in the log.
+    await test('a bad escape in a route parameter is a JSON 400, and nothing is logged', async () => {
+        const oauth = mcpOAuth({
+            publicUrl: PUBLIC_URL,
+            secret: 'x'.repeat(40),
+            loginUrl: 'https://app.example.test/login',
+            subject: context => context.userId,
+            store: memoryStore()
+        })
+        const { server: signInServer, origin: signInOrigin } = await startBridgeServer(errorBridge, errorEntries, {
+            auth: oauth
+        })
+        const badEscape = '%E0%A4'
+        const routes: [string, string][] = [
+            ['POST', `/bridge/mcp/${badEscape}`],
+            ['GET', `/.well-known/oauth-protected-resource/bridge/mcp/${badEscape}`],
+            ['GET', `/oauth/interaction/${badEscape}`],
+            ['GET', `/oauth/interaction/${badEscape}/complete`]
+        ]
+
+        try {
+            for (const [method, path] of routes) {
+                const { result: response, logs } = await captureErrors(() =>
+                    sendRequest(`${signInOrigin}${path}`, method, method === 'POST' ? JSON.stringify(INITIALIZE) : '', {
+                        'content-type': 'application/json'
+                    })
+                )
+                const answer = `${response.status} ${response.text}`
+                assert(
+                    answer === '400 {"error":"Can not parse request!"}',
+                    `${method} ${path}: got ${answer.slice(0, 200)}`
+                )
+                assert(!logs.length, `${method} ${path}: logged ${JSON.stringify(logs).slice(0, 300)}`)
+            }
+        } finally {
+            signInServer.close()
         }
     })
 }

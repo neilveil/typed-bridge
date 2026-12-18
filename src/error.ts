@@ -180,12 +180,16 @@ const BODY_ERROR_TYPE = /^(entity|charset|encoding|request|parameters|querystrin
 /**
  * The status of a body-parser failure the caller can fix, or `null` for any other error:
  * malformed JSON or broken compression (400), an oversized body (413), an unsupported charset or
- * encoding (415). An error the app's own middleware raised is not about the body, even with a
- * 4xx status.
+ * encoding (415). The router's bad escape in a route parameter is a 400 too. An error the app's own
+ * middleware raised is not about the body, even with a 4xx status.
  */
 export const bodyErrorStatus = (error: unknown): number | null => {
     const status = statusOf(error)
     if (!status || status >= 500) return null
+
+    // The router's own, for a bad escape in a route parameter such as '/oauth/interaction/%E0%A4'. It is
+    // raised before any handler of the route runs, so only an error handler can answer it.
+    if (error instanceof URIError && status === 400) return 400
 
     const { type, errno } = error as { type?: unknown; errno?: unknown }
 
