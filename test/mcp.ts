@@ -219,6 +219,17 @@ async function main() {
         assert(!mcpHit.some(r => r.name === 'user_remove'), 'user_remove must NOT be searchable on mcp surface')
     })
 
+    // Each token is matched against every tool, and no middleware runs on discovery, so a query of many
+    // distinct tokens held the event loop for over a second on an app with a few hundred tools
+    await test('toolSearch reads the first 32 distinct tokens of a query', () => {
+        const unmatched = Array.from({ length: 32 }, (_, index) => `zz${index}`)
+        const finds = (query: string) => toolSearch(entries, query).some(tool => tool.name === 'user_fetch')
+
+        assert(!finds(`${unmatched.join(' ')} user`), 'A 33rd token was read')
+        assert(finds(`${unmatched.slice(1).join(' ')} user`), 'The 32nd token was not read')
+        assert(finds(`${'zz0 '.repeat(40)} user`), 'A repeated token was counted more than once')
+    })
+
     // --- handleToolCall: on_demand (meta) dispatch ---
 
     await test('on_demand: tool_search → tool_use executes the entry', async () => {

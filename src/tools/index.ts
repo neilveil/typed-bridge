@@ -704,6 +704,9 @@ function formatMetaTools(tools: MetaToolDef[], format: LLMToolFormat): unknown[]
     }
 }
 
+// More than any real search needs, and few enough that a query costs little however many tools there are
+const MAX_QUERY_TOKENS = 32
+
 export function toolSearch(entries: BridgeEntries, query?: string, surface: ToolSurface = 'llm') {
     const visible: { name: string; description?: string }[] = []
     // The dotted key too, so a query written either way ('user.fetch', 'user_fetch') matches
@@ -726,7 +729,9 @@ export function toolSearch(entries: BridgeEntries, query?: string, surface: Tool
     //
     // Single-character tokens (stray punctuation splits, lone digits like "3") are dropped:
     // they match almost everything and only add noise to results the model has to sift through.
-    const tokens = q.split(/[^a-z0-9]+/).filter(token => token.length > 1)
+    // Each token is matched against every tool, so only the first distinct ones count: a query of
+    // thousands held the event loop for seconds on an app with a few hundred tools.
+    const tokens = [...new Set(q.split(/[^a-z0-9]+/).filter(token => token.length > 1))].slice(0, MAX_QUERY_TOKENS)
 
     return visible
         .map(tool => {
