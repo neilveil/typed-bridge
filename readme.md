@@ -72,7 +72,7 @@ npm i -D @types/express
 
 `@types/express` gives your middleware's `req` and `res` their types. Without it they are silently `any`.
 
-The samples import your own files without a file extension. Set `"module": "esnext"` and `"moduleResolution": "bundler"` in `tsconfig.json`, or add `.js` to those imports.
+The samples import your own files without an extension, as tsx and bundlers allow. To type-check them, set `"module": "esnext"` and `"moduleResolution": "bundler"` in `tsconfig.json`. To compile with `tsc` and run with `node` instead, use `"module": "nodenext"`, set `"type": "module"` in `package.json`, and write full paths such as `'./bridge/index.js'`.
 
 ### 2. Define your contexts (optional)
 
@@ -134,6 +134,8 @@ A clean 1:1 mapping — `user.fetch` → `fetch`. No spreads, no schema copying.
 
 ### 5. Boot the server, AI included
 
+`server.ts`, next to the `bridge` folder:
+
 ```ts
 import { createBridge } from 'typed-bridge'
 import bridge, { entries } from './bridge'
@@ -141,7 +143,7 @@ import bridge, { entries } from './bridge'
 createBridge(bridge, 8080, '/bridge', { entries, mcp: true })
 ```
 
-That is it. You now have a typed HTTP API and an MCP endpoint at `/bridge/mcp`. From one function. Both are open to anyone until you add [auth](#auth-that-actually-works).
+Start it with `npx tsx server.ts`. That is it. You now have a typed HTTP API and an MCP endpoint at `/bridge/mcp`. From one function. Both are open to anyone until you add [auth](#auth-that-actually-works).
 
 ---
 
