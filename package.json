@@ -54,7 +54,7 @@
     "dependencies": {
         "@modelcontextprotocol/express": "^2.0.2",
         "@modelcontextprotocol/node": "^2.1.2",
-        "@modelcontextprotocol/server": "^2.5.0",
+        "@modelcontextprotocol/server": "^2.6.0",
         "chalk": "^5.4.1",
         "commander": "^13.1.0",
         "compression": "^1.8.2",
