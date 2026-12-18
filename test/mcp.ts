@@ -2244,6 +2244,66 @@ async function runErrorTests() {
                 assert(JSON.parse(mcp.text).error.code === -32700, `${name} on MCP: got ${mcp.text.slice(0, 200)}`)
             }
         })
+
+        // MCP SDK server 2.5.0 answered a malformed initialize with every problem it found, over a hundred times
+        // the request's size, and held the answer for as long as the client didn't read it. 2.6.0's answer is
+        // short only because its error code changed, so these also catch a later SDK that grows it again.
+        const numbers = Array(100_000).fill(1)
+        const { clientInfo } = INITIALIZE.params
+        const malformedInitializes: Record<string, { params: object; headers?: Record<string, string> }> = {
+            'client icons that are numbers, and no version header': {
+                params: { clientInfo: { ...clientInfo, icons: numbers } }
+            },
+            'client icons that are numbers, on 2025-11-25': {
+                params: { clientInfo: { ...clientInfo, icons: numbers } },
+                headers: { 'mcp-protocol-version': '2025-11-25' }
+            },
+            "a client icon's sizes that are numbers": {
+                params: {
+                    clientInfo: { ...clientInfo, icons: [{ src: 'https://app.example.test/icon.png', sizes: numbers }] }
+                }
+            },
+            '20,000 experimental capabilities that are no objects': {
+                params: {
+                    capabilities: {
+                        experimental: Object.fromEntries(
+                            numbers.slice(0, 20_000).map((value, index) => [`k${index}`, value])
+                        )
+                    }
+                }
+            }
+        }
+
+        for (const [name, { params, headers = {} }] of Object.entries(malformedInitializes))
+            await test(`an initialize with ${name} gets one short -32602, and nothing is logged`, async () => {
+                const message = { ...INITIALIZE, params: { ...INITIALIZE.params, ...params } }
+                const { result, logs } = await captureErrors(() =>
+                    postRaw(`${origin}/bridge/mcp`, JSON.stringify(message), {
+                        accept: 'application/json, text/event-stream',
+                        ...headers
+                    })
+                )
+
+                assert(result.text.length < 10_000, `Answered ${result.text.length} characters`)
+                const code = parseMCPBody(result.text)?.error?.code
+                assert(code === -32602, `Got ${result.status} ${result.text.slice(0, 200)}`)
+                assert(!logs.length, `Logged ${JSON.stringify(logs).slice(0, 300)}`)
+            })
+
+        // A check on the size of initialize would refuse a real client that sends its icon inline
+        await test('an initialize whose client icon is a 100 KB data: URI is served', async () => {
+            const icon = { src: `data:image/png;base64,${'A'.repeat(100_000)}`, mimeType: 'image/png' }
+            const clientInfo = { ...INITIALIZE.params.clientInfo, icons: [icon] }
+            const response = await mcpPost(`${origin}/bridge/mcp`, {
+                ...INITIALIZE,
+                params: { ...INITIALIZE.params, clientInfo }
+            })
+
+            assert(
+                response.status === 200 && response.body?.result?.serverInfo?.name === 'typed-bridge',
+                `Got ${response.status} ${JSON.stringify(response.body).slice(0, 200)}`
+            )
+        })
     } finally {
         server.close()
     }

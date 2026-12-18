@@ -257,6 +257,16 @@ function createMCPServer(bridge: Bridge, entries: BridgeEntries, options: MCPOpt
         cacheHints: { 'tools/list': TOOLS_LIST_CACHE_HINT }
     })
 
+    // SDK 2.5.0 answers a malformed initialize with every Zod issue, a hundred times the request's size, held
+    // for as long as the client doesn't read it. 2.6.0 throws a short ProtocolError already, which passes as
+    // it is: remove this once the floor is 2.6.0.
+    server.use('initialize', (request, ctx, next) =>
+        next(request, ctx).catch((error: unknown) => {
+            if (error instanceof ProtocolError) throw error
+            throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Invalid initialize params')
+        })
+    )
+
     server.setRequestHandler('tools/list', async () => ({ tools }))
 
     server.setRequestHandler('tools/call', async (request, ctx) => {
