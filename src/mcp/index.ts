@@ -74,6 +74,7 @@ const PARSE_ERROR = -32700
 const INVALID_REQUEST = -32600
 const BODY_TOO_LARGE = -32000
 const METHOD_NOT_ALLOWED = -32000
+const UNSUPPORTED_MEDIA_TYPE = -32000
 
 // The tool list only changes on deploy, so a client may reuse it for a while. 'private':
 // it is fetched with the caller's own credentials, so no shared cache should keep it.
@@ -151,8 +152,8 @@ export function mountMCPEndpoint(
     })
     const nodeHandler = toNodeHandler(handler, { maxRequestBodySize: maxBodyBytes, onerror })
 
-    // A JSON body was read before this, by the app's parser or the endpoint's own, so the SDK takes it as
-    // parsed. The handler ignores Express's `next`.
+    // The SDK only ever gets a body the app's parser or the endpoint's own already read, as parsed, so it never
+    // reads the request itself. The handler ignores Express's `next`.
     const serve = (req: Request, res: Response) => {
         if (!isRequestableHost(req))
             return void res.status(400).json(jsonRpcError(INVALID_REQUEST, 'Invalid Host header'))
@@ -164,6 +165,18 @@ export function mountMCPEndpoint(
                 .status(405)
                 .set('Allow', 'POST')
                 .json(jsonRpcError(METHOD_NOT_ALLOWED, 'Method not allowed.'))
+
+        // A body no parser read would be read by the SDK, by its own Content-Type rules, past the checks here.
+        // This is the SDK's own 415.
+        if (req.body === undefined)
+            return void res
+                .status(415)
+                .json(
+                    jsonRpcError(
+                        UNSUPPORTED_MEDIA_TYPE,
+                        'Unsupported Media Type: Content-Type must be application/json'
+                    )
+                )
 
         // MCP 2025-06-18 removed batching, but the SDK serves a batch on every version but 2026-07-28, and
         // the caller picks the version. One small POST of tools/list calls then holds a whole tool list
@@ -178,9 +191,9 @@ export function mountMCPEndpoint(
     // JSON-RPC, which is all an MCP client can read
     app.use(mountPath, handleMCPBodyError)
 
-    // With no parser ahead, the endpoint reads a JSON body itself, in its own route, so `serve` sees a batch
-    // before the SDK could read and serve it, at every URL the route matches. Below an endpoint at '/' is
-    // every route of the app, which reads its own bodies, with its own limits.
+    // With no parser ahead, the endpoint reads a JSON body itself, in its own route, so `serve` gets every MCP
+    // message parsed, at every URL the route matches. Below an endpoint at '/' is every route of the app, which
+    // reads its own bodies, with its own limits.
     const readBody = [json({ limit: maxBodyBytes }), answerBodyError]
     const guards = requestGuards(options)
 
@@ -205,12 +218,11 @@ const isRequestableHost = (req: Request): boolean => {
 }
 
 // The SDK's refusals of a malformed request, and a request it can't read: a body nested deeper than
-// JSON.stringify goes, or an upload the client cut off
+// JSON.stringify goes
 const isRefusal = (error: Error): boolean =>
     error instanceof ProtocolError ||
     error.message.startsWith('Rejected ') ||
-    (error instanceof RangeError && error.message === 'Maximum call stack size exceeded') ||
-    ('code' in error && error.code === 'ECONNRESET')
+    (error instanceof RangeError && error.message === 'Maximum call stack size exceeded')
 
 // DNS-rebinding and cross-site protection, each off until the app names what it trusts
 function requestGuards(options: MCPOptions): RequestHandler[] {

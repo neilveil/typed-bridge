@@ -15,7 +15,7 @@ import compression from 'compression'
 import express from 'express'
 import { request as httpRequest, Server } from 'node:http'
 import { createReadStream, readFileSync } from 'node:fs'
-import { connect } from 'node:net'
+import { connect, Socket } from 'node:net'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -1572,6 +1572,10 @@ const LIST_BATCH = Array.from({ length: 100 }, (_, index) => ({ jsonrpc: '2.0', 
 // What MCP answers a batch, on any protocol version
 const BATCH_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32600,"message":"Batch requests are not supported"},"id":null}'
 
+// What MCP answers a POST whose body no parser read as JSON: the MCP SDK's own 415
+const UNSUPPORTED_MEDIA_TYPE_ANSWER =
+    '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Unsupported Media Type: Content-Type must be application/json"},"id":null}'
+
 // What MCP answers a body that is no JSON object or array, and one over the body limit
 const PARSE_ERROR_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}'
 const TOO_LARGE_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Request body too large"},"id":null}'
@@ -2082,6 +2086,13 @@ async function runErrorTests() {
                 answer: `400 ${BATCH_ANSWER}`,
                 lines: []
             },
+            // body-parser reads no such type as JSON, and the SDK trimmed the byte off, read the body itself and
+            // served the batch
+            'MCP, a batch whose Content-Type ends in a no-break space': {
+                send: () => sendBatchWithNoBreakSpace(`${origin}/bridge/mcp`),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
             // The SDK writes the parsed body out again. Where this Node's JSON.stringify can't go as deep as its
             // JSON.parse, that fails; telling it apart first would mean writing out every body twice, so it stays
             // a 500. Where it can, the call is served.
@@ -2098,11 +2109,12 @@ async function runErrorTests() {
                     ? { answer: '200', lines: [] }
                     : { answer: '500', lines: ['MCP | REFUSED :: '], holds: 'Maximum call stack size exceeded' })
             },
-            // Only a JSON body is read before the SDK, which reads any other itself
+            // The SDK read a body no parser had read, and failed when the client dropped it. It is answered before
+            // the rest of the body comes now.
             'MCP, an upload the client cuts off': {
                 send: () => sendCutOffUpload(`${origin}/bridge/mcp`, 'text/plain'),
-                lines: ['MCP | REFUSED :: '],
-                holds: 'aborted'
+                answer: '415',
+                lines: []
             },
             'MCP, a key in the tool arguments': {
                 send: async () => (await callMCP('bulk.byName', { [FORGED]: 'x' })).error,
@@ -2141,13 +2153,14 @@ async function runErrorTests() {
 
         // Not a refusal, so the log needs to show where it failed. No request causes one, so an option that
         // fails when the server is built for a request stands in for it.
-        // A RangeError or an error with a code is a fault too, unless it is one of the two a request causes: a
-        // body nested too deep to write out, and an upload the client cut off
+        // A RangeError is a fault too, unless it is the one a request causes: a body nested too deep to write
+        // out. So is an error with a code, even the one a cut-off upload gave when the SDK still read the body.
         await test('a fault inside the MCP handler is logged with its stack', async () => {
             const faults = [
                 new Error('the icons are unreadable'),
                 new RangeError('Invalid string length'),
-                Object.assign(new Error('the icons are unreadable'), { code: 'EACCES' })
+                Object.assign(new Error('the icons are unreadable'), { code: 'EACCES' }),
+                Object.assign(new Error('aborted'), { code: 'ECONNRESET' })
             ]
 
             for (const fault of faults) {
@@ -2273,6 +2286,13 @@ async function runErrorTests() {
         try {
             const batch = await postRaw(`${bareOrigin}/mcp`, JSON.stringify(LIST_BATCH), accept)
             assert(batch.status === 400 && batch.text === BATCH_ANSWER, `A batch: got ${batch.status} ${batch.text}`)
+
+            // The endpoint's parser skips a type it doesn't read as JSON, and the SDK read the body itself
+            const unread = await sendBatchWithNoBreakSpace(`${bareOrigin}/mcp`)
+            assert(
+                unread === `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                `A batch with a no-break space: got ${unread.slice(0, 200)}`
+            )
 
             const single = await mcpPost(`${bareOrigin}/mcp`, LIST_BATCH[0])
             assert(!!single.body?.result?.tools?.length, `One request: got ${single.status}`)
@@ -5073,12 +5093,22 @@ function postWithHost(
     return sendRequest(url, 'POST', JSON.stringify(payload), { host, 'content-type': 'application/json' })
 }
 
-// Sends a request the way `fetch` won't, with a Host of its own or a method such as TRACE, and resolves
-// with the answer
+// A batch whose Content-Type ends in a no-break space, and the status and body it is answered with. With a
+// Buffer body Node writes the head apart, as latin1, so the byte goes out as 0xA0 and not as UTF-8.
+async function sendBatchWithNoBreakSpace(url: string, extraHeaders: Record<string, string> = {}): Promise<string> {
+    const { status, text } = await sendRequest(url, 'POST', Buffer.from(JSON.stringify(LIST_BATCH)), {
+        'content-type': 'application/json\u00a0',
+        ...extraHeaders
+    })
+    return `${status} ${text}`
+}
+
+// Sends a request the way `fetch` won't, with a Host of its own, a method such as TRACE or a header byte
+// `fetch` refuses, and resolves with the answer
 function sendRequest(
     url: string,
     method: string,
-    body: string,
+    body: string | Uint8Array,
     headers: Record<string, string> = {}
 ): Promise<{ status: number; allow?: string; text: string }> {
     return new Promise((resolve, reject) => {
@@ -5107,16 +5137,32 @@ function sendRequest(
 }
 
 // Sends the start of a body and drops the connection, then waits for the line the server logs once it
-// notices, or for a second if it logs nothing
-async function sendCutOffUpload(url: string, contentType: string): Promise<undefined> {
+// notices, or for a second if it logs nothing. Resolves with the status the server answered before the rest
+// of the body, if it did within a second.
+async function sendCutOffUpload(url: string, contentType: string): Promise<string | undefined> {
     const { hostname, port, pathname } = new URL(url)
-    const logged = nextErrorLog(1000)
     const socket = connect(Number(port), hostname)
     const head = `POST ${pathname} HTTP/1.1\r\nHost: ${hostname}\r\nContent-Type: ${contentType}\r\n`
 
-    socket.write(`${head}Content-Length: 100000\r\n\r\n0123456789`, () => socket.destroy())
+    socket.write(`${head}Content-Length: 100000\r\n\r\n0123456789`)
+    const status = await firstStatusOn(socket, 1000)
+
+    const logged = nextErrorLog(1000)
+    socket.destroy()
     await logged
-    return undefined
+    return status
+}
+
+// The status of the first answer on a raw connection, or undefined if none comes within `waitMs`
+function firstStatusOn(socket: Socket, waitMs: number): Promise<string | undefined> {
+    return new Promise(resolve => {
+        const timer = setTimeout(() => resolve(undefined), waitMs)
+
+        socket.once('data', (chunk: Buffer) => {
+            clearTimeout(timer)
+            resolve(/^HTTP\/1\.1 (\d{3}) /.exec(chunk.toString('latin1'))?.[1])
+        })
+    })
 }
 
 // Resolves at the next console.error call, or after `waitMs` if there is none
