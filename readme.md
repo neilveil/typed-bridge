@@ -925,6 +925,8 @@ createMiddleware('user.*', async (req, res) => {
 
 To guard one entry, use its name as the pattern. Don't compare `req.path` with a fixed string: it is `/user.remove` over HTTP and `user.remove` on a tool call. A middleware that must tell entries apart can use `req.path.split('/').pop()`, which is the entry name everywhere.
 
+An app that signs users in with a cookie needs CSRF protection beyond `SameSite=Lax`, for example a `'*'` middleware that refuses HTTP calls without `content-type: application/json`.
+
 A middleware returns one of:
 
 - `{ context }` — merge these values into the context and continue.
@@ -1215,6 +1217,7 @@ server {
 
 | Change in 5.0 | What to do |
 | --- | --- |
+| **Entries answer only POST.** Any other method gets 405 with `Allow: POST` | Call entries with POST, as the generated client does |
 | **HTTP returns `false`, `0`, `''` and `null` as they are.** They used to arrive as `{}`. A handler that returns nothing still gives `{}` | Check callers that rely on `{}` for `null` |
 | **The body limit is 256 KB** on HTTP and MCP, was 100 KB, and a larger body gets a 413 | Set [`bodyLimit`](#configuration) if your app takes larger ones |
 | **A body the server can't read gets JSON**: `{ "error": "Can not parse request!" }` with a 400 or 415, or `{ "error": "Request body too large!" }` with a 413. Bad JSON was plain text, and the handler ran without its arguments for the rest | Update anything that reads the text |
