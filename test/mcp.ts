@@ -15,6 +15,7 @@ import compression from 'compression'
 import express from 'express'
 import { request as httpRequest, Server } from 'node:http'
 import { createReadStream, readFileSync } from 'node:fs'
+import { connect } from 'node:net'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -1514,6 +1515,14 @@ const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
 // What MCP answers a request whose Host header is no host a URL can have
 const INVALID_HOST_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Host header"},"id":null}'
 
+// What MCP answers any method but POST, as status, Allow header and body: the MCP SDK's own 405
+const METHOD_NOT_ALLOWED_ANSWER =
+    '405 POST {"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed."},"id":null}'
+
+// An MCP request whose arguments are nested deeper than JSON.stringify can go
+const TOO_DEEP = '['.repeat(5000) + ']'.repeat(5000)
+const TOO_DEEP_CALL = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"db_fail","arguments":{"doc":${TOO_DEEP}}}}`
+
 // What an app throws when a status comes from somewhere else: an upstream response, a config value. A
 // redirect among them would answer HTTP with a 302 that goes nowhere, and a model can't follow one.
 const UNUSABLE_STATUSES: unknown[] = [0, 200, 301, 302, 404.5, 999, '404', null]
@@ -1861,6 +1870,12 @@ async function runErrorTests() {
             return `${status} ${text}`
         }
 
+        // An MCP request with this method, and the status, Allow header and body it is answered with
+        const sendWithMethod = async (method: string) => {
+            const { status, allow, text } = await sendRequest(`${origin}/bridge/mcp`, method, '')
+            return `${status} ${allow} ${text}`
+        }
+
         // The MCP SDK's refusals repeat what the client sent, which is what an app keeps out of its log
         await test("tbConfig.logs.error = false silences tool calls and the MCP SDK's refusals too", async () => {
             config.logs.error = false
@@ -1957,6 +1972,37 @@ async function runErrorTests() {
                 send: () => sendWithHost(':x@b'),
                 answer: `400 ${INVALID_HOST_ANSWER}`,
                 lines: []
+            },
+            // MCP is served only over POST. The SDK answered other methods with this 405, but TRACE, which
+            // scanners send, failed there as a fault with its stack.
+            'MCP, a TRACE request': {
+                send: () => sendWithMethod('TRACE'),
+                answer: METHOD_NOT_ALLOWED_ANSWER,
+                lines: []
+            },
+            'MCP, a GET request': {
+                send: () => sendWithMethod('GET'),
+                answer: METHOD_NOT_ALLOWED_ANSWER,
+                lines: []
+            },
+            'MCP, a DELETE request': {
+                send: () => sendWithMethod('DELETE'),
+                answer: METHOD_NOT_ALLOWED_ANSWER,
+                lines: []
+            },
+            // The SDK writes the parsed body out again, and JSON.stringify can't go as deep as JSON.parse.
+            // Telling it apart first would mean writing out every body twice, so it stays a 500.
+            'MCP, a body nested too deep to write out': {
+                send: async () => String((await postRaw(`${origin}/bridge/mcp`, TOO_DEEP_CALL)).status),
+                answer: '500',
+                lines: ['MCP | REFUSED :: '],
+                holds: 'Maximum call stack size exceeded'
+            },
+            // Only a JSON body is read before the SDK, which reads any other itself
+            'MCP, an upload the client cuts off': {
+                send: () => sendCutOffUpload(`${origin}/bridge/mcp`, 'text/plain'),
+                lines: ['MCP | REFUSED :: '],
+                holds: 'aborted'
             },
             'MCP, a key in the tool arguments': {
                 send: async () => (await callMCP('bulk.byName', { [FORGED]: 'x' })).error,
@@ -4697,29 +4743,71 @@ function postWithHost(
     host: string,
     payload: Record<string, unknown>
 ): Promise<{ status: number; text: string }> {
-    const body = JSON.stringify(payload)
+    return sendRequest(url, 'POST', JSON.stringify(payload), { host, 'content-type': 'application/json' })
+}
 
+// Sends a request the way `fetch` won't, with a Host of its own or a method such as TRACE, and resolves
+// with the answer
+function sendRequest(
+    url: string,
+    method: string,
+    body: string,
+    headers: Record<string, string> = {}
+): Promise<{ status: number; allow?: string; text: string }> {
     return new Promise((resolve, reject) => {
         const request = httpRequest(
             url,
             {
-                method: 'POST',
+                method,
                 headers: {
-                    host,
-                    'content-type': 'application/json',
                     'content-length': Buffer.byteLength(body),
-                    accept: 'application/json, text/event-stream'
+                    accept: 'application/json, text/event-stream',
+                    ...headers
                 }
             },
             response => {
                 let text = ''
                 response.setEncoding('utf8')
                 response.on('data', (chunk: string) => (text += chunk))
-                response.on('end', () => resolve({ status: response.statusCode ?? 0, text }))
+                response.on('end', () =>
+                    resolve({ status: response.statusCode ?? 0, allow: response.headers.allow, text })
+                )
             }
         )
         request.on('error', reject)
         request.end(body)
+    })
+}
+
+// Sends the start of a body and drops the connection, then waits for the line the server logs once it
+// notices, or for a second if it logs nothing
+async function sendCutOffUpload(url: string, contentType: string): Promise<undefined> {
+    const { hostname, port, pathname } = new URL(url)
+    const logged = nextErrorLog(1000)
+    const socket = connect(Number(port), hostname)
+    const head = `POST ${pathname} HTTP/1.1\r\nHost: ${hostname}\r\nContent-Type: ${contentType}\r\n`
+
+    socket.write(`${head}Content-Length: 100000\r\n\r\n0123456789`, () => socket.destroy())
+    await logged
+    return undefined
+}
+
+// Resolves at the next console.error call, or after `waitMs` if there is none
+function nextErrorLog(waitMs: number): Promise<void> {
+    const original = console.error
+
+    return new Promise(resolve => {
+        const done = () => {
+            clearTimeout(timer)
+            console.error = original
+            resolve()
+        }
+        const timer = setTimeout(done, waitMs)
+
+        console.error = (...values: unknown[]) => {
+            original(...values)
+            done()
+        }
     })
 }
 

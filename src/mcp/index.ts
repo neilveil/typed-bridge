@@ -69,10 +69,11 @@ export type MCPOptions = {
 const DEFAULT_PATH = '/mcp'
 
 // JSON-RPC error codes for failures answered before any Server sees the request. -32000 is
-// the spec's "implementation-defined server error" slot, which the SDK also uses for a 413.
+// the spec's "implementation-defined server error" slot, which the SDK also uses for a 413 and a 405.
 const PARSE_ERROR = -32700
 const INVALID_REQUEST = -32600
 const BODY_TOO_LARGE = -32000
+const METHOD_NOT_ALLOWED = -32000
 
 // The tool list only changes on deploy, so a client may reuse it for a while. 'private':
 // it is fetched with the caller's own credentials, so no shared cache should keep it.
@@ -130,10 +131,9 @@ export function mountMCPEndpoint(
     const onerror = (error: Error) => {
         if (!config.logs.error) return
 
-        // The SDK's refusals of a malformed request repeat what the client sent, so each is one line.
-        // A real fault keeps its stack.
-        if (error instanceof ProtocolError || error.message.startsWith('Rejected '))
-            console.error(`MCP | REFUSED :: ${toOneLine(error.message)}`)
+        // A refusal is one line: it repeats what the client sent, and its stack would bury the real faults,
+        // which keep theirs
+        if (isRefusal(error)) console.error(`MCP | REFUSED :: ${toOneLine(error.message)}`)
         else console.error('MCP | request failed ::', error)
     }
 
@@ -156,6 +156,14 @@ export function mountMCPEndpoint(
     const serve = (req: Request, res: Response) => {
         if (!isRequestableHost(req))
             return void res.status(400).json(jsonRpcError(INVALID_REQUEST, 'Invalid Host header'))
+
+        // The SDK serves only POST, and answers every other method with this. It fails as a fault on a
+        // method a web-standard Request can't carry, such as TRACE.
+        if (req.method !== 'POST')
+            return void res
+                .status(405)
+                .set('Allow', 'POST')
+                .json(jsonRpcError(METHOD_NOT_ALLOWED, 'Method not allowed.'))
 
         return expressRequestStore.run(req, () => nodeHandler(req, res, req.body))
     }
@@ -185,6 +193,14 @@ const isRequestableHost = (req: Request): boolean => {
     const url = URL.parse(`http://${req.headers.host ?? 'localhost'}${req.url}`)
     return !!url && !url.username && !url.password
 }
+
+// The SDK's refusals of a malformed request, and a request it can't read: a body nested deeper than
+// JSON.stringify goes, or an upload the client cut off
+const isRefusal = (error: Error): boolean =>
+    error instanceof ProtocolError ||
+    error.message.startsWith('Rejected ') ||
+    (error instanceof RangeError && error.message === 'Maximum call stack size exceeded') ||
+    ('code' in error && error.code === 'ECONNRESET')
 
 // DNS-rebinding and cross-site protection, each off until the app names what it trusts
 function requestGuards(options: MCPOptions): RequestHandler[] {
