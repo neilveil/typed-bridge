@@ -174,23 +174,26 @@ export function mountMCPEndpoint(
         return expressRequestStore.run(req, () => nodeHandler(req, res, req.body))
     }
 
-    // A body the parser refused never reaches the handler; answer it in JSON-RPC, which is all an MCP
-    // client can read
-    const readBody = readEndpointBody(maxBodyBytes)
-    app.use(mountPath, readBody, handleMCPBodyError)
+    // A body the app's own parser refused, as under createBridge, never reaches the handler; answer it in
+    // JSON-RPC, which is all an MCP client can read
+    app.use(mountPath, handleMCPBodyError)
 
+    // With no parser ahead, the endpoint reads a JSON body itself, in its own route, so `serve` sees a batch
+    // before the SDK could read and serve it, at every URL the route matches. Below an endpoint at '/' is
+    // every route of the app, which reads its own bodies, with its own limits.
+    const readBody = [json({ limit: maxBodyBytes }), answerBodyError]
     const guards = requestGuards(options)
 
-    if (!options.auth) return void app.all(mountPath, ...guards, serve)
+    if (!options.auth) return void app.all(mountPath, ...readBody, ...guards, serve)
 
     // Every request, `initialize` included, needs a token for the exact URL it is sent to. An
     // account label is another URL for the same tools, so it is its own resource.
     const resource = resourceOf(options.auth, mountPath, options)
-    app.all(mountPath, ...guards, mcpAuthGate(options.auth, resource, false), serve)
+    app.all(mountPath, ...readBody, ...guards, mcpAuthGate(options.auth, resource, false), serve)
 
     if (resource.accountLabels) {
-        app.use(`${mountPath}/:label`, readBody, handleMCPBodyError)
-        app.all(`${mountPath}/:label`, ...guards, mcpAuthGate(options.auth, resource, true), serve)
+        app.use(`${mountPath}/:label`, handleMCPBodyError)
+        app.all(`${mountPath}/:label`, ...readBody, ...guards, mcpAuthGate(options.auth, resource, true), serve)
     }
 }
 
@@ -199,14 +202,6 @@ export function mountMCPEndpoint(
 const isRequestableHost = (req: Request): boolean => {
     const url = URL.parse(`http://${req.headers.host ?? 'localhost'}${req.url}`)
     return !!url && !url.username && !url.password
-}
-
-// Reads a JSON body the app's parser didn't, so `serve` sees a batch before the SDK could read and serve
-// it. Only at the endpoint's own URL: below an endpoint at '/' is every route of the app, which reads its
-// own bodies, with its own limits.
-function readEndpointBody(maxBodyBytes: number): RequestHandler {
-    const parseJson = json({ limit: maxBodyBytes })
-    return (req, res, next) => (req.path === '/' ? parseJson(req, res, next) : next())
 }
 
 // The SDK's refusals of a malformed request, and a request it can't read: a body nested deeper than
@@ -375,12 +370,15 @@ const toolErrorResult = ({ message, status }: BridgeError): CallToolResult => ({
     isError: true
 })
 
-const handleMCPBodyError = (error: unknown, req: Request, res: Response, next: NextFunction): void => {
-    const status = bodyErrorStatus(error)
+// `app.use` also sends what is only under the endpoint's path here, which can be every entry of the bridge.
+// `req.path` is what comes after that path.
+const handleMCPBodyError = (error: unknown, req: Request, res: Response, next: NextFunction): void =>
+    req.path === '/' ? answerBodyError(error, req, res, next) : next(error)
 
-    // `app.use` also sends what is only under the endpoint's path here, which can be every entry of the
-    // bridge. `req.path` is what comes after that path.
-    if (!status || req.path !== '/') return next(error)
+// In the endpoint's own route, every request is the endpoint's
+const answerBodyError = (error: unknown, _req: Request, res: Response, next: NextFunction): void => {
+    const status = bodyErrorStatus(error)
+    if (!status) return next(error)
 
     const rpcError =
         status === 413

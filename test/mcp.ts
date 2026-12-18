@@ -2341,8 +2341,22 @@ async function runErrorTests() {
             )
             assert(status === 200 && text === '{"keys":["file"]}', `Got ${status} ${text.slice(0, 200)}`)
 
-            const batch = await postRaw(`${rootOrigin}/`, JSON.stringify(LIST_BATCH))
-            assert(batch.status === 400 && batch.text === BATCH_ANSWER, `A batch: got ${batch.status} ${batch.text}`)
+            // The endpoint's route at '/' also matches '//', where the body went unread and the SDK served the batch
+            for (const path of ['/', '//', '//?a=1']) {
+                const batch = await postRaw(`${rootOrigin}${path}`, JSON.stringify(LIST_BATCH), {
+                    accept: 'application/json, text/event-stream'
+                })
+                assert(
+                    batch.status === 400 && batch.text === BATCH_ANSWER,
+                    `A batch to ${path}: got ${batch.status} ${batch.text.slice(0, 200)}`
+                )
+            }
+
+            const unreadable = await postRaw(`${rootOrigin}//`, '{"jsonrpc":')
+            assert(
+                unreadable.status === 400 && unreadable.text === PARSE_ERROR_ANSWER,
+                `Cut JSON to //: got ${unreadable.status} ${unreadable.text.slice(0, 200)}`
+            )
         } finally {
             rootServer.close()
         }
