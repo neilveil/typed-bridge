@@ -2226,16 +2226,25 @@ async function runErrorTests() {
     // Only the body parser's own errors are about the body. An app's error reaching the same
     // handler, status or not, belongs to the app's error handler.
     await test("an error from the app's own middleware is not answered as a bad body", async () => {
-        for (const appError of [{ status: 401, type: 'auth_error' }, { status: 400 }]) {
+        const appErrors: [Error, number][] = [
+            [Object.assign(new Error('Key expired'), { status: 401, type: 'auth_error' }), 401],
+            [Object.assign(new Error('Key expired'), { status: 400 }), 400],
+            // Such as the app's own decodeURIComponent. The router's, for a bad escape in a route parameter,
+            // carries a status of 400.
+            [new URIError('URI malformed'), 500]
+        ]
+
+        for (const [appError, expected] of appErrors) {
             const app = express()
-            app.use((_req, _res, next) => next(Object.assign(new Error('Key expired'), appError)))
+            app.use((_req, _res, next) => next(appError))
             mountMCP(app, errorBridge, errorEntries)
-            app.use(((error, _req, res, _next) => res.status(error.status).send('app')) as express.ErrorRequestHandler)
+            app.use(((error, _req, res, _next) =>
+                res.status(error.status ?? 500).send('app')) as express.ErrorRequestHandler)
 
             const { server: appServer, origin: appOrigin } = await listen(app)
             try {
                 const { status, text } = await postRaw(`${appOrigin}/mcp`, '{}')
-                assert(status === appError.status && text === 'app', `Got ${status} ${text}`)
+                assert(status === expected && text === 'app', `${appError.name}: got ${status} ${text}`)
             } finally {
                 appServer.close()
             }
