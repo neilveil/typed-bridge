@@ -1921,8 +1921,8 @@ async function runErrorTests() {
         }
 
         // A batch with these headers, and the status and body it is answered with
-        const sendBatch = async (headers: Record<string, string>) => {
-            const { status, text } = await postRaw(`${origin}/bridge/mcp`, JSON.stringify(LIST_BATCH), {
+        const sendBatch = async (headers: Record<string, string>, batch: object[] = LIST_BATCH) => {
+            const { status, text } = await postRaw(`${origin}/bridge/mcp`, JSON.stringify(batch), {
                 accept: 'application/json, text/event-stream',
                 ...headers
             })
@@ -2058,6 +2058,19 @@ async function runErrorTests() {
             },
             'MCP, a batch on protocol version 2025-11-25': {
                 send: () => sendBatch({ 'mcp-protocol-version': '2025-11-25' }),
+                answer: `400 ${BATCH_ANSWER}`,
+                lines: []
+            },
+            // The last version that had batching, and the one a check from 2025-06-18 on would let through
+            'MCP, a batch on protocol version 2025-03-26': {
+                send: () => sendBatch({ 'mcp-protocol-version': '2025-03-26' }),
+                answer: `400 ${BATCH_ANSWER}`,
+                lines: []
+            },
+            // A cap on the size of a batch, or a check on what it asks for, would still serve this one
+            'MCP, a batch of one tools/call': {
+                send: () =>
+                    sendBatch({}, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'db_fail' } }]),
                 answer: `400 ${BATCH_ANSWER}`,
                 lines: []
             },
