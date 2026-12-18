@@ -829,7 +829,7 @@ export const turn = async (req: Request, messages: Anthropic.MessageParam[]) => 
 
 `handleToolCall` dispatches on the tool name, and runs only what the mode lists: in `attach_all` it refuses the discovery tools. A loop that uses `on_demand` passes it to both calls, `getTools(entries, { toolMode: 'on_demand', format })` and `handleToolCall(bridge, entries, toolCall, { req, toolMode: 'on_demand' })`. A single process can run one assistant in each mode.
 
-Your `createMiddleware` chain runs on these tool calls just like it does on HTTP and MCP. An LLM loop is your own code, so you pass the request in: `req` gives middleware the real request, with `req.path` set to the entry name and `req.body` to the tool's arguments. Pass `headers` alone only when you have no request: middleware then gets Express's own request with those headers, as a POST, but with no address and no URL, so a rate limiter that keys on the address counts all such calls as one caller. The middleware-derived context is merged on top of any `context` you also pass. A failed call throws a `BridgeError` with the message and status your middleware or handler chose; anything else becomes `Internal server error` and is logged. Send the message back to the model as the tool result; the original error is on `error.cause`, for your own logs. See [Errors](#errors).
+Your `createMiddleware` chain runs on these tool calls just like it does on HTTP and MCP. An LLM loop is your own code, so you pass the request in: `req` gives middleware the real request, with `req.path` set to the entry name and `req.body` to the tool's arguments. Pass `headers` alone only when you have no request: middleware then gets Express's own request with those headers, as a POST, but with no address and no URL, so a rate limiter that keys on the address needs a `keyGenerator` that reads one of those headers, such as one that names the user. Without one, `express-rate-limit` counts all such calls as one caller, and with `standardHeaders: 'draft-8'` fails every one with a 500. The middleware-derived context is merged on top of any `context` you also pass. A failed call throws a `BridgeError` with the message and status your middleware or handler chose; anything else becomes `Internal server error` and is logged. Send the message back to the model as the tool result; the original error is on `error.cause`, for your own logs. See [Errors](#errors).
 
 ### `attach_all` — every tool, up front (default)
 
@@ -935,7 +935,7 @@ A middleware returns one of:
 
 **Sending a response blocks the call too**, even without `{ next: false }`, whichever way the middleware sends it. So does ending the connection, such as `res.destroy(err)`, `res.socket.destroy()` or a `pipeline` whose source fails: over HTTP the caller gets no answer, and the handler never runs. The same goes for an HTTP caller that leaves while a middleware runs. On a tool call, one connection carries many calls (a batch, or an LLM loop), so ending it through `req.socket` doesn't refuse the call: return `{ next: false }` or answer as well. A middleware gets Express's own response on every surface, so every response method works. On a tool call nothing is sent. The answer becomes the tool error `{ "error": "Unauthorized", "status": 401 }`, so the model learns why, and cookies and headers go nowhere. There, an answer that is no 4xx or 5xx, a redirect included, reads as a 403, and so does ending the connection through `res`. `res.on('finish')` fires when the call is done, with `res.statusCode` set to the status the call ended with. An error a middleware throws after it answered is logged and doesn't change the answer. If a response finishes later, such as `sendFile` or a stream, await it before you return, or the handler runs meanwhile.
 
-An Express middleware, such as a rate limiter or a token check, works on every surface too. Wrap it in a promise that ends when it calls `next`:
+An Express middleware that decides before the handler runs, such as a rate limiter or a token check, works on every surface too. Wrap it in a promise that ends when it calls `next`:
 
 ```ts
 import { STATUS_CODES } from 'node:http'
@@ -963,6 +963,8 @@ const fromExpress = (middleware: ExpressMiddleware) => (req: Request, res: Respo
 
 createMiddleware('*', fromExpress(rateLimit({ windowMs: 60_000, limit: 100 })))
 ```
+
+An Express middleware that calls `next` again later, such as `connect-timeout`, has no effect here; limit the time at your proxy or inside the handler.
 
 Behind a proxy, every caller arrives from the proxy's address, so all of them share this one limit until you tell Express which proxy to trust, see [Run it in production](#run-it-in-production).
 
@@ -1077,7 +1079,7 @@ Args and context are logged on every failed call, cut at 10,000 characters each.
 - **`bodyLimit`** — the largest request body on HTTP and MCP, default `'256kb'`. A larger one gets a 413. An app that takes long texts or files sets its own, only as high as it needs: checking a body full of invalid values can take about 2 GB of memory per MB, and holds up every other request meanwhile, for up to 2 seconds at the default limit. On a server with 512 MB of memory, use `'100kb'`. Every body also stays in memory until its call is done, so many large calls to a slow entry add up: 180 calls of 250 KB to an entry that takes 30 seconds used up a server with 1 GB of memory. Limit requests per caller at your proxy, which has a body limit of its own too, 1 MB in nginx by default.
 - **`cors`** — passed to [`cors()`](https://github.com/expressjs/cors). `WWW-Authenticate` and `Mcp-Protocol-Version` are always exposed.
 
-It returns the underlying Express `app` and `server`, so you can add routes, serve static files, or attach any Express middleware. If the port is taken, the process ends with the error; listen with `server.on('error', ...)` to handle it yourself.
+It returns the underlying Express `app` and `server`, so you can add routes and serve static files. Middleware you add with `app.use` runs only for routes you add after it, never for entries, MCP or the sign-in, which `createBridge` has already mounted. To run one on entries, use `createMiddleware`, wrapping an Express middleware with `fromExpress` (see [Middleware](#middleware-when-you-need-it)). If the port is taken, the process ends with the error; listen with `server.on('error', ...)` to handle it yourself.
 
 On SIGINT or SIGTERM the server stops taking connections, and each connection closes once its running call is answered, so a busy server stops about when its running calls end. A call sent on a connection at the moment it closes gets a connection error and never runs, so it is safe to send again. Calls still running after 8 seconds are cut off. Then the function you passed to `onShutdown` runs. A second signal ends the process at once.
 
