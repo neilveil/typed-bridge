@@ -260,6 +260,9 @@ async function main() {
         assert(!finds(`${unmatched.join(' ')} user`), 'A 33rd token was read')
         assert(finds(`${unmatched.slice(1).join(' ')} user`), 'The 32nd token was not read')
         assert(finds(`${'zz0 '.repeat(40)} user`), 'A repeated token was counted more than once')
+        // A single character is no token: it would match almost every tool
+        const singles = [...'abcdefghijklmnopqrstuvwxyz0123456789'].join(' ')
+        assert(finds(`${singles} user`), 'A single character was counted')
     })
 
     // --- handleToolCall: on_demand (meta) dispatch ---
