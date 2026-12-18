@@ -2218,11 +2218,19 @@ let responseRuns = 0
 
 const responseEntries = {
     'response.run': defineEntry({
-        args: z.object({ fail: z.boolean().optional(), result: z.enum(['unlike res', 'too large']).optional() }),
+        args: z.object({
+            fail: z.boolean().optional(),
+            upstreamFails: z.boolean().optional(),
+            count: z.number().max(10).optional(),
+            result: z.enum(['unlike res', 'too large']).optional()
+        }),
         res: z.object({ ok: z.boolean(), code: z.number().max(10).optional(), note: z.string().optional() }),
         handler: async args => {
             responseRuns++
             if (args.fail) throw new BridgeError('Nothing here', 404)
+            // Such as an HTTP client's error for an upstream's 404. The caller gets a 500, as for any fault.
+            if (args.upstreamFails)
+                throw Object.assign(new Error('GET https://upstream.example/a: 404'), { status: 404 })
             if (args.result === 'unlike res') return { ok: true, code: 99 }
             if (args.result === 'too large') return { ok: true, note: 'x'.repeat(200_000) }
             return { ok: true }
@@ -2332,11 +2340,18 @@ async function runResponseTests() {
                     return end(...args)
                 }
             }
-            const outcomes: [(res: express.Response) => unknown, { fail?: boolean }][] = [
+            // A failed validation is the caller's mistake and a fault is the server's, whatever status the
+            // fault's own error carries, as the caller is told
+            const outcomes: [
+                (res: express.Response) => unknown,
+                z.input<(typeof responseEntries)['response.run']['args']>
+            ][] = [
                 [() => {}, {}],
                 [() => {}, { fail: true }],
                 [res => res.status(429).send('Slow down'), {}],
-                [() => Promise.reject(new BridgeError('No plan', 402)), {}]
+                [() => Promise.reject(new BridgeError('No plan', 402)), {}],
+                [() => {}, { count: 11 }],
+                [() => {}, { upstreamFails: true }]
             ]
 
             for (const [surface, call] of Object.entries(callEverywhere)) {
@@ -2347,12 +2362,13 @@ async function runResponseTests() {
                         watch(res)
                         return answer(res)
                     }
-                    await call(args)
+                    // A fault is logged with its stack, which is not what this test reads
+                    await captureErrors(() => call(args))
                     // By now, so an LLM loop's next call isn't refused as one too many
                     assert(active === 0, `${surface}: ${active} calls still count as active`)
                 }
-                assert(statuses.join() === '200,404,429,402', `${surface}: finished with ${statuses.join()}`)
-                assert(endCount === 4, `${surface}: 4 calls called end ${endCount} times`)
+                assert(statuses.join() === '200,404,429,402,400,500', `${surface}: finished with ${statuses.join()}`)
+                assert(endCount === 6, `${surface}: 6 calls called end ${endCount} times`)
             }
         })
 
