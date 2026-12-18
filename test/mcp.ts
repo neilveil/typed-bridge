@@ -1554,6 +1554,19 @@ const errorEntries = {
         res: z.object({ ok: z.boolean() }),
         handler: async () => ({ ok: true })
     }),
+    'doc.saveAll': defineEntry({
+        args: z.object({ docs: z.array(docNode) }),
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    }),
+    // A rule for the args as a whole: one of two fields
+    'account.find': defineEntry({
+        args: z
+            .object({ id: z.number().optional(), email: z.string().optional() })
+            .refine(args => args.id !== undefined || args.email !== undefined, 'Pass an id or an email'),
+        res: z.object({ ok: z.boolean() }),
+        handler: async () => ({ ok: true })
+    }),
     // Every field takes one of several kinds of value
     'post.save': defineEntry({
         args: z.object({
@@ -1734,6 +1747,31 @@ async function runErrorTests() {
             }))
             for (const [surface, text] of Object.entries(texts))
                 assert(text === expected.join('; '), `${surface}: got "${text}"`)
+        })
+
+        // Past the 20th issue a union is counted without being listed, which must come to what listing it
+        // would: the issues of its closest variant, with any union among them opened in turn
+        await test('past the 20th issue, a union counts the issues its closest variant would list', async () => {
+            // 10 cards list 20 issues. A bank after them lists 1, its iban, though its union has 2 variants.
+            const payments = [...Array(10).fill({ kind: 'card' }), ...Array(3).fill({ kind: 'bank' })]
+            // A document's closest variant has 1 issue, the union of its child, and that lists 2
+            const docs = Array(13).fill({ text: 'x', children: [{}] })
+
+            const { message: paid } = await callLLM('pay.all', { payments })
+            const { message: saved } = await callLLM('doc.saveAll', { docs })
+            assert(paid.endsWith('; and 3 more'), `Payments: got "…${paid.slice(-40)}"`)
+            assert(saved.endsWith('; and 6 more'), `Documents: got "…${saved.slice(-40)}"`)
+        })
+
+        // A refine on the args as a whole has no path to put before its message
+        await test('an issue of the args as a whole is its message alone, on every surface', async () => {
+            const { result: texts } = await captureErrors(async () => ({
+                HTTP: (await callHTTP('account.find', {})).text,
+                MCP: (await callMCP('account.find', {})).error ?? '',
+                LLM: (await callLLM('account.find', {})).message
+            }))
+            for (const [surface, text] of Object.entries(texts))
+                assert(text === 'Pass an id or an email', `${surface}: got "${text}"`)
         })
 
         // Each variant's issues were resolved again for every variant above them: a call of 451 bytes held
