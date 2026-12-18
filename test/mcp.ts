@@ -1569,6 +1569,10 @@ const LIST_BATCH = Array.from({ length: 100 }, (_, index) => ({ jsonrpc: '2.0', 
 // What MCP answers a batch, on any protocol version
 const BATCH_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32600,"message":"Batch requests are not supported"},"id":null}'
 
+// What MCP answers a body that is no JSON object or array, and one over the body limit
+const PARSE_ERROR_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}'
+const TOO_LARGE_ANSWER = '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Request body too large"},"id":null}'
+
 // An MCP request whose arguments are nested deeper than JSON.stringify can go
 const TOO_DEEP = '['.repeat(5000) + ']'.repeat(5000)
 const TOO_DEEP_CALL = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"db_fail","arguments":{"doc":${TOO_DEEP}}}}`
@@ -2240,6 +2244,47 @@ async function runErrorTests() {
 
             const single = await mcpPost(`${bareOrigin}/mcp`, LIST_BATCH[0])
             assert(!!single.body?.result?.tools?.length, `One request: got ${single.status}`)
+        } finally {
+            bareServer.close()
+        }
+    })
+
+    // The endpoint reads the body itself there, so its own handler has to answer what it can't read. Express's
+    // default handler answers with an HTML page, and logs a stack.
+    await test("mountMCP on an app with no body parser answers a body it can't read in JSON-RPC", async () => {
+        const app = express()
+        mountMCP(app, errorBridge, errorEntries)
+        const { server: bareServer, origin: bareOrigin } = await listen(app)
+        const unreadable: [string, string, string][] = [
+            ['cut JSON', '{"jsonrpc":', `400 ${PARSE_ERROR_ANSWER}`],
+            ['a JSON string', '"tools/list"', `400 ${PARSE_ERROR_ANSWER}`],
+            ['300 KB', JSON.stringify({ text: 'x'.repeat(300 * 1024) }), `413 ${TOO_LARGE_ANSWER}`]
+        ]
+
+        try {
+            for (const [name, body, expected] of unreadable) {
+                const { result, logs } = await captureErrors(() => postRaw(`${bareOrigin}/mcp`, body))
+                const answer = `${result.status} ${result.text}`
+                assert(answer === expected, `${name}: got ${answer.slice(0, 200)}`)
+                assert(!logs.length, `${name}: logged ${JSON.stringify(logs).slice(0, 300)}`)
+            }
+        } finally {
+            bareServer.close()
+        }
+    })
+
+    // An account label's URL is a route of its own, below the endpoint's, so it reads its own body too
+    await test("mountMCP on an app with no body parser refuses a batch at an account label's URL", async () => {
+        const app = express()
+        mountMCP(app, errorBridge, errorEntries, { auth: stubAuth() })
+        const { server: bareServer, origin: bareOrigin } = await listen(app)
+
+        try {
+            const { status, text } = await postRaw(`${bareOrigin}/mcp/work`, JSON.stringify(LIST_BATCH), {
+                accept: 'application/json, text/event-stream',
+                authorization: 'Bearer hdb_static'
+            })
+            assert(status === 400 && text === BATCH_ANSWER, `Got ${status} ${text.slice(0, 200)}`)
         } finally {
             bareServer.close()
         }
