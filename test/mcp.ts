@@ -6,7 +6,7 @@
  *   - visibility: `mcp: false` hides an entry from the 'mcp' surface only
  *   - the output cap: enforced on both dispatch paths, with an error naming a real recourse
  *   - MCP transport: stateless request handling over a real HTTP listener
- *   - tool_script, which 5.0 removed: no surface lists it or runs code for it
+ *   - tool_script, which 5.0 removed: no surface lists it or runs code for it, and an entry may take its name
  *
  * Run: `npm run test:mcp`
  */
@@ -4509,6 +4509,25 @@ async function runRemovedScriptTests() {
             const message = error instanceof BridgeError ? error.message : String(error)
             assert(message.startsWith('Result too large'), `Got ${message}`)
             assert(!message.includes('tool_script'), `Got ${message}`)
+        })
+
+        // While it was a meta-tool, an entry of that name stopped startup
+        await test('tool_script is no longer reserved: an entry of that name is listed and runs', async () => {
+            const scriptEntries = { 'tool.script': defineEntry({ res: z.string(), handler: async () => 'ran' }) }
+            const scriptBridge = defineBridge(scriptEntries)
+
+            const names = getTools(scriptEntries, { format: 'anthropic' }).map(nameOf)
+            assert(names.join() === 'tool_script', `LLM lists ${names.join(', ')}`)
+            const ran = await handleToolCall(scriptBridge, scriptEntries, { name: 'tool_script', arguments: {} })
+            assert(ran === 'ran', `LLM: got ${JSON.stringify(ran)}`)
+
+            await withMCPClient(scriptEntries, async client => {
+                const result = await client.callTool({ name: 'tool_script', arguments: {} })
+                assert(
+                    !result.isError && JSON.stringify(result.content).includes('ran'),
+                    `MCP: got ${JSON.stringify(result)}`
+                )
+            })
         })
     } finally {
         Reflect.deleteProperty(config, 'script')
