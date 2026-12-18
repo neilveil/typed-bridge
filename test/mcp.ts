@@ -1914,6 +1914,12 @@ async function runErrorTests() {
                 answer: `400 ${INVALID_HOST_ANSWER}`,
                 lines: []
             },
+            // A password alone is a credential too, with no user name before it
+            'MCP, a Host header with a password': {
+                send: () => sendWithHost(':x@b'),
+                answer: `400 ${INVALID_HOST_ANSWER}`,
+                lines: []
+            },
             'MCP, a key in the tool arguments': {
                 send: async () => (await callMCP('bulk.byName', { [FORGED]: 'x' })).error,
                 answer: `${FORGED}: Invalid input: expected array, received string`,
