@@ -2139,6 +2139,14 @@ async function runErrorTests() {
                 answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
                 lines: []
             },
+            // An app's own parser may read a +json type as JSON, but the SDK takes only application/json, and
+            // refuses the rest the same way
+            "MCP, a +json body that an app's own express.json reads ahead of mountMCP": {
+                send: () =>
+                    postMessageToMCPBehind(express.json({ type: 'application/*+json' }), 'application/vnd.api+json'),
+                answer: `415 ${UNSUPPORTED_MEDIA_TYPE_ANSWER}`,
+                lines: []
+            },
             'MCP, a key in the tool arguments': {
                 send: async () => (await callMCP('bulk.byName', { [FORGED]: 'x' })).error,
                 answer: `${FORGED}: Invalid input: expected array, received string`,
@@ -2325,6 +2333,26 @@ async function runErrorTests() {
                 response.status === 200 && response.body?.result?.serverInfo?.name === 'typed-bridge',
                 `Got ${response.status} ${JSON.stringify(response.body).slice(0, 200)}`
             )
+        })
+
+        // A media type's case doesn't matter, and it may carry a charset. A proxy may pass the body on chunked,
+        // with no length. Each is a JSON body, which a check on the Content-Type must still let through.
+        await test('a message is served whatever the case and charset of its Content-Type, and sent chunked', async () => {
+            const sends: Record<string, Record<string, string>> = {
+                'Application/JSON; charset=UTF-8': { 'content-type': 'Application/JSON; charset=UTF-8' },
+                chunked: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' }
+            }
+
+            for (const [name, headers] of Object.entries(sends)) {
+                const { status, text } = await sendRequest(
+                    `${origin}/bridge/mcp`,
+                    'POST',
+                    JSON.stringify(LIST_BATCH[0]),
+                    headers
+                )
+                const tools = parseMCPBody(text)?.result?.tools
+                assert(status === 200 && Array.isArray(tools), `${name}: got ${status} ${text.slice(0, 200)}`)
+            }
         })
     } finally {
         server.close()
