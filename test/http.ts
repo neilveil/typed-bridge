@@ -21,8 +21,9 @@ import { formatForLog } from '../src/helpers'
 // How often the handler of `admin.remove` ran
 let adminRemovals = 0
 
-// How often the handler of `session.endAll` ran
+// How often the handler of `session.endAll` ran, and its guard
 let sessionEnds = 0
+let sessionChecks = 0
 
 // How often the handler of `left.remove` ran, and whether its guard has returned
 let leftRemovals = 0
@@ -115,6 +116,9 @@ createMiddleware('log.*', async () => {
 createMiddleware('admin.*', async req => {
     if (req.path.split('/').pop() === 'admin.remove') return { next: false }
 })
+
+// A guard with work of its own, such as one that refreshes the session's cookie or logs who called
+createMiddleware('session.*', async () => void sessionChecks++)
 
 // A slow check, such as a token lookup, whose caller gives up before it returns
 createMiddleware('left.*', async (_req, res) => {
@@ -235,21 +239,37 @@ async function main() {
     // A link on another site opens an entry with a GET, and the browser sends the user's cookies along. The
     // client always POSTs.
     await test('an entry answers only POST, and any other method gets a 405', async () => {
-        for (const method of ['GET', 'HEAD', 'PUT', 'DELETE']) {
-            const response = await fetch(`${origin}/bridge/session.endAll`, { method })
-            const text = await response.text()
+        // The method is checked before anything else: a cross-site GET would run the guard as the user too, and
+        // a scanner's GET of a name that isn't there would log an error
+        const { logs } = await captureLogs(async () => {
+            for (const [method, entry] of [
+                ['GET', 'session.endAll'],
+                ['HEAD', 'session.endAll'],
+                ['PUT', 'session.endAll'],
+                ['DELETE', 'session.endAll'],
+                ['GET', 'session.nope']
+            ]) {
+                const response = await fetch(`${origin}/bridge/${entry}`, { method })
+                const text = await response.text()
+                const what = `${method} ${entry}`
 
-            assert(response.status === 405, `${method}: expected 405, got ${response.status} ${text}`)
-            assert(response.headers.get('allow') === 'POST', `${method}: Allow is ${response.headers.get('allow')}`)
-            if (method !== 'HEAD') assert(text === '{"error":"Method not allowed"}', `${method}: got ${text}`)
-        }
-        assert(sessionEnds === 0, `The handler ran ${sessionEnds} times`)
+                assert(response.status === 405, `${what}: expected 405, got ${response.status} ${text}`)
+                assert(response.headers.get('allow') === 'POST', `${what}: Allow is ${response.headers.get('allow')}`)
+                if (method !== 'HEAD') assert(text === '{"error":"Method not allowed"}', `${what}: got ${text}`)
+            }
+        })
+        assert(
+            sessionEnds === 0 && sessionChecks === 0,
+            `The guard ran ${sessionChecks} times, the handler ${sessionEnds}`
+        )
+        assert(logs.length === 0, `Logged ${logs.join('\n').slice(0, 200)}`)
 
         const health = await fetch(`${origin}/bridge/health`)
         assert(health.status === 200, `GET /health: expected 200, got ${health.status}`)
 
         const { status } = await call('session.endAll', {})
         assert(status === 200 && sessionEnds === 1, `POST: got ${status}, and the handler ran ${sessionEnds} times`)
+        assert(sessionChecks === 1, `POST: the guard ran ${sessionChecks} times`)
     })
 
     // Args hold what users typed, so an app turns them off on their own
